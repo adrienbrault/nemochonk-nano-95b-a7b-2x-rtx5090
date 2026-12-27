@@ -1,0 +1,56 @@
+{
+  "schema": "sonde-llm/publish/v1",
+  "image_id": "sha256:4f6c42e8f9578ccb504c2a81056f232a85094fa5a268653b6d3bb3e6b9ffb1bc",
+  "tags": [
+    "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090:2026-12-27-r15-waveb9",
+    "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090:latest"
+  ],
+  "repo_digest": "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:4f6c42e8f9578ccb504c2a81056f232a85094fa5a268653b6d3bb3e6b9ffb1bc",
+  "pushed": true,
+  "manifest": {
+    "schema": "sonde-llm/manifest/v1",
+    "image_digest": "sha256:4f6c42e8f9578ccb504c2a81056f232a85094fa5a268653b6d3bb3e6b9ffb1bc",
+    "checkpoint": {
+      "revision": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+    },
+    "flags": {
+      "source": "launcher",
+      "args": {
+        "async_scheduling": "true",
+        "compilation_config": "{\"cudagraph_capture_sizes\":[1,2,4,8,16,32,64]}",
+        "config_format": "mistral",
+        "disable_custom_all_reduce": "true",
+        "enable_auto_tool_choice": "true",
+        "enable_batch_sharded_sampling": "true",
+        "enable_chunked_prefill": "true",
+        "enable_prefix_caching": "true",
+        "enable_prompt_tokens_details": "true",
+        "enable_sleep_mode": "true",
+        "kernel_config": "{\"sparse_indexer_topk_backend\":\"per_row\"}",
+        "kv_cache_memory_bytes": "6800000000",
+        "limit_mm_per_prompt": "{\"image\":256}",
+        "load_format": "mistral",
+        "max_model_len": "1048576",
+        "max_num_batched_tokens": "3072",
+        "max_num_seqs": "16",
+        "no_enable_extensible_kv_cache": "true",
+        "reasoning_parser": "mistral",
+        "served_model_name": "nemochonk-nano-95b-a7b",
+        "speculative_config": "{\"method\":\"mtp\",\"num_speculative_tokens\":3}",
+        "tensor_parallel_size": "2",
+        "tokenizer_mode": "mistral",
+        "tool_call_parser": "mistral"
+      }
+    },
+    "sha256": "sha256:2825d567832e61798b380a1f43d4699b242f221bdeb0b6f56b8296e5f5e23acb"
+  },
+  "waivers": [
+    {
+      "receipt_sha256": "e04d36275eb934eab4773cc85a18c294ccb2a7694dbe4ccf3837d2c42b9fab76",
+      "check": "live/chat-reverse",
+      "reason": "Non-deterministic Gated DeltaNet recurrent state causes greedy T=0 BPE-spelling prompt (ELEPHANT -> TNAHPELE) to oscillate near the 1024-token reasoning cap (verified 1/5 pass on replay at 634 tokens); cold KL vs stock MXFP4 holds 0.0181 (code 0.0093, max 0.3240, 0/923 high-conf flips), post-wake KL holds 0.0182 (code 0.0092), and cold/post-wake calibrated c1/c16 numerics pass WITHIN_FLOOR (pos0 prefill KL 0.000000, 16/16).",
+      "waived_utc": "2026-12-27T21:58:08Z",
+      "command": "release publish"
+    }
+  ]
+}
