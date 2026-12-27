@@ -109,12 +109,12 @@ Requires x86-64 Linux, two RTX 5090s (32 GB each), 64 GB host RAM, CUDA 13 drive
 cp scripts/host.env.example scripts/host.env   # set RAW_FITQ2_DIR, RAW_META_DIR, RAW_LORA_DIR, MODEL_DIR, CACHE_ROOT
 . scripts/host.env
 scripts/fetch.sh                               # downloads pinned repos and exports merged trunk + fitq2-shards/
-docker build --target r11-waveb5 -t nemochonk-vllm:r11-waveb5 docker/
+docker pull ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:ea7e3d7ac469965277e1e974bee745c9e93c366a1cd33ea70adfd37913c37ef0
 scripts/serve.sh                               # listens on 127.0.0.1:18022 (no API key)
 docker logs -f nemochonk-nano-95b-a7b
 ```
 
-To resume an interrupted export or serve the base FITQ 2.0 checkpoint without BreadChonk v3, see [docs/CHECKPOINT.md](docs/CHECKPOINT.md).
+To build the image from source instead of pulling the pinned GHCR digest (`:2026-12-27-r11-waveb5` / `:latest`, [publish record][publish-r11]), see [docker/README.md](docker/README.md); to resume an export or serve base FITQ 2.0 without BreadChonk v3, see [docs/CHECKPOINT.md](docs/CHECKPOINT.md).
 
 **Agent clients must drop prior-turn `reasoning_content` across turns (`reasoning_history=none`).** Upstream Mistral 5 NemoChonk-Nano Preview loops on verbatim reasoning history past 200K context (Mistral HF issue #68).
 
@@ -187,6 +187,7 @@ Original work in this repository uses the [MIT licence](LICENSE). Third-party co
 [qualify-r11]: bench/results/20261227T051122Z-nemochonk-r11-waveb5/qualify.json
 [gate-r11]: bench/results/20261227T051122Z-nemochonk-r11-waveb5/gate.json
 [waiver-r11]: bench/results/20261227T051122Z-nemochonk-r11-waveb5/qualify.waivers.json
+[publish-r11]: bench/results/20261227T051122Z-nemochonk-r11-waveb5/publish.json
 [kl-r11]: bench/results/20261227T051122Z-nemochonk-r11-waveb5/kl.json
 [kl-r11-wake]: bench/results/20261227T051122Z-nemochonk-r11-waveb5/kl-postwake.json
 [num-c1-c16]: bench/results/20261227T051122Z-nemochonk-r11-waveb5/numerics-c1-vs-calibrated-c16.json

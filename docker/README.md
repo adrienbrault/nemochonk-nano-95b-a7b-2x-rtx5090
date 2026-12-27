@@ -4,7 +4,15 @@
 
 `docker/Dockerfile` builds the serving image in ordered stages on top of the pinned vLLM nightly base (`vllm/vllm-openai@sha256:962500dbd74500dcedbb3fa25ade51912e33fe06794fb2dc58b2432acf5ae344`) and Mistral's vLLM preview tree (`mistral/Mistral5-NemoChonk-Preview@16916ca8d880553d3fa46e40715654c1b6d2f2c3`). Every stage checks its source inputs against `docker/SHA256SUMS` before compiling or patching.
 
-## Build
+## Prebuilt image (GHCR)
+
+The qualified `r11-waveb5` image is published to GHCR under both `:2026-12-27-r11-waveb5` and `:latest` ([publish record](../bench/results/20261227T051122Z-nemochonk-r11-waveb5/publish.json)):
+
+```sh
+docker pull ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:ea7e3d7ac469965277e1e974bee745c9e93c366a1cd33ea70adfd37913c37ef0
+```
+
+## Build from source
 
 ```sh
 docker build --target r11-waveb5 -t nemochonk-vllm:r11-waveb5 docker/

@@ -7,7 +7,7 @@
 #   MODEL_DIR        exported Mistral-format checkpoint dir, mounted read-only
 #   FITQ_DIR         pre-packed TP2 FITQ 2.0 shard dir (default: $MODEL_DIR/fitq2-shards)
 #   CACHE_ROOT       per-image compile and kernel cache root
-#   NEMOCHONK_IMAGE  image ID (sha256:...); defaults to local nemochonk-vllm:r11-waveb5
+#   NEMOCHONK_IMAGE  image ref or sha256 ID; defaults to the pinned GHCR r11-waveb5 digest
 #
 # All overlay switches and rollbacks are documented in docs/CONFIGURATION.md.
 # Validate before booting:
@@ -17,14 +17,16 @@ set -euo pipefail
 
 NAME=nemochonk-nano-95b-a7b
 PORT=18022
-
-# Resolve image to an immutable sha256 ID so the compile cache is strictly per-image.
-IMAGE=${NEMOCHONK_IMAGE:-$(docker image inspect -f '{{.Id}}' nemochonk-vllm:r11-waveb5)}
-[[ $IMAGE =~ ^sha256:[0-9a-f]{64}$ ]] || {
-  echo "NEMOCHONK_IMAGE=$IMAGE: not an image ID (sha256:...)" >&2
+IMAGE_REPO=ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090
+IMAGE_DIGEST=${NEMOCHONK_IMAGE_DIGEST:-sha256:ea7e3d7ac469965277e1e974bee745c9e93c366a1cd33ea70adfd37913c37ef0}
+[[ $IMAGE_DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || {
+  echo "NEMOCHONK_IMAGE_DIGEST=$IMAGE_DIGEST: expected sha256:..." >&2
   exit 1
 }
-IMAGE_SHA256=${IMAGE#sha256:}
+
+# Pin to an immutable sha256 digest so the compile cache is strictly per-image.
+IMAGE=${NEMOCHONK_IMAGE:-$IMAGE_REPO@$IMAGE_DIGEST}
+IMAGE_SHA256=${IMAGE_DIGEST#sha256:}
 
 CACHE_ROOT=${CACHE_ROOT:-$HOME/.cache/nemochonk-nano-95b-a7b}
 CACHE_DIR=$CACHE_ROOT/vllm-$IMAGE_SHA256

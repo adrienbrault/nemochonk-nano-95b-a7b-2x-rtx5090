@@ -1,6 +1,6 @@
 # Configuration
 
-This page documents served release `r11-waveb5` (`nemochonk-vllm:r11-waveb5`, `sha256:ea7e3d7ac469965277e1e974bee745c9e93c366a1cd33ea70adfd37913c37ef0`), launched by [scripts/serve.sh](../scripts/serve.sh) and validated offline by [scripts/profile.json](../scripts/profile.json).
+This page documents served release `r11-waveb5` (`ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:ea7e3d7ac469965277e1e974bee745c9e93c366a1cd33ea70adfd37913c37ef0`, tags `:2026-12-27-r11-waveb5` and `:latest`; [publish record](../bench/results/20261227T051122Z-nemochonk-r11-waveb5/publish.json)), launched by [scripts/serve.sh](../scripts/serve.sh) and validated offline by [scripts/profile.json](../scripts/profile.json).
 
 ## Served vLLM CLI flags
 

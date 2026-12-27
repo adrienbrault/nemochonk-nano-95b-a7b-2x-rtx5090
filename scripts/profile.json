@@ -39,7 +39,8 @@
     "determinism_advisory": "Mistral 5 GDN linear-attention kernels are not batch-invariant across concurrent batch shapes; identical greedy requests may fork at near-tie tokens."
   },
   "env": {
-    "NEMOCHONK_IMAGE": "sha256:ea7e3d7ac469965277e1e974bee745c9e93c366a1cd33ea70adfd37913c37ef0",
+    "NEMOCHONK_IMAGE_DIGEST": "sha256:ea7e3d7ac469965277e1e974bee745c9e93c366a1cd33ea70adfd37913c37ef0",
+    "NEMOCHONK_IMAGE": "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:ea7e3d7ac469965277e1e974bee745c9e93c366a1cd33ea70adfd37913c37ef0",
     "CACHE_ROOT": "/var/cache/nemochonk-nano-95b-a7b",
     "MODEL_DIR": "/models/nemochonk-nano-fitq2-breadchonk",
     "FITQ_DIR": "/models/nemochonk-nano-fitq2-breadchonk/fitq2-shards"

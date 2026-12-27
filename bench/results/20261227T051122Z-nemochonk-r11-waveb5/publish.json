@@ -1,0 +1,56 @@
+{
+  "schema": "sonde-llm/publish/v1",
+  "image_id": "sha256:ea7e3d7ac469965277e1e974bee745c9e93c366a1cd33ea70adfd37913c37ef0",
+  "tags": [
+    "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090:2026-12-27-r11-waveb5",
+    "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090:latest"
+  ],
+  "repo_digest": "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:ea7e3d7ac469965277e1e974bee745c9e93c366a1cd33ea70adfd37913c37ef0",
+  "pushed": true,
+  "manifest": {
+    "schema": "sonde-llm/manifest/v1",
+    "image_digest": "sha256:ea7e3d7ac469965277e1e974bee745c9e93c366a1cd33ea70adfd37913c37ef0",
+    "checkpoint": {
+      "revision": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+    },
+    "flags": {
+      "source": "launcher",
+      "args": {
+        "async_scheduling": "true",
+        "compilation_config": "{\"cudagraph_capture_sizes\":[1,2,4,8,16,32,64]}",
+        "config_format": "mistral",
+        "disable_custom_all_reduce": "true",
+        "enable_auto_tool_choice": "true",
+        "enable_batch_sharded_sampling": "true",
+        "enable_chunked_prefill": "true",
+        "enable_prefix_caching": "true",
+        "enable_prompt_tokens_details": "true",
+        "enable_sleep_mode": "true",
+        "kernel_config": "{\"sparse_indexer_topk_backend\":\"per_row\"}",
+        "kv_cache_memory_bytes": "6800000000",
+        "limit_mm_per_prompt": "{\"image\":256}",
+        "load_format": "mistral",
+        "max_model_len": "1048576",
+        "max_num_batched_tokens": "2048",
+        "max_num_seqs": "16",
+        "no_enable_extensible_kv_cache": "true",
+        "reasoning_parser": "mistral",
+        "served_model_name": "nemochonk-nano-95b-a7b",
+        "speculative_config": "{\"method\":\"mtp\",\"num_speculative_tokens\":3}",
+        "tensor_parallel_size": "2",
+        "tokenizer_mode": "mistral",
+        "tool_call_parser": "mistral"
+      }
+    },
+    "sha256": "sha256:1e82d787bfa35f35f0898d3304ecdd30b86f30f93d97df171d6ca02b98a3af29"
+  },
+  "waivers": [
+    {
+      "receipt_sha256": "8a274d4a50e1c8e2073c0f04255981c01a8376805b5bf26da56d413f7d5bd683",
+      "check": "live/prefix-append",
+      "reason": "Mistral 5 reasoning parser strips the single [THINK] token emitted under the probe's max_tokens=1 budget; prefix reuse verified (17,600 of 18,227 prefix tokens cached, live/prefix-cache PASS).",
+      "waived_utc": "2026-12-27T09:10:25Z",
+      "command": "release publish"
+    }
+  ]
+}
