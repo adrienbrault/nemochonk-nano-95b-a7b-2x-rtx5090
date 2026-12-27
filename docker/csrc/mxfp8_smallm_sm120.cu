@@ -8,9 +8,10 @@
 //      grouping at M>16 differs from v3.1 ref by <= 1 ULP BF16):
 //      - M == 1: dedicated 2-warp/CTA 0-SMEM 0-barrier 512B-coalesced GEMV kernel.
 //      - M >= 2: swap-AB mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 across
-//        BM=8 (M<=8), BM=16 (M<=16), BM=32 (M<=32, XOR-swizzled 16 KiB SMEM, 1x W read!),
-//        and BM=64 (M>32, XOR-swizzled 32 KiB SMEM, 1x W read + 1x dequant across 8 m-tiles!).
-//      - Wave B6 kSafeScale=true specialization (opt-in via safe_scales=True after certifying
+//        BM=8 (M<=8), BM=16 (M<=16), BM=32 (M<=32 & M>32 mid-N, XOR-swizzled 16 KiB SMEM,
+//        BN=32 uint4 sk=1/Split-K + BN=16 uint2 Split-K), and BM=64 (M>32 large-N BN=32
+//        sk=1 + 256<=N<=512 BN=16 Split-K, XOR-swizzled exact 32 KiB SMEM).
+//      - Wave B6/B7 kSafeScale=true specialization (opt-in via safe_scales=True after certifying
 //        all E4M3 weights finite and UE8M0 bytes in [10, 142] via
 //        check_mxfp8_weights_and_scales_safe): compiles out __all_sync, the FP32 fallback
 //        branch, and K-tail predicates when K % (split_k * BK) == 0, while producing
@@ -624,14 +625,15 @@ __device__ __forceinline__ void epilogue_reduce_and_store(
     __threadfence();
     __syncthreads();
 
-    __shared__ int s_is_last;
+    // Reuse smem_epi[0] (dead after __syncthreads above) so static SMEM stays exact
+    // (32,768 B for BM=64 -> 3 CTAs/SM on SM120 with zero extra SMEM block rounding).
     if (tid == 0) {
       const int arrived = atomic_add_acq_rel_gpu(&counters[tile_id], 1) + 1;
-      s_is_last = (arrived == split_k) ? 1 : 0;
+      smem_epi[0] = (arrived == split_k) ? 1.0f : 0.0f;
     }
     __syncthreads();
 
-    if (!s_is_last) return;
+    if (smem_epi[0] == 0.0f) return;
 
     // 3. Last arriving CTA sums all splits in deterministic order using __ldcg (bypass L1).
     const float* base_partial =
@@ -859,17 +861,18 @@ __global__ void __launch_bounds__(64, 8) mxfp8_w8a16_m1_sm120_kernel(
 }
 
 // ============================================================================
-// KERNEL 1: Exact BF16/FP32 W8A16 Swap-AB BF16 Tensor Core (m16n8k16) Wave B6
+// KERNEL 1: Exact BF16/FP32 W8A16 Swap-AB BF16 Tensor Core (m16n8k16) Wave B7
 //   Block: 128 threads (4 warps), 100% coalesced 32B/64B-per-row weight loads
 //   - BM=8, 16: 128-bit uint4 double-buffered WTileRegs64 (64 K/warp, padded SMEM)
 //       * BN=32, kNWarps=2, kKWarps=2, BK=128 (BM=8: 4.25 KiB, BM=16: 8.5 KiB)
 //       * BN=16, kNWarps=1, kKWarps=4, BK=256 (BM=8: 8.25 KiB, BM=16: 16.5 KiB)
-//   - BM=32 (M=17..32): XOR-swizzled 16.0 KiB SMEM (0 bank conflicts, 1x W read!)
-//       * BN=32, kNWarps=2, kKWarps=2, BK=128: WTileRegs64 (128-bit uint4, 4+ CTAs/SM)
-//       * BN=16, kNWarps=1, kKWarps=4, BK=128: WTileRegs32 (64-bit uint2, 5+ CTAs/SM)
-//   - BM=64 (M=33..64, BN=32 when >=170 CTAs): XOR-swizzled 32.0 KiB SMEM (0 bank
-//     conflicts, 3 CTAs/SM, 1x W load + 1x transpose + 1x 5-insn dequant feeding ALL
-//     8 m-tiles in regs, WTileRegs64 128-bit uint4, 0 spills!)
+//   - BM=32 (M=17..32 & M>32 mid-N): XOR-swizzled 16.0 KiB SMEM (0 bank conflicts)
+//       * BN=32, kNWarps=2, kKWarps=2, BK=128: WTileRegs64 (128-bit uint4, sk=1 & Split-K)
+//       * BN=16, kNWarps=1, kKWarps=4, BK=128: WTileRegs32 (64-bit uint2, Split-K enabled)
+//   - BM=64 (M>32 large-N & N<=512): XOR-swizzled exact 32.0 KiB SMEM (0 bank conflicts,
+//     3 CTAs/SM, 1x W load + 1x transpose + 1x 5-insn dequant across 8 m-tiles, 0 spills!)
+//       * BN=32, kNWarps=2, kKWarps=2, BK=128: WTileRegs64 (128-bit uint4, sk=1 only)
+//       * BN=16, kNWarps=1, kKWarps=4, BK=128: WTileRegs32 (64-bit uint2, Split-K enabled)
 //   - kSafeScale=true specialization (certified [10, 142] scales + K % (split_k*BK) == 0):
 //     compiles out __all_sync, FP32 fallback branch, and K-tail checks; bit-exact!
 //   Grid: (ceil(M / BM), N / BN, split_k) so m_tiles share W[n_tile] hot in 96 MiB L2.
@@ -1257,8 +1260,8 @@ __global__ void __launch_bounds__(128, (BM == 64) ? 3 : 4) mxfp8_w8a16_tc_sm120_
   static_assert(BN == kNWarps * 16, "16 output rows per N-warp");
   constexpr int kKPerWarp = BK / kKWarps;
   static_assert(BK == kKWarps * kKPerWarp, "BK must be divisible by kKWarps");
-  static_assert(kKPerWarp == 64 || (BM == 32 && kKPerWarp == 32),
-                "64 K/warp (uint4) or 32 K/warp (BM=32 BN=16 BK=128)");
+  static_assert(kKPerWarp == 64 || (BM >= 32 && kKPerWarp == 32),
+                "64 K/warp (uint4) or 32 K/warp (BM=32/64 BN=16 BK=128)");
   static_assert(BK == 128 || BK == 256, "BK=128 or BK=256");
   static_assert(!(BM >= 32 && BK == 256), "BM=32/64 uses BK=128 with XOR-swizzled SMEM");
 
@@ -1893,6 +1896,17 @@ static void launch_kernel_cfg(
   int split_k = 1;
   if constexpr (kAllowSplitK) {
     split_k = choose_split_k(M, N, K, BM, BN, BK, /*has_ws=*/true, legacy_v31);
+    if (split_k > 1) {
+      const uint64_t base_tiles_u64 =
+          static_cast<uint64_t>(m_tiles_64) * static_cast<uint64_t>(n_tiles_64);
+      const uint64_t tile_floats =
+          static_cast<uint64_t>(BM) * static_cast<uint64_t>(BN);
+      if (base_tiles_u64 > SplitKWorkspace::kMaxCounters ||
+          base_tiles_u64 * static_cast<uint64_t>(split_k) * tile_floats >
+              SplitKWorkspace::kMaxPartialFloats) {
+        split_k = 1;
+      }
+    }
     TORCH_CHECK(split_k > 0 && split_k <= 65535,
                 "mxfp8_tc_sm120: split_k (", split_k, ") exceeds supported limit 65535");
     if (split_k > 1) {
@@ -1961,29 +1975,46 @@ static void dispatch_n_cfg(
     bool safe_scales = false,
     bool legacy_v31 = false) {
   static_assert(BM == 8 || BM == 16 || BM == 32,
-                "dispatch_n_cfg supports BM in {8, 16, 32}; BM=64 dispatches BN=32 directly");
+                "dispatch_n_cfg supports BM in {8, 16, 32}; BM=64 is dispatched directly");
   const int64_t m_tiles = (static_cast<int64_t>(M) + BM - 1) / BM;
-  // Prefer BN=32 (2 N-warps x 2 K-warps, BK=128, 2x X reuse, split_k=1) when CTA count
-  // fills SMs (>= 170 CTAs; >= 128 CTAs for W8A8 BM=32). Otherwise use BN=16:
-  //   - W8A16 BM=8/16 & W8A8 BM=8/16/32: BK=256 (128-bit uint4, 2x fewer barriers)
-  //   - W8A16 BM=32:                     BK=128 (XOR-swizzled 16 KiB, 1x W loads!)
-  constexpr int64_t kMinBn32Tiles = (kIsW8A8 && BM == 32) ? 128 : 170;
-  const bool use_bn32 =
-      (N % 32 == 0) && (m_tiles * (static_cast<int64_t>(N) / 32) >= kMinBn32Tiles) && (K >= 256);
   if constexpr (!kIsW8A8 && BM == 32) {
-    if (use_bn32) {
-      launch_kernel_cfg<false, 32, 32, 2, 2, 128, false>(
-          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales, legacy_v31);
-    } else {
-      launch_kernel_cfg<false, 32, 16, 1, 4, 128, true>(
-          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales, legacy_v31);
+    // Wave B7 RTX 5090 hardware-tuned W8A16 BM=32 dispatch:
+    //   - BN=32 sk=1 (128-bit uint4, 0 Split-K overhead):
+    //       * base32 >= 160 (9216x3072, 6144x3072, shortlist, lm_head)
+    //       * base32 >= 96 && K <= 2048 (3072x768 -> 4.55 us vs 5.36 us; 3072x2048 0 Split-K)
+    //   - BN=32 Split-K (128-bit uint4, sk=2 fills 128..192 CTAs):
+    //       * base32 >= 64 && K >= 3072 (2048x3072, 2560x3072, 3072x3072, 3072x6144)
+    //   - BN=16 Split-K (64-bit uint2):
+    //       * N <= 768 (768x3072, 512x3072), odd-16 N (N % 32 != 0), or K < 256.
+    const int64_t base32 = m_tiles * (static_cast<int64_t>(N) / 32);
+    if ((N % 32 == 0) && (K >= 256)) {
+      if ((base32 >= 160) || (!legacy_v31 && base32 >= 96 && K <= 2048)) {
+        launch_kernel_cfg<false, 32, 32, 2, 2, 128, false>(
+            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales, legacy_v31);
+        return;
+      }
+      if (!legacy_v31 && base32 >= 64 && K >= 3072) {
+        launch_kernel_cfg<false, 32, 32, 2, 2, 128, true>(
+            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales, legacy_v31);
+        return;
+      }
     }
-  } else if (use_bn32) {
-    launch_kernel_cfg<kIsW8A8, BM, 32, 2, 2, 128, false>(
+    launch_kernel_cfg<false, 32, 16, 1, 4, 128, true>(
         x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales, legacy_v31);
   } else {
-    launch_kernel_cfg<kIsW8A8, BM, 16, 1, 4, 256, true>(
-        x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales, legacy_v31);
+    // Prefer BN=32 (2 N-warps x 2 K-warps, BK=128, 2x X reuse, split_k=1) when CTA count
+    // fills SMs (>= 170 CTAs; >= 128 CTAs for W8A8 BM=32). Otherwise use BN=16 BK=256
+    // (128-bit uint4, 2x fewer barriers, Split-K enabled).
+    constexpr int64_t kMinBn32Tiles = (kIsW8A8 && BM == 32) ? 128 : 170;
+    const bool use_bn32 =
+        (N % 32 == 0) && (m_tiles * (static_cast<int64_t>(N) / 32) >= kMinBn32Tiles) && (K >= 256);
+    if (use_bn32) {
+      launch_kernel_cfg<kIsW8A8, BM, 32, 2, 2, 128, false>(
+          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales, legacy_v31);
+    } else {
+      launch_kernel_cfg<kIsW8A8, BM, 16, 1, 4, 256, true>(
+          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales, legacy_v31);
+    }
   }
 }
 
@@ -2014,14 +2045,18 @@ static torch::Tensor dispatch_mxfp8_tc(
   __nv_bfloat16* out_ptr = reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr());
 
   if constexpr (!kIsW8A8) {
-    // W8A16 Wave B6 dispatch (1x weight read across all M in 1..64!):
+    // W8A16 Wave B7 hardware-tuned SM120 dispatch (zero Split-K penalty on 96 MiB L2!):
     //   M == 1    -> dedicated 2-warp/CTA 0-SMEM 0-SplitK GEMV (full 170-SM coverage)
     //   M <= 8    -> BM=8  (100% uint4: BN=32 BK=128 if >=170 CTAs, else BN=16 BK=256)
     //   M <= 16   -> BM=16 (100% uint4: BN=32 BK=128 if >=170 CTAs, else BN=16 BK=256)
-    //   M <= 32   -> BM=32 (XOR-swizzled 16 KiB: BN=32 uint4 or BN=16 uint2, 1x W read!)
-    //   M > 32    -> BM=64 BN=32 BK=128 (XOR-swizzled 32 KiB uint4, 1x W read + 1x dequant
-    //                       across 8 m-tiles in registers, 0 spills!) when >=170 CTAs;
-    //                else BM=32 (BN=32 uint4 or BN=16 uint2).
+    //   M <= 32   -> BM=32 (BN=32 sk=1 for N>=3072 K<=2048 or >=160 CTAs; BN=32 Split-K
+    //                       for N>=2048 K>=3072; else BN=16 Split-K)
+    //   M > 32    ->
+    //     1. BM=64 BN=32 sk=1 when m_tiles_64*(N/32) >= 170 (9216x3072, 6144x3072, vocab)
+    //     2. BM=32 BN=32 sk=1 when m_tiles_32*(N/32) >= 128 (3072x*, 2560x3072, 2048x3072:
+    //        103 regs, 16 KiB SMEM, 0 Split-K; 96 MiB L2 absorbs 2nd W read faster than Split-K!)
+    //     3. BM=64 BN=16 Split-K when 256 <= N <= 512 && K >= 1024 (512x3072: 1x W read, -0.80 us!)
+    //     4. Fallback to BM=32 (768x3072, N < 256 e.g. idx_wk 128x3072, odd-16 N > 512, K < 256).
     if (M == 1) {
       const int64_t m1_blocks = (static_cast<int64_t>(N) + 1) / 2;
       TORCH_CHECK(m1_blocks > 0 && m1_blocks <= std::numeric_limits<int>::max(),
@@ -2047,10 +2082,15 @@ static torch::Tensor dispatch_mxfp8_tc(
           x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
     } else {
       const int64_t m_tiles_64 = (static_cast<int64_t>(M) + 63) / 64;
-      const bool bm64_bn32_ok =
-          (N % 32 == 0) && (m_tiles_64 * (static_cast<int64_t>(N) / 32) >= 170) && (K >= 256);
-      if (bm64_bn32_ok) {
+      const int64_t m_tiles_32 = (static_cast<int64_t>(M) + 31) / 32;
+      if ((N % 32 == 0) && (m_tiles_64 * (static_cast<int64_t>(N) / 32) >= 170) && (K >= 256)) {
         launch_kernel_cfg<false, 64, 32, 2, 2, 128, false>(
+            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+      } else if ((N % 32 == 0) && (m_tiles_32 * (static_cast<int64_t>(N) / 32) >= 128) && (K >= 256)) {
+        launch_kernel_cfg<false, 32, 32, 2, 2, 128, false>(
+            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+      } else if (N >= 256 && N <= 512 && K >= 1024) {
+        launch_kernel_cfg<false, 64, 16, 1, 4, 128, true>(
             x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
       } else {
         dispatch_n_cfg<false, 32>(
@@ -2143,6 +2183,157 @@ torch::Tensor mxfp8_w8a16_tc_sm120_v31_ref(
       dispatch_n_cfg<false, 16>(
           x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream,
           /*safe_scales=*/false, /*legacy_v31=*/true);
+    }
+  }
+  return out_bf16;
+}
+
+// Benchmark-only A/B reference replicating Wave B6 dispatch
+// (M>32 only uses BM=64 BN=32 when >=170 CTAs, else falls back to BM=32; BN=32 has no Split-K)
+// using ONLY already-instantiated kernels (zero extra cubin/ptxas instantiations).
+torch::Tensor mxfp8_w8a16_tc_sm120_b6_ref(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w_e4m3_u8,
+    const torch::Tensor& w_scale_linear_u8,
+    torch::Tensor& out_bf16,
+    const c10::optional<torch::Tensor>& bias = c10::nullopt,
+    bool safe_scales = false) {
+  check_mxfp8_args(
+      "mxfp8_w8a16_tc_sm120_b6_ref", x_bf16, w_e4m3_u8, w_scale_linear_u8, out_bf16, bias);
+  const int M = static_cast<int>(x_bf16.size(0));
+  const int K = static_cast<int>(x_bf16.size(1));
+  const int N = static_cast<int>(w_e4m3_u8.size(0));
+  if (M == 0 || N == 0) return out_bf16;
+
+  const int dev = x_bf16.get_device();
+  const c10::cuda::CUDAGuard device_guard(dev);
+  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+  const __nv_bfloat16* x_ptr = reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr());
+  const uint8_t* w_ptr = reinterpret_cast<const uint8_t*>(w_e4m3_u8.data_ptr());
+  const uint8_t* ws_ptr = reinterpret_cast<const uint8_t*>(w_scale_linear_u8.data_ptr());
+  const __nv_bfloat16* b_ptr = bias.has_value()
+      ? reinterpret_cast<const __nv_bfloat16*>(bias->data_ptr())
+      : nullptr;
+  __nv_bfloat16* out_ptr = reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr());
+
+  auto launch_b6_bm32 = [&]() {
+    const int64_t m_tiles_32 = (static_cast<int64_t>(M) + 31) / 32;
+    const bool use_bn32 =
+        (N % 32 == 0) && (m_tiles_32 * (static_cast<int64_t>(N) / 32) >= 170) && (K >= 256);
+    if (use_bn32) {
+      launch_kernel_cfg<false, 32, 32, 2, 2, 128, false>(
+          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+    } else {
+      launch_kernel_cfg<false, 32, 16, 1, 4, 128, true>(
+          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+    }
+  };
+
+  if (M == 1) {
+    const int64_t m1_blocks = (static_cast<int64_t>(N) + 1) / 2;
+    TORCH_CHECK(m1_blocks > 0 && m1_blocks <= std::numeric_limits<int>::max(),
+                "mxfp8_w8a16_tc_sm120_b6_ref: M=1 GEMV grid.x (", m1_blocks, ") out of range");
+    const dim3 grid(static_cast<unsigned int>(m1_blocks));
+    const bool fast_safe_m1 = safe_scales && ((K % 512) == 0);
+    if (fast_safe_m1) {
+      mxfp8_w8a16_m1_sm120_kernel<true><<<grid, 64, 0, stream>>>(
+          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, N, K);
+    } else {
+      mxfp8_w8a16_m1_sm120_kernel<false><<<grid, 64, 0, stream>>>(
+          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, N, K);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  } else if (M <= 8) {
+    dispatch_n_cfg<false, 8>(
+        x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+  } else if (M <= 16) {
+    dispatch_n_cfg<false, 16>(
+        x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+  } else if (M <= 32) {
+    launch_b6_bm32();
+  } else {
+    const int64_t m_tiles_64 = (static_cast<int64_t>(M) + 63) / 64;
+    const bool bm64_bn32_ok =
+        (N % 32 == 0) && (m_tiles_64 * (static_cast<int64_t>(N) / 32) >= 170) && (K >= 256);
+    if (bm64_bn32_ok) {
+      launch_kernel_cfg<false, 64, 32, 2, 2, 128, false>(
+          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+    } else {
+      launch_b6_bm32();
+    }
+  }
+  return out_bf16;
+}
+
+// Benchmark/verification helper to directly invoke an already-instantiated W8A16
+// (BM in {32, 64}, BN in {16, 32}) XOR-swizzled kernel (zero extra cubin instantiations;
+// note BM=64 BN=32 only instantiates allow_split_k=false).
+torch::Tensor mxfp8_w8a16_tc_sm120_ab_cfg(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w_e4m3_u8,
+    const torch::Tensor& w_scale_linear_u8,
+    torch::Tensor& out_bf16,
+    int bm,
+    int bn,
+    const c10::optional<torch::Tensor>& bias = c10::nullopt,
+    bool safe_scales = false,
+    bool allow_split_k = true) {
+  check_mxfp8_args(
+      "mxfp8_w8a16_tc_sm120_ab_cfg", x_bf16, w_e4m3_u8, w_scale_linear_u8, out_bf16, bias);
+  TORCH_CHECK(bm == 32 || bm == 64,
+              "mxfp8_w8a16_tc_sm120_ab_cfg: bm must be 32 or 64, got ", bm);
+  TORCH_CHECK(bn == 16 || bn == 32,
+              "mxfp8_w8a16_tc_sm120_ab_cfg: bn must be 16 or 32, got ", bn);
+  TORCH_CHECK(!(bm == 64 && bn == 32 && allow_split_k),
+              "mxfp8_w8a16_tc_sm120_ab_cfg: BM=64 BN=32 only instantiates allow_split_k=false");
+  const int M = static_cast<int>(x_bf16.size(0));
+  const int K = static_cast<int>(x_bf16.size(1));
+  const int N = static_cast<int>(w_e4m3_u8.size(0));
+  TORCH_CHECK(N % bn == 0,
+              "mxfp8_w8a16_tc_sm120_ab_cfg: N (", N, ") must be divisible by bn (", bn, ")");
+  if (M == 0 || N == 0) return out_bf16;
+
+  const int dev = x_bf16.get_device();
+  const c10::cuda::CUDAGuard device_guard(dev);
+  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+  const __nv_bfloat16* x_ptr = reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr());
+  const uint8_t* w_ptr = reinterpret_cast<const uint8_t*>(w_e4m3_u8.data_ptr());
+  const uint8_t* ws_ptr = reinterpret_cast<const uint8_t*>(w_scale_linear_u8.data_ptr());
+  const __nv_bfloat16* b_ptr = bias.has_value()
+      ? reinterpret_cast<const __nv_bfloat16*>(bias->data_ptr())
+      : nullptr;
+  __nv_bfloat16* out_ptr = reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr());
+
+  if (bm == 32) {
+    if (bn == 32) {
+      if (allow_split_k) {
+        launch_kernel_cfg<false, 32, 32, 2, 2, 128, true>(
+            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+      } else {
+        launch_kernel_cfg<false, 32, 32, 2, 2, 128, false>(
+            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+      }
+    } else {
+      if (allow_split_k) {
+        launch_kernel_cfg<false, 32, 16, 1, 4, 128, true>(
+            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+      } else {
+        launch_kernel_cfg<false, 32, 16, 1, 4, 128, false>(
+            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+      }
+    }
+  } else {
+    if (bn == 32) {
+      launch_kernel_cfg<false, 64, 32, 2, 2, 128, false>(
+          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+    } else {
+      if (allow_split_k) {
+        launch_kernel_cfg<false, 64, 16, 1, 4, 128, true>(
+            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+      } else {
+        launch_kernel_cfg<false, 64, 16, 1, 4, 128, false>(
+            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+      }
     }
   }
   return out_bf16;
@@ -2275,7 +2466,7 @@ bool has_sm120_mxfp8_tc() {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mxfp8_w8a16_tc_sm120", &flan_mxfp8_tc::mxfp8_w8a16_tc_sm120,
         "SM120 lossless W8A16 MXFP8 swap-AB BF16 Tensor-Core small-M linear "
-        "(Wave B6: kSafeScale, BM=32/64 XOR-swizzled, M=1 GEMV)",
+        "(Wave B7: kSafeScale, BM=32/64 BN=16/32 XOR-swizzled Split-K, M=1 GEMV)",
         py::arg("x_bf16"), py::arg("w_e4m3_u8"), py::arg("w_scale_linear_u8"),
         py::arg("out_bf16"), py::arg("bias") = c10::nullopt,
         py::arg("safe_scales") = false);
@@ -2283,6 +2474,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Benchmark-only pre-Wave-B6 v3.1 dispatch reference (same binary, zero extra kernels)",
         py::arg("x_bf16"), py::arg("w_e4m3_u8"), py::arg("w_scale_linear_u8"),
         py::arg("out_bf16"), py::arg("bias") = c10::nullopt);
+  m.def("mxfp8_w8a16_tc_sm120_b6_ref", &flan_mxfp8_tc::mxfp8_w8a16_tc_sm120_b6_ref,
+        "Benchmark-only Wave B6 dispatch reference (same binary, zero extra kernels)",
+        py::arg("x_bf16"), py::arg("w_e4m3_u8"), py::arg("w_scale_linear_u8"),
+        py::arg("out_bf16"), py::arg("bias") = c10::nullopt,
+        py::arg("safe_scales") = false);
+  m.def("mxfp8_w8a16_tc_sm120_ab_cfg", &flan_mxfp8_tc::mxfp8_w8a16_tc_sm120_ab_cfg,
+        "Benchmark/verification helper to directly select W8A16 (bm in {32,64}, bn in {16,32}) "
+        "(same binary, zero extra kernels; BM=64 BN=32 requires allow_split_k=false)",
+        py::arg("x_bf16"), py::arg("w_e4m3_u8"), py::arg("w_scale_linear_u8"),
+        py::arg("out_bf16"), py::arg("bm"), py::arg("bn"),
+        py::arg("bias") = c10::nullopt, py::arg("safe_scales") = false,
+        py::arg("allow_split_k") = true);
   m.def("mxfp8_w8a8_tc_sm120", &flan_mxfp8_tc::mxfp8_w8a8_tc_sm120,
         "SM120 native Blackwell block-scaled MXFP8 W8A8 Tensor-Core small-M linear "
         "with fused in-CTA UE8M0 activation quantization",

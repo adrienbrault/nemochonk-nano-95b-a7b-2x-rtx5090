@@ -1,0 +1,261 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r13-waveb7.1-cold",
+  "candidate_image_digest": "sha256:3ee59c302c5a2e21cd4fed6a5ff8c4a5c220ea5d3d7cc1f4b5aa424cf233c6d6",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.018403929556730668,
+  "p95_kl": 0.0834273531199176,
+  "max_kl": 0.3879972273334133,
+  "top1_agreement": 0.951278928136419,
+  "top5_agreement": 0.8894031668696591,
+  "high_conf_positions": 923,
+  "high_conf_flips": 0,
+  "high_conf_flip_rate": 0.0,
+  "reference_ppl": 2.4118774057548165,
+  "candidate_ppl": 2.4004340685046976,
+  "delta_ppl_pct": -0.4744576661655623,
+  "mean_abs_delta_logprob": 0.1075401446385482,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.010085474238960281,
+      "top1_agreement": 0.9717514124293786,
+      "high_conf_positions": 394,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.0185847981757438,
+      "top1_agreement": 0.9539641943734015,
+      "high_conf_positions": 208,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.03290300719077873,
+      "top1_agreement": 0.8934169278996865,
+      "high_conf_positions": 86,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.01770860381718112,
+      "top1_agreement": 0.9675810473815462,
+      "high_conf_positions": 235,
+      "high_conf_flips": 0
+    }
+  ],
+  "worst": [
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 179,
+      "kl": 0.3879972273334133,
+      "token": " to",
+      "context": "] = available - quantity\n        return True\n\n    def",
+      "reference_top": [
+        {
+          "token": " needs",
+          "prob": 0.525
+        },
+        {
+          "token": " set",
+          "prob": 0.106
+        },
+        {
+          "token": " low",
+          "prob": 0.08
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " needs",
+          "prob": 0.566
+        },
+        {
+          "token": " re",
+          "prob": 0.086
+        },
+        {
+          "token": " rest",
+          "prob": 0.085
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 27,
+      "kl": 0.3435837540450014,
+      "token": " Ana",
+      "context": " pet: a cat, a dog or a parrot.",
+      "reference_top": [
+        {
+          "token": " Each",
+          "prob": 0.465
+        },
+        {
+          "token": " The",
+          "prob": 0.135
+        },
+        {
+          "token": " Ben",
+          "prob": 0.083
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ana",
+          "prob": 0.212
+        },
+        {
+          "token": " The",
+          "prob": 0.17
+        },
+        {
+          "token": " Each",
+          "prob": 0.138
+        }
+      ]
+    },
+    {
+      "item": "prose-explain",
+      "category": "prose",
+      "position": 20,
+      "kl": 0.34320524201747216,
+      "token": ".",
+      "context": " fall of the sea, caused mainly by the Moon's gravity",
+      "reference_top": [
+        {
+          "token": ".",
+          "prob": 0.395
+        },
+        {
+          "token": " pulling",
+          "prob": 0.132
+        },
+        {
+          "token": " acting",
+          "prob": 0.117
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": ".",
+          "prob": 0.514
+        },
+        {
+          "token": ".\n\n",
+          "prob": 0.116
+        },
+        {
+          "token": ",",
+          "prob": 0.097
+        }
+      ]
+    },
+    {
+      "item": "structured-tools",
+      "category": "structured",
+      "position": 172,
+      "kl": 0.31760399882720874,
+      "token": " (",
+      "context": "3 °C, with an 80 % chance of rain",
+      "reference_top": [
+        {
+          "token": " and",
+          "prob": 0.577
+        },
+        {
+          "token": " (",
+          "prob": 0.194
+        },
+        {
+          "token": " tot",
+          "prob": 0.095
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " (",
+          "prob": 0.526
+        },
+        {
+          "token": " and",
+          "prob": 0.3
+        },
+        {
+          "token": " totaling",
+          "prob": 0.062
+        }
+      ]
+    },
+    {
+      "item": "structured-json",
+      "category": "structured",
+      "position": 208,
+      "kl": 0.310598212004786,
+      "token": "}\n",
+      "context": "path\": \"/status\", \"auth\": false}\n  ]\n",
+      "reference_top": [
+        {
+          "token": "}\n",
+          "prob": 0.463
+        },
+        {
+          "token": "}\n\n",
+          "prob": 0.446
+        },
+        {
+          "token": "}",
+          "prob": 0.082
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "}\n",
+          "prob": 0.734
+        },
+        {
+          "token": "}",
+          "prob": 0.134
+        },
+        {
+          "token": "}\n\n",
+          "prob": 0.128
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}

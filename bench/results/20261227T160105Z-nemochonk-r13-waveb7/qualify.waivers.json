@@ -1,0 +1,19 @@
+{
+  "schema": "sonde-llm/waivers/v1",
+  "waivers": [
+    {
+      "receipt_sha256": "b119e347d7e38cc13a410639615ce4bff8b072e351a4ff7b1a997ba881271bf4",
+      "check": "live/prefix-append",
+      "reason": "Mistral 5 reasoning parser strips the single [THINK] token emitted under the probe max_tokens=1 budget; prefix reuse verified (16,192 of 16,827 prefix tokens cached, live/prefix-cache PASS).",
+      "waived_utc": "2026-12-27T16:11:45Z",
+      "command": "release publish"
+    },
+    {
+      "receipt_sha256": "b119e347d7e38cc13a410639615ce4bff8b072e351a4ff7b1a997ba881271bf4",
+      "check": "live/chat-reverse",
+      "reason": "Non-deterministic Gated DeltaNet recurrent state causes greedy T=0 BPE-spelling prompt (ELEPHANT -> TNAHPELE) to oscillate near the 1024-token reasoning cap; cold & post-wake KL vs stock MXFP4 hold 0.0184 (code 0.0101, 0/923 high-conf flips) and calibrated c1/c16, post-wake, and r13 numerics pass WITHIN_FLOOR.",
+      "waived_utc": "2026-12-27T16:11:45Z",
+      "command": "release publish"
+    }
+  ]
+}

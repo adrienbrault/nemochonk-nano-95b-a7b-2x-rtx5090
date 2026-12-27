@@ -3382,8 +3382,16 @@ static void apply_local_min_tokens_inplace(
 // Kernel 6b: 1-Launch Local-Shard Grammar Bitmask Masking (BF16 or FP32, 0 spills)
 //   Matches vllm/v1/worker/gpu/structured_outputs.py:_apply_grammar_bitmask_kernel
 //   bit-for-bit on a local TP vocabulary shard.
-//   grid = (grid_x, num_masks), block = 256 (8 warps; 1 warp = 32 consecutive cols =
-//   1 bitmask word -> coalesced stores + warp-uniform 0xFFFFFFFF fast-skip).
+//   Wave B7 coalesced-tile optimization:
+//   - grid = (grid_x, num_masks), block = 256 (8 warps).
+//   - Each CTA cooperatively loads a 256-word (1 KiB = 8,192 vocab tokens) tile
+//     from row_mask[word_offset + tile_base + tid] into __shared__ uint32_t s_words[256]
+//     using coalesced 128B warp bursts (32x fewer PCIe UVA transactions).
+//   - CTA-wide __syncthreads_or(w != 0xFFFFFFFFu) fast-skips entire 8,192-token
+//     all-allowed tiles in 1 cycle with ZERO HBM write traffic.
+//   - Preserves 100% bit-exactness across aligned/unaligned word_offset, partial
+//     boundary words straddling eff_local_vocab, word_idx >= bitmask_stride, and
+//     padded vocab tails (col >= eff_local_vocab).
 // ============================================================================
 
 template <typename LogitT>
@@ -3416,59 +3424,69 @@ __global__ __launch_bounds__(256, 4) void apply_local_grammar_bitmask_inplace_ke
   LogitT* const row_logits = local_logits + logits_row * v_local;
   const int32_t* const row_mask = bitmask + bitmask_idx * bitmask_stride;
 
-  const uint32_t lane = static_cast<uint32_t>(threadIdx.x) & 31u;
-  const int64_t warp_in_block = static_cast<int64_t>(threadIdx.x >> 5);
-  const int64_t total_words = (v_local + 31ll) >> 5;
-  const int64_t warp_stride = static_cast<int64_t>(gridDim.x) * 8ll;
-  const int64_t start_word = static_cast<int64_t>(blockIdx.x) * 8ll + warp_in_block;
+  __shared__ uint32_t s_words[256];
 
-  for (int64_t lw = start_word; lw < total_words; lw += warp_stride) {
-    const int64_t col_base = lw << 5;
-    const int64_t c = col_base + static_cast<int64_t>(lane);
-    if (col_base >= eff_local_vocab) {
-      // Entire 32-column word lies in the padded vocab tail -> mask all valid columns.
-      if (c < v_local) {
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t lane = tid & 31u;
+  const int warp_id = static_cast<int>(tid >> 5);
+  const int64_t total_words = (v_local + 31ll) >> 5;
+  const int64_t num_tiles = (total_words + 255ll) >> 8;
+  const int64_t grid_stride = static_cast<int64_t>(gridDim.x);
+
+  for (int64_t tile = static_cast<int64_t>(blockIdx.x); tile < num_tiles; tile += grid_stride) {
+    const int64_t tile_base = tile << 8;
+    const int64_t lw = tile_base + static_cast<int64_t>(tid);
+
+    // Phase 1: Coalesced 256-word load (8 x 128B full PCIe cache-line bursts per tile).
+    uint32_t w = 0xFFFFFFFFu;
+    if (lw < total_words) {
+      const int64_t col_base = lw << 5;
+      if (col_base >= eff_local_vocab) {
+        // Entire 32-column word lies in the padded vocab tail -> mask all valid columns.
+        w = 0u;
+      } else {
+        const int64_t word_idx = word_offset + lw;
+        uint32_t raw_w =
+            (word_idx < bitmask_stride) ? static_cast<uint32_t>(row_mask[word_idx]) : 0xFFFFFFFFu;
+        if (col_base + 32ll > eff_local_vocab) {
+          // Boundary word straddling eff_local_vocab: clear bits >= (eff_local_vocab - col_base).
+          const uint32_t valid_bits = static_cast<uint32_t>(eff_local_vocab - col_base);
+          raw_w &= ((1u << valid_bits) - 1u);
+        }
+        w = raw_w;
+      }
+    }
+    s_words[tid] = w;
+
+    // Hardware CTA-wide sync + fast-skip: if all 256 words (8,192 tokens) are 0xFFFFFFFF,
+    // skip all HBM writes in 1 cycle.
+    if (!__syncthreads_or(w != 0xFFFFFFFFu)) {
+      continue;
+    }
+
+    // Phase 2: Each warp applies 32 consecutive words (1,024 cols) from shared memory.
+    const int64_t rem_words = total_words - tile_base;
+    const int tile_words = (rem_words < 256ll) ? static_cast<int>(rem_words) : 256;
+    const int w_start = warp_id * 32;
+    const int w_end = (w_start + 32 < tile_words) ? (w_start + 32) : tile_words;
+
+    for (int wi = w_start; wi < w_end; ++wi) {
+      const uint32_t ew = s_words[wi];
+      if (ew == 0xFFFFFFFFu) {
+        continue;  // All 32 tokens allowed -> zero HBM write traffic.
+      }
+      const int64_t c = ((tile_base + static_cast<int64_t>(wi)) << 5) + static_cast<int64_t>(lane);
+      if (c < v_local && (((ew >> lane) & 1u) == 0u)) {
         if constexpr (std::is_same_v<LogitT, __nv_bfloat16>) {
           row_logits[c] = neg_inf_bf16();
         } else {
           row_logits[c] = neg_inf_f();
         }
       }
-    } else if (col_base + 32ll <= eff_local_vocab) {
-      // Fast path: all 32 columns lie strictly inside effective_local_vocab (<= v_local).
-      const int64_t word_idx = word_offset + lw;
-      if (word_idx < bitmask_stride) {
-        const uint32_t w = static_cast<uint32_t>(row_mask[word_idx]);
-        if (w == 0xFFFFFFFFu) {
-          continue;  // All 32 tokens allowed -> zero DRAM write traffic!
-        }
-        if (((w >> lane) & 1u) == 0u) {
-          if constexpr (std::is_same_v<LogitT, __nv_bfloat16>) {
-            row_logits[c] = neg_inf_bf16();
-          } else {
-            row_logits[c] = neg_inf_f();
-          }
-        }
-      }
-    } else {
-      // Boundary word straddling effective_local_vocab.
-      if (c < v_local) {
-        bool mask_out = (c >= eff_local_vocab);
-        if (!mask_out) {
-          const int64_t word_idx = word_offset + lw;
-          if (word_idx < bitmask_stride) {
-            const uint32_t w = static_cast<uint32_t>(row_mask[word_idx]);
-            mask_out = (((w >> lane) & 1u) == 0u);
-          }
-        }
-        if (mask_out) {
-          if constexpr (std::is_same_v<LogitT, __nv_bfloat16>) {
-            row_logits[c] = neg_inf_bf16();
-          } else {
-            row_logits[c] = neg_inf_f();
-          }
-        }
-      }
+    }
+
+    if (tile + grid_stride < num_tiles) {
+      __syncthreads();
     }
   }
 }
@@ -3561,7 +3579,7 @@ static void apply_local_grammar_bitmask_inplace(
 
   const int64_t eff_v = std::min<int64_t>(v_local, effective_local_vocab);
   const int64_t total_words = (v_local + 31ll) >> 5;
-  int64_t grid_x = (total_words + 63ll) >> 6;  // 64 words (2048 cols) per CTA
+  int64_t grid_x = (total_words + 255ll) >> 8;  // 256 words (8192 cols) per CTA
   if (grid_x < 1ll) grid_x = 1ll;
   if (grid_x > 64ll) grid_x = 64ll;
   const dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(num_masks));
@@ -4353,7 +4371,9 @@ static inline int choose_ar_blocks(int64_t total_bytes, int64_t total_items, int
     }
   }
 
-  blocks = std::max<int64_t>(1, std::min<int64_t>(blocks, kMaxCTAs));
+  static constexpr int64_t kMaxArCTAs = 128ll;
+  blocks = std::max<int64_t>(
+      1, std::min<int64_t>(blocks, std::min<int64_t>(static_cast<int64_t>(kMaxCTAs), kMaxArCTAs)));
   if (total_items > 0 && blocks > total_items) {
     blocks = total_items;
   }

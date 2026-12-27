@@ -34,12 +34,20 @@
       "spdx": "MIT"
     },
     {
+      "path": "docker/csrc/fp8_mqa_logits_4h_sm120.cu",
+      "spdx": "Apache-2.0"
+    },
+    {
       "path": "docker/csrc/mxfp8_smallm_sm120.cu",
-      "spdx": "MIT"
+      "spdx": "Apache-2.0"
     },
     {
       "path": "docker/csrc/pcie_tp2_bulk_ar.cu",
-      "spdx": "MIT"
+      "spdx": "Apache-2.0"
+    },
+    {
+      "path": "docker/csrc/topk_per_row_sm120.cu",
+      "spdx": "Apache-2.0"
     },
     {
       "path": "docker/patches/patch-sm120.py",
@@ -76,6 +84,53 @@
     {
       "path": "docker/patches/patch-waveb6.py",
       "spdx": "MIT"
+    },
+    {
+      "path": "docker/patches/patch-waveb7.py",
+      "spdx": "MIT"
+    }
+  ],
+  "credits": [
+    {
+      "author": "Mistral AI & NVIDIA",
+      "repo": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "commit": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+      "kind": "upstream",
+      "what": "NemoChonk-Nano-95B-A7B-Preview base model (MXFP4 MoE + native MTP + Pixtral Vision)"
+    },
+    {
+      "author": "Mistral AI",
+      "repo": "https://github.com/mistral/Mistral5-NemoChonk-Preview",
+      "commit": "16916ca8d880553d3fa46e40715654c1b6d2f2c3",
+      "kind": "upstream",
+      "what": "Mistral 5 vLLM preview plugin (DSA sparse-MQA, Pixtral vision, parsers, Green-stream MoE overlap)"
+    },
+    {
+      "author": "abliter8-ai",
+      "repo": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw",
+      "commit": "5635400964cc8f278d1d2ea9c03d441e66a5d241",
+      "kind": "checkpoint",
+      "what": "FITQ 2.0 3.15 bpw mixed fq2p5..fq4 routed experts (with dead-neuron output_mask) and MTP s125 fq3 head"
+    },
+    {
+      "author": "chleba",
+      "repo": "https://huggingface.co/chleba/breadchonk-nano-95b-lora",
+      "commit": "65b79484bf5e30dfce7974b56f739c64711433ff",
+      "kind": "adapted",
+      "what": "BreadChonk v3 JEPA rsLoRA adapter merged in FP32 onto all 88 DSA and shared-expert targets"
+    },
+    {
+      "author": "vLLM & FlashInfer",
+      "repo": "https://github.com/vllm-project/vllm",
+      "commit": "f8d35134050854e7f3fabae9d16a070d98132e05",
+      "kind": "upstream",
+      "what": "vLLM nightly serving engine, FlashInfer 0.7.6.post1 PCIe IPC all-reduce & FP8 TC, and fastsafetensors L2 reload"
+    },
+    {
+      "author": "Henry Zhu (@maknee)",
+      "repo": "https://maknee.github.io/blog/2025/Maybe-Consider-Putting-Cutlass-In-Your-CUDA-Kernels/",
+      "kind": "inspired",
+      "what": "ptxas cutlass kernel-name SASS scheduling pass on SM120 FITQ 2.0 prefill TC kernels (-2.0% to -2.3% across M=128..2048)"
     }
   ]
 }

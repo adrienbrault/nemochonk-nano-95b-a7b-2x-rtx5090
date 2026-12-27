@@ -1,5 +1,5 @@
 {
-  "notes": "Served release r12-waveb6: FITQ 2.0 3.15 bpw + BreadChonk v3 rsLoRA + MTP s125 fq3 + Pixtral Vision (online MXFP8) + 1,756,794 GPU KV pool (6.80 GB, 1M window) + SM120 FITQ 2.0 v3 / MXFP8 small-M TC (kSafeScale + M=1 GEMV + BM=32/64 + 8 MiB Split-K pool) / BF16 fused router+topk / 4-subslot pipelined TP2 PCIe IPC bulk & fused C++ distributed stochastic MTP sampler + SM120 PTX e2m1x2 NVFP4 KV dequant + bit-packed unique-row BF16 Sparse-MQA prefill gather >32K + MTP L40 atomic cache-only prefill + local-shard grammar bitmask + per_row sparse indexer top-k + CUDA Green Context (144 SMs) + Level 2 sleep/wake on two RTX 5090s (TP=2, SM120).",
+  "notes": "Served release r13-waveb7 (Wave B7.1): FITQ 2.0 3.15 bpw + BreadChonk v3 rsLoRA + MTP s125 fq3 + Pixtral Vision (online MXFP8) + 1,756,794 GPU KV pool (6.80 GB, 1M window) + 6 SM120 CUDA exts (0 spills): FITQ 2.0 v3 & ptxas cutlass prefill TC, MXFP8 W8A16 kSafeScale + M=1 GEMV + BM=32/64 (N>=256 guard), BF16 fused router+topk, 4-subslot pipelined TP2 PCIe IPC bulk & coalesced 256-word grammar + dist stochastic MTP sampler, persistent work-balanced 4H FP8 MQA indexer, hybrid Split-K/streaming per-row top-k + SM120 PTX e2m1x2 NVFP4 KV + compacted >32K gather (min_subchunk=512) + MTP cache-only prefill w/ HBM embed reuse + Green Context 144 (decode + eager prefill) + GDN MAX_GEMV_BATCH=4 + Level 2 sleep/wake on two RTX 5090s (TP=2, SM120).",
   "model": "nemochonk-nano-95b-a7b",
   "vision": true,
   "context_window": 1032192,
@@ -39,8 +39,8 @@
     "determinism_advisory": "Mistral 5 GDN linear-attention kernels are not batch-invariant across concurrent batch shapes; identical greedy requests may fork at near-tie tokens."
   },
   "env": {
-    "NEMOCHONK_IMAGE_DIGEST": "sha256:9d083820f7349e0d94344f2d283d23f35798c08e3b38134187ddf444de4bec44",
-    "NEMOCHONK_IMAGE": "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:9d083820f7349e0d94344f2d283d23f35798c08e3b38134187ddf444de4bec44",
+    "NEMOCHONK_IMAGE_DIGEST": "sha256:3ee59c302c5a2e21cd4fed6a5ff8c4a5c220ea5d3d7cc1f4b5aa424cf233c6d6",
+    "NEMOCHONK_IMAGE": "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:3ee59c302c5a2e21cd4fed6a5ff8c4a5c220ea5d3d7cc1f4b5aa424cf233c6d6",
     "CACHE_ROOT": "/var/cache/nemochonk-nano-95b-a7b",
     "MODEL_DIR": "/models/nemochonk-nano-fitq2-breadchonk",
     "FITQ_DIR": "/models/nemochonk-nano-fitq2-breadchonk/fitq2-shards"

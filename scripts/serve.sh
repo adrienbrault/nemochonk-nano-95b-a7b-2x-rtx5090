@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Launch Mistral 5 NemoChonk-Nano-95B-A7B (FITQ 2.0 3.15 bpw + BreadChonk v3 + Vision + MTP=3)
-# in vLLM (TP=2 on 2x RTX 5090, SM120, Wave B6.4 audited + Level 2 sleep/wake).
+# in vLLM (TP=2 on 2x RTX 5090, SM120, Wave B7.1 audited + Level 2 sleep/wake).
 #
 # Paths come from scripts/host.env (copy scripts/host.env.example and source it):
 #   MODEL_DIR        exported Mistral-format checkpoint dir, mounted read-only
 #   FITQ_DIR         pre-packed TP2 FITQ 2.0 shard dir (default: $MODEL_DIR/fitq2-shards)
 #   CACHE_ROOT       per-image compile and kernel cache root
-#   NEMOCHONK_IMAGE  image ref or sha256 ID; defaults to the pinned GHCR r12-waveb6 digest
+#   NEMOCHONK_IMAGE  image ref or sha256 ID; defaults to the pinned GHCR r13-waveb7 digest
 #
 # All overlay switches and rollbacks are documented in docs/CONFIGURATION.md.
 # Validate before booting:
@@ -18,7 +18,7 @@ set -euo pipefail
 NAME=nemochonk-nano-95b-a7b
 PORT=18022
 IMAGE_REPO=ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090
-IMAGE_DIGEST=${NEMOCHONK_IMAGE_DIGEST:-sha256:9d083820f7349e0d94344f2d283d23f35798c08e3b38134187ddf444de4bec44}
+IMAGE_DIGEST=${NEMOCHONK_IMAGE_DIGEST:-sha256:3ee59c302c5a2e21cd4fed6a5ff8c4a5c220ea5d3d7cc1f4b5aa424cf233c6d6}
 [[ $IMAGE_DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || {
   echo "NEMOCHONK_IMAGE_DIGEST=$IMAGE_DIGEST: expected sha256:..." >&2
   exit 1
@@ -68,7 +68,7 @@ DOCKER=(
   -e FLAN_ML5_NVFP4_PTX_DEQUANT=1
   -e FLAN_ML5_NVFP4_PREFILL_COMPACT=1
   -e FLAN_ML5_NVFP4_PREFILL_COMPACT_MIN_TOKENS=128
-  -e FLAN_ML5_NVFP4_PREFILL_COMPACT_MIN_SUBCHUNK=2048
+  -e FLAN_ML5_NVFP4_PREFILL_COMPACT_MIN_SUBCHUNK=512
 
   # SM120 FITQ 2.0 v3, MXFP8 small-M TC (kSafeScale + M=1 GEMV + BM=32/64), BF16 fused router+topk
   -e FLAN_ML5_FAST_MXFP8_GEMV=1
@@ -76,6 +76,7 @@ DOCKER=(
   -e FLAN_ML5_MXFP8_TC_MODE=w8a16
   -e FLAN_ML5_MXFP8_SAFE_SCALES=1
   -e FLAN_ML5_FAST_MXFP8_MAX_M=64
+  -e FLAN_ML5_FAST_MXFP8_LARGE_M_MAX_ELEMS=12582912
   -e FLAN_ML5_FAST_FP32_GATE=1
   -e FLAN_ML5_BF16_GATE_SM120=1
   -e FLAN_ML5_FUSED_ROUTER_TOPK=1
@@ -89,6 +90,7 @@ DOCKER=(
   # Fused MTP=3 graph, cache-only L40 prefill, Tekken-Latin shortlist, dist sampling, local grammar
   -e FLAN_ML5_FUSED_MTP_GRAPH=1
   -e FLAN_ML5_MTP_CACHE_ONLY_PREFILL=1
+  -e FLAN_ML5_MTP_PREFILL_REUSE_EMBED=1
   -e FLAN_ML5_MTP_LOCAL_ARGMAX=1
   -e FLAN_ML5_MTP_DRAFT_SHORTLIST_MODE=latin
   -e FLAN_ML5_MTP_DRAFT_SHORTLIST_V=65536
@@ -103,6 +105,7 @@ DOCKER=(
   -e FLAN_ML5_PCIE_BULK_AR=1
   -e FLAN_ML5_PCIE_BULK_AR_PREFER_OVER_FI=1
   -e FLAN_ML5_PCIE_BULK_AR_PREFER_OVER_FI_ELEMS=147456
+  -e FLAN_ML5_PCIE_BULK_AR_PREFILL_BLOCKS=26
   -e FLAN_ML5_PCIE_BULK_AR_INT8_PREFILL=0
   -e FLAN_ML5_PCIE_BULK_PDL=1
   -e FLAN_ML5_PCIE_BULK_AG=1
@@ -114,7 +117,15 @@ DOCKER=(
   -e FLAN_ML5_MOE_OVERLAP_GREEN_SM_COUNT=144
   -e FLAN_ML5_MOE_OVERLAP_GREEN_MIN_TOKENS=16
   -e FLAN_ML5_PREFILL_MOE_OVERLAP=1
+  -e FLAN_ML5_PREFILL_GREEN_SM_COUNT=144
+  -e FLAN_ML5_PREFILL_GREEN_MIN_TOKENS=129
+  -e FLAN_ML5_PREFILL_SIDE_EPILOGUE=0
   -e FLAN_ML5_GDP_ZERO_COPY=1
+  -e FLAN_ML5_GDP_MAX_GEMV_BATCH=4
+  -e FLAN_ML5_INDEXER_NATIVE_NEXT_N=1
+  -e FLAN_ML5_INDEXER_4H_SM120=1
+  -e FLAN_ML5_INDEXER_4H_PREFILL_SM120=1
+  -e FLAN_ML5_TOPK_SM120=1
 
   # Disable telemetry
   -e DO_NOT_TRACK=1

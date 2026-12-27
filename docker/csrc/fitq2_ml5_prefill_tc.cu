@@ -732,8 +732,11 @@ __device__ __forceinline__ float fitq2_tc_gemm_dispatch(
 //   mid_sum  = sum_128(float(mid_rot))                   -> FP32 [R_valid, I / 128]
 // Grid: (I / 128, max_tiles), Block: 256 (8 warps = 128 output rows)
 // ============================================================================
+// NOTE: "cutlass_" prefix enables CUDA 13.0 ptxas SM120 LDS/HMMA interleaving
+// pass (-1.9% to -2.3% across M=128..2048 on real L03 shard, 0/0/0 spills,
+// identical 2 CTAs/SM occupancy at 128 regs; inspired by @maknee).
 template <bool kIndexedX>
-__global__ __launch_bounds__(256, 2) void fitq2_prefill_w1_tc_kernel(
+__global__ __launch_bounds__(256, 2) void cutlass_fitq2_prefill_w1_tc_kernel(
     const __nv_bfloat16* __restrict__ x_rot,         // [M, K] if kIndexedX else [R, K]
     const float* __restrict__ sum_x,                 // [M] if kIndexedX else [R]
     const int32_t* __restrict__ sorted_tok_ids,      // [R]
@@ -899,7 +902,9 @@ __global__ __launch_bounds__(256, 2) void fitq2_prefill_w1_tc_kernel(
 //   out_f32[tok_id, n] += y2  (FP32 atomicAdd into L2-resident out_f32)
 // Grid: (H / 128, max_tiles), Block: 256 (8 warps = 128 output rows)
 // ============================================================================
-__global__ __launch_bounds__(256, 2) void fitq2_prefill_w2_tc_kernel(
+// NOTE: "cutlass_" prefix enables CUDA 13.0 ptxas SM120 LDS/HMMA interleaving
+// pass (0/0/0 spills, identical 2 CTAs/SM occupancy at 128 regs).
+__global__ __launch_bounds__(256, 2) void cutlass_fitq2_prefill_w2_tc_kernel(
     const __nv_bfloat16* __restrict__ mid_rot,       // [R, K] (compacted sorted order)
     const float* __restrict__ mid_sum,               // [R, K / 128]
     const int32_t* __restrict__ sorted_tok_ids,      // [R]
@@ -1253,7 +1258,7 @@ void fitq2_ml5_prefill_tc_forward(
     const float cs = static_cast<float>(clamp_scale);
     const float inv_cs = (cs > 0.0f) ? (1.0f / cs) : 0.0f;
     if (shared_w1_suh) {
-      fitq2_prefill_w1_tc_kernel<true><<<grid_w1, 256, smem_tc, stream>>>(
+      cutlass_fitq2_prefill_w1_tc_kernel<true><<<grid_w1, 256, smem_tc, stream>>>(
           x_rot_ptr,
           sum_x_ptr,
           sorted_tok_ptr,
@@ -1270,7 +1275,7 @@ void fitq2_ml5_prefill_tc_forward(
           mid_sum_ptr,
           H, I, cs, inv_cs);
     } else {
-      fitq2_prefill_w1_tc_kernel<false><<<grid_w1, 256, smem_tc, stream>>>(
+      cutlass_fitq2_prefill_w1_tc_kernel<false><<<grid_w1, 256, smem_tc, stream>>>(
           x_rot_ptr,
           sum_x_ptr,
           sorted_tok_ptr,
@@ -1293,7 +1298,7 @@ void fitq2_ml5_prefill_tc_forward(
   {
     const dim3 grid_w2(H / 128, max_tiles);
     const size_t smem_tc = static_cast<size_t>(2) * kStageElems * sizeof(__nv_bfloat16);
-    fitq2_prefill_w2_tc_kernel<<<grid_w2, 256, smem_tc, stream>>>(
+    cutlass_fitq2_prefill_w2_tc_kernel<<<grid_w2, 256, smem_tc, stream>>>(
         mid_rot_ptr,
         mid_sum_ptr,
         sorted_tok_ptr,
