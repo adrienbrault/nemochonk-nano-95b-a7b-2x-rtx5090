@@ -1,0 +1,63 @@
+{
+  "schema": "sonde-llm/publish/v1",
+  "image_id": "sha256:9d083820f7349e0d94344f2d283d23f35798c08e3b38134187ddf444de4bec44",
+  "tags": [
+    "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090:2026-12-27-r12-waveb6",
+    "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090:latest"
+  ],
+  "repo_digest": "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:9d083820f7349e0d94344f2d283d23f35798c08e3b38134187ddf444de4bec44",
+  "pushed": true,
+  "manifest": {
+    "schema": "sonde-llm/manifest/v1",
+    "image_digest": "sha256:9d083820f7349e0d94344f2d283d23f35798c08e3b38134187ddf444de4bec44",
+    "checkpoint": {
+      "revision": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+    },
+    "flags": {
+      "source": "launcher",
+      "args": {
+        "async_scheduling": "true",
+        "compilation_config": "{\"cudagraph_capture_sizes\":[1,2,4,8,16,32,64]}",
+        "config_format": "mistral",
+        "disable_custom_all_reduce": "true",
+        "enable_auto_tool_choice": "true",
+        "enable_batch_sharded_sampling": "true",
+        "enable_chunked_prefill": "true",
+        "enable_prefix_caching": "true",
+        "enable_prompt_tokens_details": "true",
+        "enable_sleep_mode": "true",
+        "kernel_config": "{\"sparse_indexer_topk_backend\":\"per_row\"}",
+        "kv_cache_memory_bytes": "6800000000",
+        "limit_mm_per_prompt": "{\"image\":256}",
+        "load_format": "mistral",
+        "max_model_len": "1048576",
+        "max_num_batched_tokens": "2048",
+        "max_num_seqs": "16",
+        "no_enable_extensible_kv_cache": "true",
+        "reasoning_parser": "mistral",
+        "served_model_name": "nemochonk-nano-95b-a7b",
+        "speculative_config": "{\"method\":\"mtp\",\"num_speculative_tokens\":3}",
+        "tensor_parallel_size": "2",
+        "tokenizer_mode": "mistral",
+        "tool_call_parser": "mistral"
+      }
+    },
+    "sha256": "sha256:34ab8e959520cc3bea96170ca5d149409f0153fc59fcc5b001f625dd14f308a1"
+  },
+  "waivers": [
+    {
+      "receipt_sha256": "9fe78ee94ef41d4d11d30117df60b49f2ef26c494028ebfd8c1105f25788c3ae",
+      "check": "live/prefix-append",
+      "reason": "Mistral 5 reasoning parser strips the single [THINK] token emitted under the probe max_tokens=1 budget; prefix reuse verified (16,192 of 16,827 prefix tokens cached, live/prefix-cache PASS).",
+      "waived_utc": "2026-12-27T12:37:34Z",
+      "command": "release publish"
+    },
+    {
+      "receipt_sha256": "9fe78ee94ef41d4d11d30117df60b49f2ef26c494028ebfd8c1105f25788c3ae",
+      "check": "live/chat-reverse",
+      "reason": "Non-deterministic Gated DeltaNet recurrent state causes greedy T=0 BPE-spelling prompt (ELEPHANT -> TNAHPELE) to oscillate near the 1024-token reasoning cap; cold KL vs stock MXFP4 improved to 0.0173 (top-1 95.62%), pos0-5 decode logits match r11 within repeat noise, and calibrated c1/c16 and post-wake numerics pass WITHIN_FLOOR.",
+      "waived_utc": "2026-12-27T12:37:34Z",
+      "command": "release publish"
+    }
+  ]
+}

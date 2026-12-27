@@ -1,5 +1,5 @@
 {
-  "notes": "Served release r11-waveb5: FITQ 2.0 3.15 bpw + BreadChonk v3 rsLoRA + MTP s125 fq3 + Pixtral Vision (online MXFP8) + 1,756,794 GPU KV pool (6.80 GB, 1M window) + SM120 FITQ 2.0 v3 / MXFP8 small-M TC / BF16 fused router+topk / TP2 PCIe IPC bulk & fused C++ distributed stochastic MTP sampler + local-shard grammar bitmask + per_row sparse indexer top-k + CUDA Green Context (144 SMs) + Level 2 sleep/wake on two RTX 5090s (TP=2, SM120).",
+  "notes": "Served release r12-waveb6: FITQ 2.0 3.15 bpw + BreadChonk v3 rsLoRA + MTP s125 fq3 + Pixtral Vision (online MXFP8) + 1,756,794 GPU KV pool (6.80 GB, 1M window) + SM120 FITQ 2.0 v3 / MXFP8 small-M TC (kSafeScale + M=1 GEMV + BM=32/64 + 8 MiB Split-K pool) / BF16 fused router+topk / 4-subslot pipelined TP2 PCIe IPC bulk & fused C++ distributed stochastic MTP sampler + SM120 PTX e2m1x2 NVFP4 KV dequant + bit-packed unique-row BF16 Sparse-MQA prefill gather >32K + MTP L40 atomic cache-only prefill + local-shard grammar bitmask + per_row sparse indexer top-k + CUDA Green Context (144 SMs) + Level 2 sleep/wake on two RTX 5090s (TP=2, SM120).",
   "model": "nemochonk-nano-95b-a7b",
   "vision": true,
   "context_window": 1032192,
@@ -13,7 +13,7 @@
   "efforts": ["low", "high", "max"],
   "interconnect": "pcie",
   "day0_accept": {
-    "day0-allreduce": "serve.sh sets VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1 and FLAN_ML5_PCIE_BULK_AR=1: TP2 all-reduces run over PCIe IPC, not NCCL.",
+    "day0-allreduce": "serve.sh sets VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1 and FLAN_ML5_PCIE_BULK_AR=1: TP2 all-reduces run over PCIe IPC and custom SM120 4-subslot pipelined PCIe IPC bulk kernels, not NCCL.",
     "day0-kv-dtype": "Mistral 5 sparse-MQA uses custom 288B NVFP4 KV cache (FLAN_ML5_NVFP4_KV=1) + FP8 indexer rather than standard --kv-cache-dtype."
   },
   "telemetry": {
@@ -39,8 +39,8 @@
     "determinism_advisory": "Mistral 5 GDN linear-attention kernels are not batch-invariant across concurrent batch shapes; identical greedy requests may fork at near-tie tokens."
   },
   "env": {
-    "NEMOCHONK_IMAGE_DIGEST": "sha256:ea7e3d7ac469965277e1e974bee745c9e93c366a1cd33ea70adfd37913c37ef0",
-    "NEMOCHONK_IMAGE": "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:ea7e3d7ac469965277e1e974bee745c9e93c366a1cd33ea70adfd37913c37ef0",
+    "NEMOCHONK_IMAGE_DIGEST": "sha256:9d083820f7349e0d94344f2d283d23f35798c08e3b38134187ddf444de4bec44",
+    "NEMOCHONK_IMAGE": "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:9d083820f7349e0d94344f2d283d23f35798c08e3b38134187ddf444de4bec44",
     "CACHE_ROOT": "/var/cache/nemochonk-nano-95b-a7b",
     "MODEL_DIR": "/models/nemochonk-nano-fitq2-breadchonk",
     "FITQ_DIR": "/models/nemochonk-nano-fitq2-breadchonk/fitq2-shards"

@@ -72,6 +72,10 @@
     {
       "path": "docker/patches/patch-waveb5.py",
       "spdx": "MIT"
+    },
+    {
+      "path": "docker/patches/patch-waveb6.py",
+      "spdx": "MIT"
     }
   ]
 }

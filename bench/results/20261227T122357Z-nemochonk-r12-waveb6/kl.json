@@ -1,0 +1,247 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r12-waveb6",
+  "candidate_image_digest": "sha256:9d083820f7349e0d94344f2d283d23f35798c08e3b38134187ddf444de4bec44",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.01732203609612706,
+  "p95_kl": 0.07840951006252131,
+  "max_kl": 0.33806623777636857,
+  "top1_agreement": 0.9561510353227771,
+  "top5_agreement": 0.8859926918392084,
+  "mean_abs_delta_logprob": 0.10219775174960083,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.009458858485610972,
+      "top1_agreement": 0.9736346516007532
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.018235419821383297,
+      "top1_agreement": 0.959079283887468
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.030452861783778203,
+      "top1_agreement": 0.9090909090909091
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.016398048266321977,
+      "top1_agreement": 0.9675810473815462
+    }
+  ],
+  "worst": [
+    {
+      "item": "prose-explain",
+      "category": "prose",
+      "position": 20,
+      "kl": 0.33806623777636857,
+      "token": ".",
+      "context": " fall of the sea, caused mainly by the Moon's gravity",
+      "reference_top": [
+        {
+          "token": ".",
+          "prob": 0.395
+        },
+        {
+          "token": " pulling",
+          "prob": 0.132
+        },
+        {
+          "token": " acting",
+          "prob": 0.117
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": ".",
+          "prob": 0.523
+        },
+        {
+          "token": ".\n\n",
+          "prob": 0.119
+        },
+        {
+          "token": ",",
+          "prob": 0.093
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 27,
+      "kl": 0.29550445789456153,
+      "token": " Ana",
+      "context": " pet: a cat, a dog or a parrot.",
+      "reference_top": [
+        {
+          "token": " Each",
+          "prob": 0.465
+        },
+        {
+          "token": " The",
+          "prob": 0.135
+        },
+        {
+          "token": " Ben",
+          "prob": 0.083
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " The",
+          "prob": 0.169
+        },
+        {
+          "token": " Ana",
+          "prob": 0.162
+        },
+        {
+          "token": " Each",
+          "prob": 0.157
+        }
+      ]
+    },
+    {
+      "item": "prose-explain",
+      "category": "prose",
+      "position": 121,
+      "kl": 0.255751418123727,
+      "token": " ranges",
+      "context": " the largest range; when they sit at right angles, the",
+      "reference_top": [
+        {
+          "token": " smaller",
+          "prob": 0.231
+        },
+        {
+          "token": " range",
+          "prob": 0.17
+        },
+        {
+          "token": " ne",
+          "prob": 0.084
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " range",
+          "prob": 0.285
+        },
+        {
+          "token": " smaller",
+          "prob": 0.118
+        },
+        {
+          "token": " t",
+          "prob": 0.107
+        }
+      ]
+    },
+    {
+      "item": "structured-json",
+      "category": "structured",
+      "position": 5,
+      "kl": 0.2528621689616588,
+      "token": "\":",
+      "context": "{\n  \"service",
+      "reference_top": [
+        {
+          "token": "\":",
+          "prob": 0.503
+        },
+        {
+          "token": "Name",
+          "prob": 0.087
+        },
+        {
+          "token": "Type",
+          "prob": 0.058
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "\":",
+          "prob": 0.418
+        },
+        {
+          "token": "Name",
+          "prob": 0.287
+        },
+        {
+          "token": "Workspace",
+          "prob": 0.068
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 106,
+      "kl": 0.24739510760573089,
+      "token": " Checking",
+      "context": " Chloe owns the cat, and Ben owns the dog.",
+      "reference_top": [
+        {
+          "token": " Ben",
+          "prob": 0.363
+        },
+        {
+          "token": "</s>",
+          "prob": 0.127
+        },
+        {
+          "token": " However",
+          "prob": 0.077
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ben",
+          "prob": 0.46
+        },
+        {
+          "token": "</s>",
+          "prob": 0.141
+        },
+        {
+          "token": " This",
+          "prob": 0.08
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}

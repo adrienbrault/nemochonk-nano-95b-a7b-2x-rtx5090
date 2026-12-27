@@ -1,10 +1,10 @@
-<svg data-source-sha256="spec=sha256:63309ae5aab51564dd8b90525f541e37b235bdbbb689ab96a817240f1d2e5cd5 row1=sha256:466a7a1b0e074fd91af31906d31ecd5cd77b53ff2491198040ce5dbc9a944b73 row2=sha256:8ecb213156ee5bbcfaa8068dd0fcd66109868d89ae91a996fdf6d4407f7271c4 row3=sha256:a98893e303115716b86fdefff396414242ff7666ce34d1d0eabd09b923780a6e row4=sha256:8a274d4a50e1c8e2073c0f04255981c01a8376805b5bf26da56d413f7d5bd683" font-family="DejaVu Sans, Arial, sans-serif" height="900" role="img" viewBox="0 0 1280 720" width="1600" xmlns="http://www.w3.org/2000/svg">
+<svg data-source-sha256="spec=sha256:8e206eac82bc8a315fb3401d6deb234c139a8af4e7b9e99839d547b3bc014f41 row1=sha256:466a7a1b0e074fd91af31906d31ecd5cd77b53ff2491198040ce5dbc9a944b73 row2=sha256:8ecb213156ee5bbcfaa8068dd0fcd66109868d89ae91a996fdf6d4407f7271c4 row3=sha256:a98893e303115716b86fdefff396414242ff7666ce34d1d0eabd09b923780a6e row4=sha256:8a274d4a50e1c8e2073c0f04255981c01a8376805b5bf26da56d413f7d5bd683 row5=sha256:235619ac3d9a17c87f8801c8093ea17e71351263f7e44807c80a70deac4f267f" font-family="DejaVu Sans, Arial, sans-serif" height="900" role="img" viewBox="0 0 1280 720" width="1600" xmlns="http://www.w3.org/2000/svg">
 <title>NemoChonk-Nano-95B-A7B serving history · 2 × RTX 5090</title>
 <desc>Release measurements in chronological order. Each data point has an exact-value tooltip.</desc>
 <rect fill="#0e151f" height="100%" width="100%"/>
 <text fill="#f0f3f6" font-size="31" font-weight="700" x="18" y="37">NemoChonk-Nano-95B-A7B serving history · 2 × RTX 5090</text>
-<text fill="#afc0d3" font-size="14" x="18" y="62">4 measurements  ·  2026-12-26 – 2026-12-27 UTC</text>
-<text fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end" x="1262" y="62">Latest values · r11-waveb5</text>
+<text fill="#afc0d3" font-size="14" x="18" y="62">5 measurements  ·  2026-12-26 – 2026-12-27 UTC</text>
+<text fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end" x="1262" y="62">Latest values · r12-waveb6</text>
 <g>
 <rect fill="#151f2c" height="268.32" rx="12" stroke="#293649" width="1244" x="18" y="78"/>
 <text fill="#f0f3f6" font-size="24" font-weight="700" x="38" y="107">Per-stream decode</text>
@@ -18,82 +18,99 @@
 <line stroke="#344355" stroke-width="0.8" x1="73" x2="1090.5" y1="155" y2="155"/>
 <text fill="#afc0d3" font-size="11" text-anchor="end" x="66" y="158.5">600</text>
 <text fill="#afc0d3" font-size="12" text-anchor="middle" x="73" y="338.3">r2-fitq2</text>
-<text fill="#afc0d3" font-size="12" text-anchor="middle" x="412.2" y="338.3">r10-waveb5</text>
-<text fill="#afc0d3" font-size="12" text-anchor="middle" x="751.3" y="338.3">r10-perrow</text>
-<text fill="#afc0d3" font-size="12" text-anchor="middle" x="1090.5" y="338.3">r11-waveb5</text>
-<line stroke="#f2c487" stroke-dasharray="3 5" stroke-width="1" x1="242.6" x2="242.6" y1="155" y2="320.3">
+<text fill="#afc0d3" font-size="12" text-anchor="middle" x="327.4" y="338.3">r10-waveb5</text>
+<text fill="#afc0d3" font-size="12" text-anchor="middle" x="581.8" y="338.3">r10-perrow</text>
+<text fill="#afc0d3" font-size="12" text-anchor="middle" x="836.1" y="338.3">r11-waveb5</text>
+<text fill="#afc0d3" font-size="12" text-anchor="middle" x="1090.5" y="338.3">r12-waveb6</text>
+<line stroke="#f2c487" stroke-dasharray="3 5" stroke-width="1" x1="200.2" x2="200.2" y1="155" y2="320.3">
 <title>Recorded benchmark workload changed</title>
 </line>
-<rect fill="#443a2b" height="15" rx="4" width="15" x="235.08333333333334" y="155"/>
-<text fill="#f2c487" font-size="10.5" font-weight="700" text-anchor="middle" x="242.6" y="166.5">1</text>
+<rect fill="#443a2b" height="15" rx="4" width="15" x="192.6875" y="155"/>
+<text fill="#f2c487" font-size="10.5" font-weight="700" text-anchor="middle" x="200.2" y="166.5">1</text>
 <circle cx="73" cy="253.2" fill="#65dfc5" r="2.6" stroke="#65dfc5" stroke-width="1.3">
 <title>r2-fitq2 · 2026-12-26 UTC · Per-stream decode c1: 243.648</title>
 </circle>
-<circle cx="412.2" cy="178.7" fill="#65dfc5" r="2.6" stroke="#65dfc5" stroke-width="1.3">
+<circle cx="327.4" cy="178.7" fill="#65dfc5" r="2.6" stroke="#65dfc5" stroke-width="1.3">
 <title>r10-waveb5 · 2026-12-27 UTC · Per-stream decode c1: 513.946</title>
 </circle>
-<line stroke="#65dfc5" stroke-width="2.8" x1="412.2" x2="751.3" y1="178.7" y2="199.3"/>
-<circle cx="751.3" cy="199.3" fill="#65dfc5" r="2.6" stroke="#65dfc5" stroke-width="1.3">
+<line stroke="#65dfc5" stroke-width="2.8" x1="327.4" x2="581.8" y1="178.7" y2="199.3"/>
+<circle cx="581.8" cy="199.3" fill="#65dfc5" r="2.6" stroke="#65dfc5" stroke-width="1.3">
 <title>r10-perrow · 2026-12-27 UTC · Per-stream decode c1: 439.29</title>
 </circle>
-<line stroke="#65dfc5" stroke-width="2.8" x1="751.3" x2="1090.5" y1="199.3" y2="188.3"/>
-<circle cx="1090.5" cy="188.3" fill="#65dfc5" r="4" stroke="#65dfc5" stroke-width="1.3">
+<line stroke="#65dfc5" stroke-width="2.8" x1="581.8" x2="836.1" y1="199.3" y2="188.3"/>
+<circle cx="836.1" cy="188.3" fill="#65dfc5" r="2.6" stroke="#65dfc5" stroke-width="1.3">
 <title>r11-waveb5 · 2026-12-27 UTC · Per-stream decode c1: 478.97</title>
+</circle>
+<line stroke="#65dfc5" stroke-width="2.8" x1="836.1" x2="1090.5" y1="188.3" y2="183.6"/>
+<circle cx="1090.5" cy="183.6" fill="#65dfc5" r="4" stroke="#65dfc5" stroke-width="1.3">
+<title>r12-waveb6 · 2026-12-27 UTC · Per-stream decode c1: 496.276</title>
 </circle>
 <circle cx="73" cy="283.2" fill="#8db7ff" r="2.6" stroke="#8db7ff" stroke-width="1.3">
 <title>r2-fitq2 · 2026-12-26 UTC · Per-stream decode c4: 134.677</title>
 </circle>
-<circle cx="412.2" cy="235.9" fill="#8db7ff" r="2.6" stroke="#8db7ff" stroke-width="1.3">
+<circle cx="327.4" cy="235.9" fill="#8db7ff" r="2.6" stroke="#8db7ff" stroke-width="1.3">
 <title>r10-waveb5 · 2026-12-27 UTC · Per-stream decode c4: 306.415</title>
 </circle>
-<line stroke="#8db7ff" stroke-width="2.8" x1="412.2" x2="751.3" y1="235.9" y2="237.6"/>
-<circle cx="751.3" cy="237.6" fill="#8db7ff" r="2.6" stroke="#8db7ff" stroke-width="1.3">
+<line stroke="#8db7ff" stroke-width="2.8" x1="327.4" x2="581.8" y1="235.9" y2="237.6"/>
+<circle cx="581.8" cy="237.6" fill="#8db7ff" r="2.6" stroke="#8db7ff" stroke-width="1.3">
 <title>r10-perrow · 2026-12-27 UTC · Per-stream decode c4: 300.238</title>
 </circle>
-<line stroke="#8db7ff" stroke-width="2.8" x1="751.3" x2="1090.5" y1="237.6" y2="242.1"/>
-<circle cx="1090.5" cy="242.1" fill="#8db7ff" r="4" stroke="#8db7ff" stroke-width="1.3">
+<line stroke="#8db7ff" stroke-width="2.8" x1="581.8" x2="836.1" y1="237.6" y2="242.1"/>
+<circle cx="836.1" cy="242.1" fill="#8db7ff" r="2.6" stroke="#8db7ff" stroke-width="1.3">
 <title>r11-waveb5 · 2026-12-27 UTC · Per-stream decode c4: 284</title>
+</circle>
+<line stroke="#8db7ff" stroke-width="2.8" x1="836.1" x2="1090.5" y1="242.1" y2="232.5"/>
+<circle cx="1090.5" cy="232.5" fill="#8db7ff" r="4" stroke="#8db7ff" stroke-width="1.3">
+<title>r12-waveb6 · 2026-12-27 UTC · Per-stream decode c4: 318.672</title>
 </circle>
 <circle cx="73" cy="294.5" fill="#ffbd77" r="2.6" stroke="#ffbd77" stroke-width="1.3">
 <title>r2-fitq2 · 2026-12-26 UTC · Per-stream decode c8: 93.719</title>
 </circle>
-<circle cx="412.2" cy="267.4" fill="#ffbd77" r="2.6" stroke="#ffbd77" stroke-width="1.3">
+<circle cx="327.4" cy="267.4" fill="#ffbd77" r="2.6" stroke="#ffbd77" stroke-width="1.3">
 <title>r10-waveb5 · 2026-12-27 UTC · Per-stream decode c8: 192.181</title>
 </circle>
-<line stroke="#ffbd77" stroke-width="2.8" x1="412.2" x2="751.3" y1="267.4" y2="267.4"/>
-<circle cx="751.3" cy="267.4" fill="#ffbd77" r="2.6" stroke="#ffbd77" stroke-width="1.3">
+<line stroke="#ffbd77" stroke-width="2.8" x1="327.4" x2="581.8" y1="267.4" y2="267.4"/>
+<circle cx="581.8" cy="267.4" fill="#ffbd77" r="2.6" stroke="#ffbd77" stroke-width="1.3">
 <title>r10-perrow · 2026-12-27 UTC · Per-stream decode c8: 192.141</title>
 </circle>
-<line stroke="#ffbd77" stroke-width="2.8" x1="751.3" x2="1090.5" y1="267.4" y2="262.3"/>
-<circle cx="1090.5" cy="262.3" fill="#ffbd77" r="4" stroke="#ffbd77" stroke-width="1.3">
+<line stroke="#ffbd77" stroke-width="2.8" x1="581.8" x2="836.1" y1="267.4" y2="262.3"/>
+<circle cx="836.1" cy="262.3" fill="#ffbd77" r="2.6" stroke="#ffbd77" stroke-width="1.3">
 <title>r11-waveb5 · 2026-12-27 UTC · Per-stream decode c8: 210.427</title>
 </circle>
-<circle cx="412.2" cy="283.9" fill="#d5a5f5" r="2.6" stroke="#d5a5f5" stroke-width="1.3">
+<line stroke="#ffbd77" stroke-width="2.8" x1="836.1" x2="1090.5" y1="262.3" y2="262.3"/>
+<circle cx="1090.5" cy="262.3" fill="#ffbd77" r="4" stroke="#ffbd77" stroke-width="1.3">
+<title>r12-waveb6 · 2026-12-27 UTC · Per-stream decode c8: 210.629</title>
+</circle>
+<circle cx="327.4" cy="283.9" fill="#d5a5f5" r="2.6" stroke="#d5a5f5" stroke-width="1.3">
 <title>r10-waveb5 · 2026-12-27 UTC · Per-stream decode c16: 132.282</title>
 </circle>
-<line stroke="#d5a5f5" stroke-width="2.8" x1="412.2" x2="751.3" y1="283.9" y2="284.7"/>
-<circle cx="751.3" cy="284.7" fill="#d5a5f5" r="2.6" stroke="#d5a5f5" stroke-width="1.3">
+<line stroke="#d5a5f5" stroke-width="2.8" x1="327.4" x2="581.8" y1="283.9" y2="284.7"/>
+<circle cx="581.8" cy="284.7" fill="#d5a5f5" r="2.6" stroke="#d5a5f5" stroke-width="1.3">
 <title>r10-perrow · 2026-12-27 UTC · Per-stream decode c16: 129.121</title>
 </circle>
-<line stroke="#d5a5f5" stroke-width="2.8" x1="751.3" x2="1090.5" y1="284.7" y2="282.4"/>
-<circle cx="1090.5" cy="282.4" fill="#d5a5f5" r="4" stroke="#d5a5f5" stroke-width="1.3">
+<line stroke="#d5a5f5" stroke-width="2.8" x1="581.8" x2="836.1" y1="284.7" y2="282.4"/>
+<circle cx="836.1" cy="282.4" fill="#d5a5f5" r="2.6" stroke="#d5a5f5" stroke-width="1.3">
 <title>r11-waveb5 · 2026-12-27 UTC · Per-stream decode c16: 137.69</title>
 </circle>
-<line stroke="#65dfc5" stroke-width="1.2" x1="1094.5" x2="1103.5" y1="188.3" y2="188.3"/>
-<text fill="#65dfc5" font-size="15" font-weight="700" x="1107.5" y="193.3">1 stream · 479</text>
-<line stroke="#8db7ff" stroke-width="1.2" x1="1094.5" x2="1103.5" y1="242.1" y2="242.1"/>
-<text fill="#8db7ff" font-size="15" font-weight="700" x="1107.5" y="247.1">4 streams · 284</text>
+<line stroke="#d5a5f5" stroke-width="2.8" x1="836.1" x2="1090.5" y1="282.4" y2="282.6"/>
+<circle cx="1090.5" cy="282.6" fill="#d5a5f5" r="4" stroke="#d5a5f5" stroke-width="1.3">
+<title>r12-waveb6 · 2026-12-27 UTC · Per-stream decode c16: 136.717</title>
+</circle>
+<line stroke="#65dfc5" stroke-width="1.2" x1="1094.5" x2="1103.5" y1="183.6" y2="183.6"/>
+<text fill="#65dfc5" font-size="15" font-weight="700" x="1107.5" y="188.6">1 stream · 496</text>
+<line stroke="#8db7ff" stroke-width="1.2" x1="1094.5" x2="1103.5" y1="232.5" y2="232.5"/>
+<text fill="#8db7ff" font-size="15" font-weight="700" x="1107.5" y="237.5">4 streams · 319</text>
 <line stroke="#ffbd77" stroke-width="1.2" x1="1094.5" x2="1103.5" y1="262.3" y2="262.3"/>
-<text fill="#ffbd77" font-size="15" font-weight="700" x="1107.5" y="267.3">8 streams · 210</text>
-<line stroke="#d5a5f5" stroke-width="1.2" x1="1094.5" x2="1103.5" y1="282.4" y2="282.4"/>
-<text fill="#d5a5f5" font-size="15" font-weight="700" x="1107.5" y="287.4">16 streams · 138</text>
+<text fill="#ffbd77" font-size="15" font-weight="700" x="1107.5" y="267.3">8 streams · 211</text>
+<line stroke="#d5a5f5" stroke-width="1.2" x1="1094.5" x2="1103.5" y1="282.6" y2="282.6"/>
+<text fill="#d5a5f5" font-size="15" font-weight="700" x="1107.5" y="287.6">16 streams · 137</text>
 </g>
 <g>
 <rect fill="#151f2c" height="165.84" rx="12" stroke="#293649" width="406.6666666666667" x="18" y="358.32"/>
 <text fill="#f0f3f6" font-size="18" font-weight="700" x="34" y="387.3">Aggregate decode</text>
 <text fill="#afc0d3" font-size="13" x="34" y="407.3">Measured output tokens/s · 8 streams</text>
 <circle cx="356.2247721354167" cy="425.32" fill="#65dfc5" r="3.5"/>
-<text fill="#65dfc5" font-size="15" font-weight="700" x="365.7" y="430.3">1,572</text>
+<text fill="#65dfc5" font-size="15" font-weight="700" x="365.7" y="430.3">1,659</text>
 <line stroke="#344355" stroke-width="0.8" x1="73" x2="408.7" y1="498.2" y2="498.2"/>
 <text fill="#afc0d3" font-size="11" text-anchor="end" x="66" y="501.7">500</text>
 <line stroke="#344355" stroke-width="0.8" x1="73" x2="408.7" y1="479.9" y2="479.9"/>
@@ -103,26 +120,30 @@
 <line stroke="#344355" stroke-width="0.8" x1="73" x2="408.7" y1="443.3" y2="443.3"/>
 <text fill="#afc0d3" font-size="11" text-anchor="end" x="66" y="446.8">2k</text>
 <text fill="#afc0d3" font-size="12" text-anchor="middle" x="73" y="516.2">r2-fitq2</text>
-<text fill="#afc0d3" font-size="12" text-anchor="middle" x="296.8" y="516.2">r10-perrow</text>
-<text fill="#afc0d3" font-size="12" text-anchor="middle" x="408.7" y="516.2">r11-waveb5</text>
-<line stroke="#f2c487" stroke-dasharray="3 5" stroke-width="1" x1="128.9" x2="128.9" y1="443.3" y2="498.2">
+<text fill="#afc0d3" font-size="12" text-anchor="middle" x="240.8" y="516.2">r10-perrow</text>
+<text fill="#afc0d3" font-size="12" text-anchor="middle" x="408.7" y="516.2">r12-waveb6</text>
+<line stroke="#f2c487" stroke-dasharray="3 5" stroke-width="1" x1="115" x2="115" y1="443.3" y2="498.2">
 <title>Recorded benchmark workload changed</title>
 </line>
-<rect fill="#443a2b" height="15" rx="4" width="15" x="121.44444444444446" y="443.32"/>
-<text fill="#f2c487" font-size="10.5" font-weight="700" text-anchor="middle" x="128.9" y="454.8">1</text>
+<rect fill="#443a2b" height="15" rx="4" width="15" x="107.45833333333334" y="443.32"/>
+<text fill="#f2c487" font-size="10.5" font-weight="700" text-anchor="middle" x="115" y="454.8">1</text>
 <circle cx="73" cy="489.9" fill="#65dfc5" r="2.1" stroke="#65dfc5" stroke-width="1.3">
 <title>r2-fitq2 · 2026-12-26 UTC · Aggregate decode : 727.206</title>
 </circle>
-<circle cx="184.9" cy="461.8" fill="#65dfc5" r="2.1" stroke="#65dfc5" stroke-width="1.3">
+<circle cx="156.9" cy="461.8" fill="#65dfc5" r="2.1" stroke="#65dfc5" stroke-width="1.3">
 <title>r10-waveb5 · 2026-12-27 UTC · Aggregate decode : 1495.326</title>
 </circle>
-<line stroke="#65dfc5" stroke-width="2.1" x1="184.9" x2="296.8" y1="461.8" y2="461.3"/>
-<circle cx="296.8" cy="461.3" fill="#65dfc5" r="2.1" stroke="#65dfc5" stroke-width="1.3">
+<line stroke="#65dfc5" stroke-width="2.1" x1="156.9" x2="240.8" y1="461.8" y2="461.3"/>
+<circle cx="240.8" cy="461.3" fill="#65dfc5" r="2.1" stroke="#65dfc5" stroke-width="1.3">
 <title>r10-perrow · 2026-12-27 UTC · Aggregate decode : 1507.63</title>
 </circle>
-<line stroke="#65dfc5" stroke-width="2.1" x1="296.8" x2="408.7" y1="461.3" y2="459"/>
-<circle cx="408.7" cy="459" fill="#65dfc5" r="4" stroke="#65dfc5" stroke-width="1.3">
+<line stroke="#65dfc5" stroke-width="2.1" x1="240.8" x2="324.8" y1="461.3" y2="459"/>
+<circle cx="324.8" cy="459" fill="#65dfc5" r="2.1" stroke="#65dfc5" stroke-width="1.3">
 <title>r11-waveb5 · 2026-12-27 UTC · Aggregate decode : 1571.628</title>
+</circle>
+<line stroke="#65dfc5" stroke-width="2.1" x1="324.8" x2="408.7" y1="459" y2="455.8"/>
+<circle cx="408.7" cy="455.8" fill="#65dfc5" r="4" stroke="#65dfc5" stroke-width="1.3">
+<title>r12-waveb6 · 2026-12-27 UTC · Aggregate decode : 1659.028</title>
 </circle>
 </g>
 <g>
@@ -130,9 +151,9 @@
 <text fill="#f0f3f6" font-size="18" font-weight="700" x="452.7" y="387.3">Time to first token</text>
 <text fill="#afc0d3" font-size="13" x="452.7" y="407.3">Milliseconds · 16 streams</text>
 <circle cx="640.9720052083334" cy="425.32" fill="#ffbd77" r="3.5"/>
-<text fill="#ffbd77" font-size="15" font-weight="700" x="650.5" y="430.3">p50  657</text>
+<text fill="#ffbd77" font-size="15" font-weight="700" x="650.5" y="430.3">p50  632</text>
 <circle cx="736.7469075520834" cy="425.32" fill="#8db7ff" r="3.5"/>
-<text fill="#8db7ff" font-size="15" font-weight="700" x="746.2" y="430.3">p99  3,681</text>
+<text fill="#8db7ff" font-size="15" font-weight="700" x="746.2" y="430.3">p99  3,691</text>
 <line stroke="#344355" stroke-width="0.8" x1="491.7" x2="827.3" y1="498.2" y2="498.2"/>
 <text fill="#afc0d3" font-size="11" text-anchor="end" x="484.7" y="501.7">0</text>
 <line stroke="#344355" stroke-width="0.8" x1="491.7" x2="827.3" y1="470.7" y2="470.7"/>
@@ -140,34 +161,42 @@
 <line stroke="#344355" stroke-width="0.8" x1="491.7" x2="827.3" y1="443.3" y2="443.3"/>
 <text fill="#afc0d3" font-size="11" text-anchor="end" x="484.7" y="446.8">4k</text>
 <text fill="#afc0d3" font-size="12" text-anchor="middle" x="491.7" y="516.2">r2-fitq2</text>
-<text fill="#afc0d3" font-size="12" text-anchor="middle" x="715.4" y="516.2">r10-perrow</text>
-<text fill="#afc0d3" font-size="12" text-anchor="middle" x="827.3" y="516.2">r11-waveb5</text>
-<line stroke="#f2c487" stroke-dasharray="3 5" stroke-width="1" x1="547.6" x2="547.6" y1="443.3" y2="498.2">
+<text fill="#afc0d3" font-size="12" text-anchor="middle" x="659.5" y="516.2">r10-perrow</text>
+<text fill="#afc0d3" font-size="12" text-anchor="middle" x="827.3" y="516.2">r12-waveb6</text>
+<line stroke="#f2c487" stroke-dasharray="3 5" stroke-width="1" x1="533.6" x2="533.6" y1="443.3" y2="498.2">
 <title>Recorded benchmark workload changed</title>
 </line>
-<rect fill="#443a2b" height="15" rx="4" width="15" x="540.1111111111111" y="443.32"/>
-<text fill="#f2c487" font-size="10.5" font-weight="700" text-anchor="middle" x="547.6" y="454.8">1</text>
-<circle cx="603.6" cy="491.1" fill="#ffbd77" r="2.1" stroke="#ffbd77" stroke-width="1.3">
+<rect fill="#443a2b" height="15" rx="4" width="15" x="526.125" y="443.32"/>
+<text fill="#f2c487" font-size="10.5" font-weight="700" text-anchor="middle" x="533.6" y="454.8">1</text>
+<circle cx="575.6" cy="491.1" fill="#ffbd77" r="2.1" stroke="#ffbd77" stroke-width="1.3">
 <title>r10-waveb5 · 2026-12-27 UTC · Time to first token p50: 514</title>
 </circle>
-<line stroke="#ffbd77" stroke-width="2.1" x1="603.6" x2="715.4" y1="491.1" y2="488.4"/>
-<circle cx="715.4" cy="488.4" fill="#ffbd77" r="2.1" stroke="#ffbd77" stroke-width="1.3">
+<line stroke="#ffbd77" stroke-width="2.1" x1="575.6" x2="659.5" y1="491.1" y2="488.4"/>
+<circle cx="659.5" cy="488.4" fill="#ffbd77" r="2.1" stroke="#ffbd77" stroke-width="1.3">
 <title>r10-perrow · 2026-12-27 UTC · Time to first token p50: 711</title>
 </circle>
-<line stroke="#ffbd77" stroke-width="2.1" x1="715.4" x2="827.3" y1="488.4" y2="489.2"/>
-<circle cx="827.3" cy="489.2" fill="#ffbd77" r="4" stroke="#ffbd77" stroke-width="1.3">
+<line stroke="#ffbd77" stroke-width="2.1" x1="659.5" x2="743.4" y1="488.4" y2="489.2"/>
+<circle cx="743.4" cy="489.2" fill="#ffbd77" r="2.1" stroke="#ffbd77" stroke-width="1.3">
 <title>r11-waveb5 · 2026-12-27 UTC · Time to first token p50: 657</title>
 </circle>
-<circle cx="603.6" cy="447.6" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
+<line stroke="#ffbd77" stroke-width="2.1" x1="743.4" x2="827.3" y1="489.2" y2="489.5"/>
+<circle cx="827.3" cy="489.5" fill="#ffbd77" r="4" stroke="#ffbd77" stroke-width="1.3">
+<title>r12-waveb6 · 2026-12-27 UTC · Time to first token p50: 632</title>
+</circle>
+<circle cx="575.6" cy="447.6" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
 <title>r10-waveb5 · 2026-12-27 UTC · Time to first token p99: 3687</title>
 </circle>
-<line stroke="#8db7ff" stroke-width="2.1" x1="603.6" x2="715.4" y1="447.6" y2="447.8"/>
-<circle cx="715.4" cy="447.8" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
+<line stroke="#8db7ff" stroke-width="2.1" x1="575.6" x2="659.5" y1="447.6" y2="447.8"/>
+<circle cx="659.5" cy="447.8" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
 <title>r10-perrow · 2026-12-27 UTC · Time to first token p99: 3672</title>
 </circle>
-<line stroke="#8db7ff" stroke-width="2.1" x1="715.4" x2="827.3" y1="447.8" y2="447.7"/>
-<circle cx="827.3" cy="447.7" fill="#8db7ff" r="4" stroke="#8db7ff" stroke-width="1.3">
+<line stroke="#8db7ff" stroke-width="2.1" x1="659.5" x2="743.4" y1="447.8" y2="447.7"/>
+<circle cx="743.4" cy="447.7" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
 <title>r11-waveb5 · 2026-12-27 UTC · Time to first token p99: 3681</title>
+</circle>
+<line stroke="#8db7ff" stroke-width="2.1" x1="743.4" x2="827.3" y1="447.7" y2="447.6"/>
+<circle cx="827.3" cy="447.6" fill="#8db7ff" r="4" stroke="#8db7ff" stroke-width="1.3">
+<title>r12-waveb6 · 2026-12-27 UTC · Time to first token p99: 3691</title>
 </circle>
 </g>
 <g>
@@ -175,7 +204,7 @@
 <text fill="#f0f3f6" font-size="18" font-weight="700" x="871.3" y="387.3">Prefill throughput</text>
 <text fill="#afc0d3" font-size="13" x="871.3" y="407.3">Mean input tokens/s · cached appends when measured</text>
 <circle cx="1193.55810546875" cy="425.32" fill="#8db7ff" r="3.5"/>
-<text fill="#8db7ff" font-size="15" font-weight="700" x="1203.1" y="430.3">8,789</text>
+<text fill="#8db7ff" font-size="15" font-weight="700" x="1203.1" y="430.3">9,331</text>
 <line stroke="#344355" stroke-width="0.8" x1="910.3" x2="1246" y1="498.2" y2="498.2"/>
 <text fill="#afc0d3" font-size="11" text-anchor="end" x="903.3" y="501.7">4k</text>
 <line stroke="#344355" stroke-width="0.8" x1="910.3" x2="1246" y1="479.9" y2="479.9"/>
@@ -185,26 +214,30 @@
 <line stroke="#344355" stroke-width="0.8" x1="910.3" x2="1246" y1="443.3" y2="443.3"/>
 <text fill="#afc0d3" font-size="11" text-anchor="end" x="903.3" y="446.8">10k</text>
 <text fill="#afc0d3" font-size="12" text-anchor="middle" x="910.3" y="516.2">r2-fitq2</text>
-<text fill="#afc0d3" font-size="12" text-anchor="middle" x="1134.1" y="516.2">r10-perrow</text>
-<text fill="#afc0d3" font-size="12" text-anchor="middle" x="1246" y="516.2">r11-waveb5</text>
-<line stroke="#f2c487" stroke-dasharray="3 5" stroke-width="1" x1="966.3" x2="966.3" y1="443.3" y2="498.2">
+<text fill="#afc0d3" font-size="12" text-anchor="middle" x="1078.2" y="516.2">r10-perrow</text>
+<text fill="#afc0d3" font-size="12" text-anchor="middle" x="1246" y="516.2">r12-waveb6</text>
+<line stroke="#f2c487" stroke-dasharray="3 5" stroke-width="1" x1="952.3" x2="952.3" y1="443.3" y2="498.2">
 <title>Recorded benchmark workload changed</title>
 </line>
-<rect fill="#443a2b" height="15" rx="4" width="15" x="958.7777777777778" y="443.32"/>
-<text fill="#f2c487" font-size="10.5" font-weight="700" text-anchor="middle" x="966.3" y="454.8">1</text>
+<rect fill="#443a2b" height="15" rx="4" width="15" x="944.7916666666667" y="443.32"/>
+<text fill="#f2c487" font-size="10.5" font-weight="700" text-anchor="middle" x="952.3" y="454.8">1</text>
 <circle cx="910.3" cy="485.8" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
 <title>r2-fitq2 · 2026-12-26 UTC · Prefill throughput : 5356.362</title>
 </circle>
-<circle cx="1022.2" cy="454.2" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
+<circle cx="994.3" cy="454.2" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
 <title>r10-waveb5 · 2026-12-27 UTC · Prefill throughput : 8807.4195</title>
 </circle>
-<line stroke="#8db7ff" stroke-width="2.1" x1="1022.2" x2="1134.1" y1="454.2" y2="454.3"/>
-<circle cx="1134.1" cy="454.3" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
+<line stroke="#8db7ff" stroke-width="2.1" x1="994.3" x2="1078.2" y1="454.2" y2="454.3"/>
+<circle cx="1078.2" cy="454.3" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
 <title>r10-perrow · 2026-12-27 UTC · Prefill throughput : 8797.812</title>
 </circle>
-<line stroke="#8db7ff" stroke-width="2.1" x1="1134.1" x2="1246" y1="454.3" y2="454.4"/>
-<circle cx="1246" cy="454.4" fill="#8db7ff" r="4" stroke="#8db7ff" stroke-width="1.3">
+<line stroke="#8db7ff" stroke-width="2.1" x1="1078.2" x2="1162.1" y1="454.3" y2="454.4"/>
+<circle cx="1162.1" cy="454.4" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
 <title>r11-waveb5 · 2026-12-27 UTC · Prefill throughput : 8788.968499999999</title>
+</circle>
+<line stroke="#8db7ff" stroke-width="2.1" x1="1162.1" x2="1246" y1="454.4" y2="449.4"/>
+<circle cx="1246" cy="449.4" fill="#8db7ff" r="4" stroke="#8db7ff" stroke-width="1.3">
+<title>r12-waveb6 · 2026-12-27 UTC · Prefill throughput : 9331.479</title>
 </circle>
 </g>
 <g>
@@ -222,22 +255,26 @@
 <line stroke="#344355" stroke-width="0.8" x1="73" x2="408.7" y1="621.2" y2="621.2"/>
 <text fill="#afc0d3" font-size="11" text-anchor="end" x="66" y="624.7">1.9</text>
 <text fill="#afc0d3" font-size="12" text-anchor="middle" x="73" y="694">r2-fitq2</text>
-<text fill="#afc0d3" font-size="12" text-anchor="middle" x="296.8" y="694">r10-perrow</text>
-<text fill="#afc0d3" font-size="12" text-anchor="middle" x="408.7" y="694">r11-waveb5</text>
+<text fill="#afc0d3" font-size="12" text-anchor="middle" x="240.8" y="694">r10-perrow</text>
+<text fill="#afc0d3" font-size="12" text-anchor="middle" x="408.7" y="694">r12-waveb6</text>
 <circle cx="73" cy="631" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
 <title>r2-fitq2 · 2026-12-26 UTC · KV capacity : 1.872997</title>
 </circle>
-<line stroke="#8db7ff" stroke-width="2.1" x1="73" x2="184.9" y1="631" y2="673.5"/>
-<circle cx="184.9" cy="673.5" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
+<line stroke="#8db7ff" stroke-width="2.1" x1="73" x2="156.9" y1="631" y2="673.5"/>
+<circle cx="156.9" cy="673.5" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
 <title>r10-waveb5 · 2026-12-27 UTC · KV capacity : 1.756794</title>
 </circle>
-<line stroke="#8db7ff" stroke-width="2.1" x1="184.9" x2="296.8" y1="673.5" y2="673.5"/>
-<circle cx="296.8" cy="673.5" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
+<line stroke="#8db7ff" stroke-width="2.1" x1="156.9" x2="240.8" y1="673.5" y2="673.5"/>
+<circle cx="240.8" cy="673.5" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
 <title>r10-perrow · 2026-12-27 UTC · KV capacity : 1.756794</title>
 </circle>
-<line stroke="#8db7ff" stroke-width="2.1" x1="296.8" x2="408.7" y1="673.5" y2="673.5"/>
-<circle cx="408.7" cy="673.5" fill="#8db7ff" r="4" stroke="#8db7ff" stroke-width="1.3">
+<line stroke="#8db7ff" stroke-width="2.1" x1="240.8" x2="324.8" y1="673.5" y2="673.5"/>
+<circle cx="324.8" cy="673.5" fill="#8db7ff" r="2.1" stroke="#8db7ff" stroke-width="1.3">
 <title>r11-waveb5 · 2026-12-27 UTC · KV capacity : 1.756794</title>
+</circle>
+<line stroke="#8db7ff" stroke-width="2.1" x1="324.8" x2="408.7" y1="673.5" y2="673.5"/>
+<circle cx="408.7" cy="673.5" fill="#8db7ff" r="4" stroke="#8db7ff" stroke-width="1.3">
+<title>r12-waveb6 · 2026-12-27 UTC · KV capacity : 1.756794</title>
 </circle>
 </g>
 <g>
@@ -245,7 +282,7 @@
 <text fill="#f0f3f6" font-size="18" font-weight="700" x="452.7" y="565.2">Divergence from reference</text>
 <text fill="#afc0d3" font-size="13" x="452.7" y="585.2">Mean KL · nats · lower is better</text>
 <circle cx="765.3479817708334" cy="603.16" fill="#d5a5f5" r="3.5"/>
-<text fill="#d5a5f5" font-size="15" font-weight="700" x="774.8" y="608.2">0.0182</text>
+<text fill="#d5a5f5" font-size="15" font-weight="700" x="774.8" y="608.2">0.0173</text>
 <line stroke="#344355" stroke-width="0.8" x1="491.7" x2="827.3" y1="676" y2="676"/>
 <text fill="#afc0d3" font-size="11" text-anchor="end" x="484.7" y="679.5">0.014</text>
 <line stroke="#344355" stroke-width="0.8" x1="491.7" x2="827.3" y1="657.7" y2="657.7"/>
@@ -255,22 +292,26 @@
 <line stroke="#344355" stroke-width="0.8" x1="491.7" x2="827.3" y1="621.2" y2="621.2"/>
 <text fill="#afc0d3" font-size="11" text-anchor="end" x="484.7" y="624.7">0.02</text>
 <text fill="#afc0d3" font-size="12" text-anchor="middle" x="491.7" y="694">r2-fitq2</text>
-<text fill="#afc0d3" font-size="12" text-anchor="middle" x="715.4" y="694">r10-perrow</text>
-<text fill="#afc0d3" font-size="12" text-anchor="middle" x="827.3" y="694">r11-waveb5</text>
+<text fill="#afc0d3" font-size="12" text-anchor="middle" x="659.5" y="694">r10-perrow</text>
+<text fill="#afc0d3" font-size="12" text-anchor="middle" x="827.3" y="694">r12-waveb6</text>
 <circle cx="491.7" cy="667.8" fill="#d5a5f5" r="2.1" stroke="#d5a5f5" stroke-width="1.3">
 <title>r2-fitq2 · 2026-12-26 UTC · Divergence from reference : 0.0149</title>
 </circle>
-<line stroke="#d5a5f5" stroke-width="2.1" x1="491.7" x2="603.6" y1="667.8" y2="644"/>
-<circle cx="603.6" cy="644" fill="#d5a5f5" r="2.1" stroke="#d5a5f5" stroke-width="1.3">
+<line stroke="#d5a5f5" stroke-width="2.1" x1="491.7" x2="575.6" y1="667.8" y2="644"/>
+<circle cx="575.6" cy="644" fill="#d5a5f5" r="2.1" stroke="#d5a5f5" stroke-width="1.3">
 <title>r10-waveb5 · 2026-12-27 UTC · Divergence from reference : 0.0175</title>
 </circle>
-<line stroke="#d5a5f5" stroke-width="2.1" x1="603.6" x2="715.4" y1="644" y2="637.6"/>
-<circle cx="715.4" cy="637.6" fill="#d5a5f5" r="2.1" stroke="#d5a5f5" stroke-width="1.3">
+<line stroke="#d5a5f5" stroke-width="2.1" x1="575.6" x2="659.5" y1="644" y2="637.6"/>
+<circle cx="659.5" cy="637.6" fill="#d5a5f5" r="2.1" stroke="#d5a5f5" stroke-width="1.3">
 <title>r10-perrow · 2026-12-27 UTC · Divergence from reference : 0.0182</title>
 </circle>
-<line stroke="#d5a5f5" stroke-width="2.1" x1="715.4" x2="827.3" y1="637.6" y2="637.6"/>
-<circle cx="827.3" cy="637.6" fill="#d5a5f5" r="4" stroke="#d5a5f5" stroke-width="1.3">
+<line stroke="#d5a5f5" stroke-width="2.1" x1="659.5" x2="743.4" y1="637.6" y2="637.6"/>
+<circle cx="743.4" cy="637.6" fill="#d5a5f5" r="2.1" stroke="#d5a5f5" stroke-width="1.3">
 <title>r11-waveb5 · 2026-12-27 UTC · Divergence from reference : 0.0182</title>
+</circle>
+<line stroke="#d5a5f5" stroke-width="2.1" x1="743.4" x2="827.3" y1="637.6" y2="645.8"/>
+<circle cx="827.3" cy="645.8" fill="#d5a5f5" r="4" stroke="#d5a5f5" stroke-width="1.3">
+<title>r12-waveb6 · 2026-12-27 UTC · Divergence from reference : 0.0173</title>
 </circle>
 </g>
 <rect fill="#151f2c" height="165.84" rx="12" stroke="#293649" width="406.6666666666667" x="855.3333333333334" y="536.16"/>

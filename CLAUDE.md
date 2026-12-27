@@ -4,7 +4,7 @@ Read this agreement before changing the repository. `AGENTS.md` is a symlink to 
 
 ## Scope
 
-This repository holds the serving recipe for Mistral 5 NemoChonk-Nano-95B-A7B (FITQ 2.0 3.15 bpw + BreadChonk v3 rsLoRA + MTP=3 + Pixtral Vision) on one host with two RTX 5090 cards at tensor parallel 2: the multi-stage Docker build, SM120 CUDA extensions and runtime patch scripts (`docker/`), the checkpoint exporter (`tools/`), the launcher, downloader, hygiene check and `sonde-llm` profile (`scripts/`), and the qualification receipts behind every published number (`bench/results/`). The README describes the served release `r11-waveb5`: pinned vLLM nightly base with Mistral's NemoChonk preview plugin (`16916ca8d`), four `sm_120a` CUDA extensions (FITQ 2.0 v3, small-M MXFP8 TC, BF16 fused router+topk, TP2 PCIe bulk IPC + distributed stochastic MTP sampler), local-shard grammar bitmask, `per_row` sparse indexer top-k, Green Context 144, prefill MoE overlap, and pointer-preserving Level 2 sleep/wake.
+This repository holds the serving recipe for Mistral 5 NemoChonk-Nano-95B-A7B (FITQ 2.0 3.15 bpw + BreadChonk v3 rsLoRA + MTP=3 + Pixtral Vision) on one host with two RTX 5090 cards at tensor parallel 2: the multi-stage Docker build, SM120 CUDA extensions and runtime patch scripts (`docker/`), the checkpoint exporter (`tools/`), the launcher, downloader, hygiene check and `sonde-llm` profile (`scripts/`), and the qualification receipts behind every published number (`bench/results/`). The README describes the served release `r12-waveb6`: pinned vLLM nightly base with Mistral's NemoChonk preview plugin (`16916ca8d`), four `sm_120a` CUDA extensions (FITQ 2.0 v3, small-M MXFP8 TC with `kSafeScale` + `M=1` GEMV + XOR-swizzled `BM=32/64` + 8 MiB Split-K pool, BF16 fused router+topk, 4-subslot pipelined TP2 PCIe bulk IPC + distributed stochastic MTP sampler), SM120 PTX `e2m1x2` NVFP4 KV dequant, single-pass bit-packed unique-row BF16 Sparse-MQA prefill gather past 32K, MTP L40 atomic cache-only prefill, local-shard grammar bitmask, `per_row` sparse indexer top-k, Green Context 144, prefill MoE overlap, and pointer-preserving Level 2 sleep/wake.
 
 ## Visibility
 
@@ -32,4 +32,4 @@ Treat every file and every commit as public-grade even while this repository is 
 
 ## Image
 
-`docker/Dockerfile` follows `sonde-llm`'s recipe image layout: base pinned by digest, one stage per release with the served release last (`r11-waveb5`), every overlay checked against `docker/SHA256SUMS`, and the engine proven by import at build time.
+`docker/Dockerfile` follows `sonde-llm`'s recipe image layout: base pinned by digest, one stage per release with the served release last (`r12-waveb6`), every overlay checked against `docker/SHA256SUMS`, and the engine proven by import at build time.
