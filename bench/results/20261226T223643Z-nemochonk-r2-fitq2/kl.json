@@ -1,0 +1,248 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "fitq2-3.15bpw-base",
+  "candidate_image_digest": "sha256:bc70fe9e634bca91856b5a14dbecb7967fa2f3818b03f662b23cce61587c3684",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.01492046598869835,
+  "p95_kl": 0.0665943943285596,
+  "max_kl": 0.4728434806288817,
+  "top1_agreement": 0.9543239951278928,
+  "top5_agreement": 0.8918392204628379,
+  "mean_abs_delta_logprob": 0.09613799563772223,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.007580169542860431,
+      "top1_agreement": 0.9736346516007532
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.013447516816108878,
+      "top1_agreement": 0.9769820971867008
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.027402954956267957,
+      "top1_agreement": 0.890282131661442
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.016146666882882195,
+      "top1_agreement": 0.9576059850374065
+    }
+  ],
+  "worst": [
+    {
+      "item": "structured-json",
+      "category": "structured",
+      "position": 5,
+      "kl": 0.4728434806288817,
+      "token": "\":",
+      "context": "{\n  \"service",
+      "reference_top": [
+        {
+          "token": "\":",
+          "prob": 0.503
+        },
+        {
+          "token": "Name",
+          "prob": 0.087
+        },
+        {
+          "token": "Type",
+          "prob": 0.058
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "Name",
+          "prob": 0.285
+        },
+        {
+          "token": "\":",
+          "prob": 0.241
+        },
+        {
+          "token": "Workspace",
+          "prob": 0.236
+        }
+      ]
+    },
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 179,
+      "kl": 0.3822072961984008,
+      "token": " to",
+      "context": "] = available - quantity\n        return True\n\n    def",
+      "reference_top": [
+        {
+          "token": " needs",
+          "prob": 0.525
+        },
+        {
+          "token": " set",
+          "prob": 0.106
+        },
+        {
+          "token": " low",
+          "prob": 0.08
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " needs",
+          "prob": 0.668
+        },
+        {
+          "token": " rest",
+          "prob": 0.066
+        },
+        {
+          "token": " re",
+          "prob": 0.054
+        }
+      ]
+    },
+    {
+      "item": "structured-tools",
+      "category": "structured",
+      "position": 22,
+      "kl": 0.32222431342942587,
+      "token": "_calls",
+      "context": ", and should I take an umbrella?\nAssistant: {\"tool",
+      "reference_top": [
+        {
+          "token": "_calls",
+          "prob": 0.371
+        },
+        {
+          "token": "\":",
+          "prob": 0.18
+        },
+        {
+          "token": "_name",
+          "prob": 0.105
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "_calls",
+          "prob": 0.676
+        },
+        {
+          "token": "\":",
+          "prob": 0.082
+        },
+        {
+          "token": "_code",
+          "prob": 0.071
+        }
+      ]
+    },
+    {
+      "item": "structured-tools",
+      "category": "structured",
+      "position": 81,
+      "kl": 0.2661128017474949,
+      "token": " (",
+      "context": "1, \\\"units\\\": \\\"metric\\\"}\"}}]}\nTool",
+      "reference_top": [
+        {
+          "token": ":",
+          "prob": 0.578
+        },
+        {
+          "token": " Response",
+          "prob": 0.17
+        },
+        {
+          "token": " Call",
+          "prob": 0.078
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": ":",
+          "prob": 0.845
+        },
+        {
+          "token": " Response",
+          "prob": 0.042
+        },
+        {
+          "token": " Call",
+          "prob": 0.03
+        }
+      ]
+    },
+    {
+      "item": "prose-explain",
+      "category": "prose",
+      "position": 20,
+      "kl": 0.24204005090311123,
+      "token": ".",
+      "context": " fall of the sea, caused mainly by the Moon's gravity",
+      "reference_top": [
+        {
+          "token": ".",
+          "prob": 0.395
+        },
+        {
+          "token": " pulling",
+          "prob": 0.132
+        },
+        {
+          "token": " acting",
+          "prob": 0.117
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": ".",
+          "prob": 0.517
+        },
+        {
+          "token": ".\n\n",
+          "prob": 0.099
+        },
+        {
+          "token": ",",
+          "prob": 0.094
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}

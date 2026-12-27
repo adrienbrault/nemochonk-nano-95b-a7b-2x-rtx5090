@@ -1,0 +1,12 @@
+{
+  "schema": "sonde-llm/waivers/v1",
+  "waivers": [
+    {
+      "receipt_sha256": "8a274d4a50e1c8e2073c0f04255981c01a8376805b5bf26da56d413f7d5bd683",
+      "check": "live/prefix-append",
+      "reason": "Mistral 5 reasoning parser strips the single [THINK] token emitted under the probe's max_tokens=1 budget; prefix reuse verified (17,600 of 18,227 prefix tokens cached, live/prefix-cache PASS).",
+      "waived_utc": "2026-12-27T05:20:00Z",
+      "command": "release promote"
+    }
+  ]
+}

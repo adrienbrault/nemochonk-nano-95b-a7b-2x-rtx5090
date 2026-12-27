@@ -1,0 +1,77 @@
+{
+  "schema": "sonde-llm/boot-audit/v1",
+  "tool": {
+    "name": "sonde-llm",
+    "version": "0.1.0"
+  },
+  "engine": "vllm",
+  "version": "0.1.dev1+g16916ca8d",
+  "lines": 271,
+  "timestamps": true,
+  "ready": true,
+  "phases": {
+    "weights_s": 9.49,
+    "compile_s": null,
+    "warmup_s": null,
+    "autotune_s": 3.6,
+    "cuda_graphs_s": 1.0,
+    "engine_init_s": 81.72,
+    "ready_s": 118.0
+  },
+  "weights_gib": 20.7,
+  "cuda_graphs_gib": 0.62,
+  "kv": {
+    "tokens": 1756794,
+    "pools": 1,
+    "memory_gib": 6.33,
+    "max_concurrency": 1.68,
+    "per_request_tokens": 1048576,
+    "max_seq_len": 1048576,
+    "group_sizes": [
+      704,
+      704,
+      704,
+      704,
+      704,
+      704,
+      704,
+      704
+    ]
+  },
+  "compile": {
+    "cache": "none",
+    "graphs_compiled": 0,
+    "graphs_compile_s": 0.0,
+    "graphs_loaded": 0
+  },
+  "flags": [
+    {
+      "id": "error",
+      "need": "N10",
+      "severity": "warn",
+      "count": 2,
+      "line": 44,
+      "detail": "Traceback (most recent call last):"
+    },
+    {
+      "id": "unknown-env",
+      "need": "N10",
+      "severity": "info",
+      "count": 1,
+      "line": 9,
+      "detail": "Unknown vLLM environment variable detected: VLLM_MISTRAL_ROUTED_MOE_OVERLAP",
+      "values": [
+        "VLLM_MISTRAL_ROUTED_MOE_OVERLAP"
+      ]
+    },
+    {
+      "id": "allreduce-fallback",
+      "need": "N17",
+      "severity": "info",
+      "count": 2,
+      "line": 35,
+      "detail": "FlashInfer All Reduce is disabled because it is not supported for world_size=2."
+    }
+  ],
+  "status": "WARN"
+}

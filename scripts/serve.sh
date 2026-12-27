@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Launch Mistral 5 NemoChonk-Nano-95B-A7B (FITQ 2.0 3.15 bpw + BreadChonk v3 + Vision + MTP=3)
+# in vLLM (TP=2 on 2x RTX 5090, SM120, Wave B5.2 + Level 2 sleep/wake).
+#
+# Paths come from scripts/host.env (copy scripts/host.env.example and source it):
+#   MODEL_DIR        exported Mistral-format checkpoint dir, mounted read-only
+#   FITQ_DIR         pre-packed TP2 FITQ 2.0 shard dir (default: $MODEL_DIR/fitq2-shards)
+#   CACHE_ROOT       per-image compile and kernel cache root
+#   NEMOCHONK_IMAGE  image ID (sha256:...); defaults to local nemochonk-vllm:r11-waveb5
+#
+# All overlay switches and rollbacks are documented in docs/CONFIGURATION.md.
+# Validate before booting:
+#   sonde-llm preflight --launcher scripts/serve.sh --profile scripts/profile.json --strict
+
+set -euo pipefail
+
+NAME=nemochonk-nano-95b-a7b
+PORT=18022
+
+# Resolve image to an immutable sha256 ID so the compile cache is strictly per-image.
+IMAGE=${NEMOCHONK_IMAGE:-$(docker image inspect -f '{{.Id}}' nemochonk-vllm:r11-waveb5)}
+[[ $IMAGE =~ ^sha256:[0-9a-f]{64}$ ]] || {
+  echo "NEMOCHONK_IMAGE=$IMAGE: not an image ID (sha256:...)" >&2
+  exit 1
+}
+IMAGE_SHA256=${IMAGE#sha256:}
+
+CACHE_ROOT=${CACHE_ROOT:-$HOME/.cache/nemochonk-nano-95b-a7b}
+CACHE_DIR=$CACHE_ROOT/vllm-$IMAGE_SHA256
+MODEL_DIR=${MODEL_DIR:-$HOME/models/nemochonk-nano-fitq2-breadchonk}
+FITQ_DIR=${FITQ_DIR:-$MODEL_DIR/fitq2-shards}
+
+mkdir -p "$CACHE_DIR"
+
+DOCKER=(
+  -d
+  --name "$NAME"
+  --gpus 2
+  --ipc host
+  -p "127.0.0.1:$PORT:$PORT" # loopback only (no API key); front with an auth gateway
+
+  # Per-image persistent kernel caches (torch.compile, Inductor, FlashInfer, Triton, Humming)
+  -v "$CACHE_DIR:/root/.cache"
+  -e TRITON_CACHE_DIR=/root/.cache/triton
+  -e HUMMING_CACHE_DIR=/root/.cache/humming
+
+  # FlashInfer PCIe IPC all-reduce (5090s have no NVLink), startup timeout, and dev sleep endpoints
+  -e VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1
+  -e VLLM_ENGINE_READY_TIMEOUT_S=1800
+  -e VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256
+  -e VLLM_SERVER_DEV_MODE=1
+  -e NCCL_P2P_LEVEL=SYS
+  -e VLLM_MISTRAL_ROUTED_MOE_OVERLAP=1
+  -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+  # Online MXFP8 (trunk, GDP, vision), lossless BF16 lm_head, CPU UVA embeddings, 288B NVFP4 KV
+  -e FLAN_ML5_VRAM_CAP_FRAC=0
+  -e FLAN_ML5_ONLINE_MXFP8_GDP=1
+  -e FLAN_ML5_ONLINE_MXFP8_VISION=1
+  -e FLAN_ML5_ONLINE_MXFP8_TRUNK=1
+  -e FLAN_ML5_ONLINE_MXFP8_LM_HEAD=0
+  -e FLAN_ML5_CPU_EMBED=1
+  -e FLAN_ML5_NVFP4_KV=1
+  -e FLAN_ML5_NVFP4_PREFILL_WS_ROWS=32768
+
+  # SM120 FITQ 2.0 v3, MXFP8 small-M TC, BF16 fused router+topk, and grouped TC prefill
+  -e FLAN_ML5_FAST_MXFP8_GEMV=1
+  -e FLAN_ML5_MXFP8_TC=1
+  -e FLAN_ML5_MXFP8_TC_MODE=w8a16
+  -e FLAN_ML5_FAST_MXFP8_MAX_M=64
+  -e FLAN_ML5_FAST_FP32_GATE=1
+  -e FLAN_ML5_BF16_GATE_SM120=1
+  -e FLAN_ML5_FUSED_ROUTER_TOPK=1
+  -e FLAN_ML5_FITQ_DIR=/fitq-shards
+  -e FLAN_ML5_FITQ2_PREFILL_TC=1
+  -e FLAN_ML5_FITQ2_V3=1
+  -e FLAN_ML5_FITQ2_V3_MIN_M=8
+  -e FLAN_ML5_FITQ2_V3_TC_MIN_M=8
+  -e FLAN_ML5_FITQ2_V3_SIDE_MAX_CTAS=0
+
+  # Fused MTP=3 graph, Tekken-Latin draft shortlist, distributed sampling, and local grammar mask
+  -e FLAN_ML5_FUSED_MTP_GRAPH=1
+  -e FLAN_ML5_MTP_LOCAL_ARGMAX=1
+  -e FLAN_ML5_MTP_DRAFT_SHORTLIST_MODE=latin
+  -e FLAN_ML5_MTP_DRAFT_SHORTLIST_V=65536
+  -e FLAN_ML5_MTP_DRAFT_SHORTLIST_MXFP8=1
+  -e FLAN_ML5_MTP_SHORTLIST_W8A8=0
+  -e FLAN_ML5_TARGET_GREEDY_LOCAL_ARGMAX=1
+  -e FLAN_ML5_TARGET_DIST_STOCHASTIC=1
+  -e FLAN_ML5_TARGET_DIST_STOCHASTIC_SYNC_MIN_REQS=2
+  -e FLAN_ML5_LOCAL_GRAMMAR_MASK=1
+
+  # TP2 PCIe Gen5 bulk IPC collectives, Green Context 144, prefill MoE overlap, GDP zero-copy
+  -e FLAN_ML5_PCIE_BULK_AR=1
+  -e FLAN_ML5_PCIE_BULK_AR_PREFER_OVER_FI=0
+  -e FLAN_ML5_PCIE_BULK_PDL=1
+  -e FLAN_ML5_PCIE_BULK_AG=1
+  -e FLAN_ML5_PCIE_BULK_A2A=1
+  -e FLAN_ML5_SKIP_VISION_WS_LINEAR=1
+  -e FLAN_ML5_MOE_OVERLAP_HIGH_PRIO_SIDE=1
+  -e FLAN_ML5_MOE_OVERLAP_MAX_TOKENS=64
+  -e FLAN_ML5_MOE_OVERLAP_SIDE_AR_MAX_TOKENS=16
+  -e FLAN_ML5_MOE_OVERLAP_GREEN_SM_COUNT=144
+  -e FLAN_ML5_MOE_OVERLAP_GREEN_MIN_TOKENS=16
+  -e FLAN_ML5_PREFILL_MOE_OVERLAP=1
+  -e FLAN_ML5_GDP_ZERO_COPY=1
+
+  # Disable telemetry
+  -e DO_NOT_TRACK=1
+  -e VLLM_NO_USAGE_STATS=1
+  -e VLLM_DO_NOT_TRACK=1
+  -e HF_HUB_DISABLE_TELEMETRY=1
+
+  # Read-only model trunk and pre-packed FITQ 2.0 routed-expert shards
+  -v "$MODEL_DIR:/model:ro"
+  -v "$FITQ_DIR:/fitq-shards:ro"
+)
+
+VLLM=(
+  /model
+  --served-model-name nemochonk-nano-95b-a7b
+  --port "$PORT"
+  --tokenizer-mode mistral
+  --config-format mistral
+  --load-format mistral
+
+  # Window (1M), concurrency, parallelism, and fixed 6.80 GB KV pool (1,756,794 tokens)
+  --tensor-parallel-size 2
+  --max-model-len 1048576
+  --max-num-seqs 16
+  --no-enable-extensible-kv-cache
+  --kv-cache-memory-bytes 6800000000
+  --max-num-batched-tokens 2048
+  --disable-custom-all-reduce
+
+  # Per-row sparse indexer top-k, CUDA graph sizes, and native MTP=3 speculative decoding
+  --kernel-config '{"sparse_indexer_topk_backend":"per_row"}'
+  --compilation-config '{"cudagraph_capture_sizes":[1,2,4,8,16,32,64]}'
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+
+  # Vision (up to 256 images/prompt), reasoning, and tool calling
+  --limit-mm-per-prompt '{"image":256}'
+  --reasoning-parser mistral
+  --tool-call-parser mistral
+  --enable-auto-tool-choice
+
+  # Prefix caching, async scheduling, chunked prefill, Level 2 sleep mode, sharded sampling
+  --enable-prefix-caching
+  --enable-prompt-tokens-details
+  --async-scheduling
+  --enable-chunked-prefill
+  --enable-sleep-mode
+  --enable-batch-sharded-sampling
+)
+
+docker run "${DOCKER[@]}" "$IMAGE" "${VLLM[@]}"
+echo "$NAME: starting on http://127.0.0.1:$PORT (logs: docker logs -f $NAME)" >&2

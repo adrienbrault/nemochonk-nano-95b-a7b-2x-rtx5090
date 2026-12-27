@@ -1,0 +1,246 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "waveb4-r7",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.018392155920256118,
+  "p95_kl": 0.08221376745609951,
+  "max_kl": 0.39398442711413173,
+  "top1_agreement": 0.9555420219244823,
+  "top5_agreement": 0.8864799025578437,
+  "mean_abs_delta_logprob": 0.1039364786110724,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.01013450795721848,
+      "top1_agreement": 0.975517890772128
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.018825807593741695,
+      "top1_agreement": 0.9641943734015346
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.03208891687657786,
+      "top1_agreement": 0.9153605015673981
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.018008082401486773,
+      "top1_agreement": 0.9526184538653366
+    }
+  ],
+  "worst": [
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 180,
+      "kl": 0.39398442711413173,
+      "token": "_re",
+      "context": " = available - quantity\n        return True\n\n    def to",
+      "reference_top": [
+        {
+          "token": "_re",
+          "prob": 0.398
+        },
+        {
+          "token": "_r",
+          "prob": 0.304
+        },
+        {
+          "token": "_order",
+          "prob": 0.055
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "_re",
+          "prob": 0.743
+        },
+        {
+          "token": "_r",
+          "prob": 0.079
+        },
+        {
+          "token": "_order",
+          "prob": 0.055
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 27,
+      "kl": 0.36909621456015074,
+      "token": " Ana",
+      "context": " pet: a cat, a dog or a parrot.",
+      "reference_top": [
+        {
+          "token": " Each",
+          "prob": 0.465
+        },
+        {
+          "token": " The",
+          "prob": 0.135
+        },
+        {
+          "token": " Ben",
+          "prob": 0.083
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ana",
+          "prob": 0.179
+        },
+        {
+          "token": " The",
+          "prob": 0.167
+        },
+        {
+          "token": " Each",
+          "prob": 0.129
+        }
+      ]
+    },
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 179,
+      "kl": 0.3480235375410585,
+      "token": " to",
+      "context": "] = available - quantity\n        return True\n\n    def",
+      "reference_top": [
+        {
+          "token": " needs",
+          "prob": 0.525
+        },
+        {
+          "token": " set",
+          "prob": 0.106
+        },
+        {
+          "token": " low",
+          "prob": 0.08
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " needs",
+          "prob": 0.593
+        },
+        {
+          "token": " re",
+          "prob": 0.089
+        },
+        {
+          "token": " rest",
+          "prob": 0.076
+        }
+      ]
+    },
+    {
+      "item": "code-rust",
+      "category": "code",
+      "position": 213,
+      "kl": 0.2794298448927952,
+      "token": "#[",
+      "context": "0)));\n    pairs.truncate(n);\n    pairs\n}\n\n",
+      "reference_top": [
+        {
+          "token": "fn",
+          "prob": 0.673
+        },
+        {
+          "token": "#[",
+          "prob": 0.294
+        },
+        {
+          "token": "pub",
+          "prob": 0.019
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "#[",
+          "prob": 0.644
+        },
+        {
+          "token": "fn",
+          "prob": 0.313
+        },
+        {
+          "token": "pub",
+          "prob": 0.031
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 140,
+      "kl": 0.2610434980667389,
+      "token": " Every",
+      "context": " Ben has the dog, and Chloe has the cat.",
+      "reference_top": [
+        {
+          "token": "</s>",
+          "prob": 0.472
+        },
+        {
+          "token": "[/THINK]",
+          "prob": 0.291
+        },
+        {
+          "token": " The",
+          "prob": 0.047
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "[/THINK]",
+          "prob": 0.601
+        },
+        {
+          "token": "</s>",
+          "prob": 0.182
+        },
+        {
+          "token": " The",
+          "prob": 0.044
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}

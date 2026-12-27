@@ -1,0 +1,77 @@
+{
+  "schema": "sonde-llm/source-inventory/v1",
+  "files": [
+    {
+      "path": "docker/SHA256SUMS",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/flan_ml5_1m.py",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/csrc/bf16_router_topk_sm120.cu",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/csrc/fitq_ml5_moe.cu",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/csrc/fitq2_ml5_moe.cu",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/csrc/fitq2_ml5_moe_v2.cu",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/csrc/fitq2_ml5_moe_v3.cu",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/csrc/fitq2_ml5_prefill_tc.cu",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/csrc/mxfp8_smallm_sm120.cu",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/csrc/pcie_tp2_bulk_ar.cu",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/patches/patch-sm120.py",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/patches/patch-fitq2.py",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/patches/patch-waveb1.py",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/patches/patch-waveb2.py",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/patches/patch-sleep-l2.py",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/patches/patch-mxfp8-lmhead.py",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/patches/patch-waveb4.py",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/patches/patch-waveb5.py",
+      "spdx": "MIT"
+    }
+  ]
+}

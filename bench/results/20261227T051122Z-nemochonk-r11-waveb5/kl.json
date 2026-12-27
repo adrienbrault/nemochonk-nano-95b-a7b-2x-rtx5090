@@ -1,0 +1,247 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r11-waveb5",
+  "candidate_image_digest": "sha256:ea7e3d7ac469965277e1e974bee745c9e93c366a1cd33ea70adfd37913c37ef0",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.018213961803933178,
+  "p95_kl": 0.08296656394351726,
+  "max_kl": 0.40552454335632493,
+  "top1_agreement": 0.9524969549330086,
+  "top5_agreement": 0.8901339829476127,
+  "mean_abs_delta_logprob": 0.10352396974165519,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.009893988212287519,
+      "top1_agreement": 0.9774011299435028
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.01859825644477584,
+      "top1_agreement": 0.9539641943734015
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.032090727944252904,
+      "top1_agreement": 0.890282131661442
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.01781734926984934,
+      "top1_agreement": 0.9675810473815462
+    }
+  ],
+  "worst": [
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 180,
+      "kl": 0.40552454335632493,
+      "token": "_re",
+      "context": " = available - quantity\n        return True\n\n    def to",
+      "reference_top": [
+        {
+          "token": "_re",
+          "prob": 0.398
+        },
+        {
+          "token": "_r",
+          "prob": 0.304
+        },
+        {
+          "token": "_order",
+          "prob": 0.055
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "_re",
+          "prob": 0.788
+        },
+        {
+          "token": "_r",
+          "prob": 0.108
+        },
+        {
+          "token": "_order",
+          "prob": 0.03
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 27,
+      "kl": 0.3462824464904929,
+      "token": " Ana",
+      "context": " pet: a cat, a dog or a parrot.",
+      "reference_top": [
+        {
+          "token": " Each",
+          "prob": 0.465
+        },
+        {
+          "token": " The",
+          "prob": 0.135
+        },
+        {
+          "token": " Ben",
+          "prob": 0.083
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ana",
+          "prob": 0.196
+        },
+        {
+          "token": " The",
+          "prob": 0.176
+        },
+        {
+          "token": " Each",
+          "prob": 0.136
+        }
+      ]
+    },
+    {
+      "item": "prose-explain",
+      "category": "prose",
+      "position": 20,
+      "kl": 0.34320524201747216,
+      "token": ".",
+      "context": " fall of the sea, caused mainly by the Moon's gravity",
+      "reference_top": [
+        {
+          "token": ".",
+          "prob": 0.395
+        },
+        {
+          "token": " pulling",
+          "prob": 0.132
+        },
+        {
+          "token": " acting",
+          "prob": 0.117
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": ".",
+          "prob": 0.514
+        },
+        {
+          "token": ".\n\n",
+          "prob": 0.116
+        },
+        {
+          "token": ",",
+          "prob": 0.097
+        }
+      ]
+    },
+    {
+      "item": "structured-json",
+      "category": "structured",
+      "position": 208,
+      "kl": 0.34065657786714154,
+      "token": "}\n",
+      "context": "path\": \"/status\", \"auth\": false}\n  ]\n",
+      "reference_top": [
+        {
+          "token": "}\n",
+          "prob": 0.463
+        },
+        {
+          "token": "}\n\n",
+          "prob": 0.446
+        },
+        {
+          "token": "}",
+          "prob": 0.082
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "}\n",
+          "prob": 0.774
+        },
+        {
+          "token": "}\n\n",
+          "prob": 0.118
+        },
+        {
+          "token": "}",
+          "prob": 0.103
+        }
+      ]
+    },
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 179,
+      "kl": 0.3120442172970749,
+      "token": " to",
+      "context": "] = available - quantity\n        return True\n\n    def",
+      "reference_top": [
+        {
+          "token": " needs",
+          "prob": 0.525
+        },
+        {
+          "token": " set",
+          "prob": 0.106
+        },
+        {
+          "token": " low",
+          "prob": 0.08
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " needs",
+          "prob": 0.637
+        },
+        {
+          "token": " low",
+          "prob": 0.092
+        },
+        {
+          "token": " rest",
+          "prob": 0.066
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}

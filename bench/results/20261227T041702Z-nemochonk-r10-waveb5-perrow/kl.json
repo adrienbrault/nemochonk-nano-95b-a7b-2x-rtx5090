@@ -1,0 +1,247 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "waveb5-r10-perrow",
+  "candidate_image_digest": "sha256:7b3afa6da1b7e5b8c44765b0d0096a6f35038ab7f470130f1bf4f24f13792bf1",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.018179496754645932,
+  "p95_kl": 0.08275615092242372,
+  "max_kl": 0.3859390192460219,
+  "top1_agreement": 0.951278928136419,
+  "top5_agreement": 0.8889159561510235,
+  "mean_abs_delta_logprob": 0.10561146667573049,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.009897684450604138,
+      "top1_agreement": 0.9736346516007532
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.018344186294930204,
+      "top1_agreement": 0.9539641943734015
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.03256067688855305,
+      "top1_agreement": 0.8934169278996865
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.01754521311494183,
+      "top1_agreement": 0.9650872817955112
+    }
+  ],
+  "worst": [
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 179,
+      "kl": 0.3859390192460219,
+      "token": " to",
+      "context": "] = available - quantity\n        return True\n\n    def",
+      "reference_top": [
+        {
+          "token": " needs",
+          "prob": 0.525
+        },
+        {
+          "token": " set",
+          "prob": 0.106
+        },
+        {
+          "token": " low",
+          "prob": 0.08
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " needs",
+          "prob": 0.513
+        },
+        {
+          "token": " rest",
+          "prob": 0.102
+        },
+        {
+          "token": " low",
+          "prob": 0.095
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 140,
+      "kl": 0.347443376001687,
+      "token": " Every",
+      "context": " Ben has the dog, and Chloe has the cat.",
+      "reference_top": [
+        {
+          "token": "</s>",
+          "prob": 0.472
+        },
+        {
+          "token": "[/THINK]",
+          "prob": 0.291
+        },
+        {
+          "token": " The",
+          "prob": 0.047
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "[/THINK]",
+          "prob": 0.632
+        },
+        {
+          "token": "</s>",
+          "prob": 0.145
+        },
+        {
+          "token": " The",
+          "prob": 0.043
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 27,
+      "kl": 0.3435837540450014,
+      "token": " Ana",
+      "context": " pet: a cat, a dog or a parrot.",
+      "reference_top": [
+        {
+          "token": " Each",
+          "prob": 0.465
+        },
+        {
+          "token": " The",
+          "prob": 0.135
+        },
+        {
+          "token": " Ben",
+          "prob": 0.083
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ana",
+          "prob": 0.212
+        },
+        {
+          "token": " The",
+          "prob": 0.17
+        },
+        {
+          "token": " Each",
+          "prob": 0.138
+        }
+      ]
+    },
+    {
+      "item": "prose-explain",
+      "category": "prose",
+      "position": 20,
+      "kl": 0.34320524201747216,
+      "token": ".",
+      "context": " fall of the sea, caused mainly by the Moon's gravity",
+      "reference_top": [
+        {
+          "token": ".",
+          "prob": 0.395
+        },
+        {
+          "token": " pulling",
+          "prob": 0.132
+        },
+        {
+          "token": " acting",
+          "prob": 0.117
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": ".",
+          "prob": 0.514
+        },
+        {
+          "token": ".\n\n",
+          "prob": 0.116
+        },
+        {
+          "token": ",",
+          "prob": 0.097
+        }
+      ]
+    },
+    {
+      "item": "prose-explain",
+      "category": "prose",
+      "position": 121,
+      "kl": 0.2854068389093431,
+      "token": " ranges",
+      "context": " the largest range; when they sit at right angles, the",
+      "reference_top": [
+        {
+          "token": " smaller",
+          "prob": 0.231
+        },
+        {
+          "token": " range",
+          "prob": 0.17
+        },
+        {
+          "token": " ne",
+          "prob": 0.084
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " range",
+          "prob": 0.401
+        },
+        {
+          "token": " smaller",
+          "prob": 0.088
+        },
+        {
+          "token": " t",
+          "prob": 0.081
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}

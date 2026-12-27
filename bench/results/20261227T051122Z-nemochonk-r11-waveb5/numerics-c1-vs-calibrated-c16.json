@@ -1,0 +1,113 @@
+{
+  "schema": "sonde-llm/numerics-verdict/v1",
+  "verdict": "WITHIN_FLOOR",
+  "bounds": {
+    "max_mean_kl": 0.008029056023463784,
+    "min_top1_pct": 96.81931464174454,
+    "min_median_fork": 9.5,
+    "source": "empirical_floor"
+  },
+  "floor_pairs": [
+    {
+      "ref": "r11-cold-c16-a",
+      "cand": "r11-cold-c16-b",
+      "positions": 642,
+      "mean_kl": 0.005352704015642523,
+      "p95_kl": 0.026567102780025744,
+      "max_kl": 0.1355444096055953,
+      "top1": 0.9781931464174455,
+      "top1_pct": 97.81931464174455,
+      "mean_abs_dlogprob": 0.028378192784579447,
+      "identical_streams": 2,
+      "streams": 16,
+      "median_fork": 19.0,
+      "effective_fork": 19.0,
+      "forks": [
+        53,
+        17,
+        11,
+        19,
+        null,
+        19,
+        8,
+        null,
+        16,
+        19,
+        53,
+        22,
+        53,
+        55,
+        19,
+        8
+      ]
+    }
+  ],
+  "candidate_pairs": [
+    {
+      "ref": "r11-cold-c16-a",
+      "cand": "r11-cold-c1",
+      "positions": 529,
+      "mean_kl": 0.004456303115023499,
+      "p95_kl": 0.020313785785075655,
+      "max_kl": 0.22142297081217535,
+      "top1": 0.9697542533081286,
+      "top1_pct": 96.97542533081285,
+      "mean_abs_dlogprob": 0.022680049447426846,
+      "identical_streams": 0,
+      "streams": 16,
+      "median_fork": 19.0,
+      "effective_fork": 19.0,
+      "forks": [
+        8,
+        94,
+        8,
+        8,
+        79,
+        19,
+        8,
+        66,
+        19,
+        19,
+        9,
+        51,
+        8,
+        19,
+        90,
+        8
+      ]
+    },
+    {
+      "ref": "r11-cold-c16-b",
+      "cand": "r11-cold-c1",
+      "positions": 504,
+      "mean_kl": 0.004969266059147126,
+      "p95_kl": 0.02323884985204075,
+      "max_kl": 0.1604937166433291,
+      "top1": 0.9682539682539683,
+      "top1_pct": 96.82539682539682,
+      "mean_abs_dlogprob": 0.02535769873938853,
+      "identical_streams": 0,
+      "streams": 16,
+      "median_fork": 18.0,
+      "effective_fork": 18.0,
+      "forks": [
+        8,
+        17,
+        8,
+        8,
+        79,
+        22,
+        102,
+        66,
+        16,
+        75,
+        9,
+        22,
+        8,
+        19,
+        19,
+        10
+      ]
+    }
+  ]
+}

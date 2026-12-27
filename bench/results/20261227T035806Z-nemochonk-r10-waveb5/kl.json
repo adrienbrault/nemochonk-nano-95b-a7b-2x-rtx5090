@@ -1,0 +1,246 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "waveb5-r10",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.017459061915619738,
+  "p95_kl": 0.08173730382831058,
+  "max_kl": 0.5145979121380416,
+  "top1_agreement": 0.9579780755176613,
+  "top5_agreement": 0.8900121802679544,
+  "mean_abs_delta_logprob": 0.10205837360366156,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.009419271212076506,
+      "top1_agreement": 0.975517890772128
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.01883136978214723,
+      "top1_agreement": 0.9667519181585678
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.029715466508549573,
+      "top1_agreement": 0.8996865203761756
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.017017075438374465,
+      "top1_agreement": 0.972568578553616
+    }
+  ],
+  "worst": [
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 140,
+      "kl": 0.5145979121380416,
+      "token": " Every",
+      "context": " Ben has the dog, and Chloe has the cat.",
+      "reference_top": [
+        {
+          "token": "</s>",
+          "prob": 0.472
+        },
+        {
+          "token": "[/THINK]",
+          "prob": 0.291
+        },
+        {
+          "token": " The",
+          "prob": 0.047
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "[/THINK]",
+          "prob": 0.684
+        },
+        {
+          "token": "</s>",
+          "prob": 0.098
+        },
+        {
+          "token": " The",
+          "prob": 0.045
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 27,
+      "kl": 0.35918142984137397,
+      "token": " Ana",
+      "context": " pet: a cat, a dog or a parrot.",
+      "reference_top": [
+        {
+          "token": " Each",
+          "prob": 0.465
+        },
+        {
+          "token": " The",
+          "prob": 0.135
+        },
+        {
+          "token": " Ben",
+          "prob": 0.083
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " The",
+          "prob": 0.194
+        },
+        {
+          "token": " Ana",
+          "prob": 0.172
+        },
+        {
+          "token": " Each",
+          "prob": 0.128
+        }
+      ]
+    },
+    {
+      "item": "structured-tools",
+      "category": "structured",
+      "position": 22,
+      "kl": 0.2602419468662567,
+      "token": "_calls",
+      "context": ", and should I take an umbrella?\nAssistant: {\"tool",
+      "reference_top": [
+        {
+          "token": "_calls",
+          "prob": 0.371
+        },
+        {
+          "token": "\":",
+          "prob": 0.18
+        },
+        {
+          "token": "_name",
+          "prob": 0.105
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "_calls",
+          "prob": 0.665
+        },
+        {
+          "token": "\":",
+          "prob": 0.07
+        },
+        {
+          "token": "_call",
+          "prob": 0.062
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 106,
+      "kl": 0.252979981081232,
+      "token": " Checking",
+      "context": " Chloe owns the cat, and Ben owns the dog.",
+      "reference_top": [
+        {
+          "token": " Ben",
+          "prob": 0.363
+        },
+        {
+          "token": "</s>",
+          "prob": 0.127
+        },
+        {
+          "token": " However",
+          "prob": 0.077
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ben",
+          "prob": 0.462
+        },
+        {
+          "token": "</s>",
+          "prob": 0.156
+        },
+        {
+          "token": " This",
+          "prob": 0.082
+        }
+      ]
+    },
+    {
+      "item": "structured-json",
+      "category": "structured",
+      "position": 5,
+      "kl": 0.2528621689616588,
+      "token": "\":",
+      "context": "{\n  \"service",
+      "reference_top": [
+        {
+          "token": "\":",
+          "prob": 0.503
+        },
+        {
+          "token": "Name",
+          "prob": 0.087
+        },
+        {
+          "token": "Type",
+          "prob": 0.058
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "\":",
+          "prob": 0.418
+        },
+        {
+          "token": "Name",
+          "prob": 0.287
+        },
+        {
+          "token": "Workspace",
+          "prob": 0.068
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}
