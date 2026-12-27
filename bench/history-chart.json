@@ -1,5 +1,5 @@
 {
-  "title": "NemoChonk-Nano-95B-A7B serving history \u00b7 2 \u00d7 RTX 5090",
+  "title": "NemoChonk-Nano-95B-A7B serving history · 2 × RTX 5090",
   "aggregate_concurrency": 8,
   "ttft_concurrency": 16,
   "releases": [
@@ -43,7 +43,13 @@
       "label": "r14-waveb8",
       "source": "20261227T180735Z-nemochonk-r14-waveb8/qualify.json",
       "sha256": "sha256:17379a32516dedb360f1b7eea4740ec4dbc9ef3ab7cabdfcd6b8b3cd685ad936",
-      "kl_nats": 0.0180
+      "kl_nats": 0.018
+    },
+    {
+      "source": "20261227T213952Z-nemochonk-r15-waveb9/qualify.json",
+      "label": "r15-waveb9",
+      "sha256": "sha256:e04d36275eb934eab4773cc85a18c294ccb2a7694dbe4ccf3837d2c42b9fab76",
+      "kl_nats": 0.0181
     }
   ]
 }

@@ -1,25 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // SM120 (RTX 5090, sm_120a) zero-materialization fused grouped Tensor-Core FITQ 2.0 MoE
 // prefill pipeline for Mistral 5 NemoChonk-Nano-95B-A7B:
-//   - Stage A  (fitq2_prefill_route_and_prerot_kernel):
-//       100% GPU-only routing & tile scheduler (zero host syncs, CUDA-graph safe):
-//         * Blocks 0..M-1: zero out_f32[m] + pre-rotate x[m] with shared 1D w1_suh + H_128
+//   - Stage A  (fitq2_prefill_route_and_prerot_kernel + scan + scatter):
+//       100% GPU-only parallel routing & tile scheduler (zero host syncs, CUDA-graph safe):
+//         * A1 Blocks 0..M-1: zero out_f32[m] + pre-rotate x[m] with shared 1D w1_suh + H_128
 //           into BF16 x_rot[m] and exact FP32 sum_x[m] (sum of BF16-rounded x_rot[m]).
-//         * Block M: E-bin SMEM expert histogram -> exclusive prefix sum -> compact valid
-//           assignments (skipping -1 / >= E) -> emit flat PrefillTile worklist (TILE_M=64).
+//         * A1 Blocks M..M+P-1 (P=16): P-way parallel SMEM expert histogram over disjoint token slices.
+//         * A1b (1 block): reduce P histograms -> exclusive prefix scan -> emit PrefillTile worklist.
+//         * A1c (P blocks): parallel scatter with 0 per-element integer division (incremental tok/slot).
 //       Optional Stage A2 (only when w1_suh is 2D per-expert): per-assignment x pre-rotation.
-//   - Stage B1 (fitq2_prefill_w1_tc_kernel):
+//   - Stage B1 (cutlass_fitq2_prefill_w1_tc_kernel):
 //       Zero-materialization fused grouped Tensor-Core W1 GEMM (`mma.sync.m16n8k16` BF16->FP32)
-//       with zero-transpose K-bijection (swap-AB: A = W[16,16], B = X^T[16,8]), cp.async
-//       double-buffered K_STAGE=64 activation staging (bank-conflict-free stride=80 BF16),
-//       register-shuffle FITQ2 decode + PRMT/hsub2 u8->BF16x2 conversion, uniform n_m8
-//       early-skip for partial M-tiles, and fused W1->W2 epilogue:
+//       with zero-transpose K-bijection (swap-AB: A = W[16,16], B = X^T[16,8]), 3-stage cp.async
+//       K_STAGE=64 activation ring (1 sync/stage, 32 KiB/CTA -> 3 CTAs/SM = 24 warps/SM at 80 regs,
+//       0/0/0 spills), 4-tile stage-ahead streaming weight prefetch (`ld.global.cs.u32` preserving
+//       L2-resident mid_rot/out_f32), compact 4-reg register-shuffle FITQ2 decode + PRMT/hsub2
+//       u8->BF16x2 conversion, uniform n_m8 early-skip, and 4x-batched fused W1->W2 epilogue:
 //         srow_u * (acc - centre * sum_x) -> H_128 -> w1_svh (with output_mask) ->
 //         clamped_relu2 -> BF16 round -> w2_suh -> H_128 -> BF16 mid_rot + per-128 mid_sum.
-//   - Stage B2 (fitq2_prefill_w2_tc_kernel):
-//       Zero-materialization fused grouped Tensor-Core W2 GEMM reading contiguous BF16
-//       mid_rot[m_start..m_end, 0..I) and summing per-128 mid_sum partials in registers,
-//       with fused epilogue:
+//   - Stage B2 (cutlass_fitq2_prefill_w2_tc_kernel):
+//       Zero-materialization fused grouped Tensor-Core W2 GEMM (3-stage cp.async, 4-tile cs
+//       prefetch, 3 CTAs/SM at 80 regs, 0/0/0 spills) reading contiguous BF16 mid_rot and
+//       summing per-128 mid_sum partials in registers, with 4x-batched fused epilogue:
 //         srow_u * (acc - centre * sum_mid) -> H_128 -> w2_svh * routed_weight ->
 //         FP32 atomicAdd into L2-resident out_f32[tok_id, n].
 //   - Stage C  (fp32_to_bf16_vec4_kernel):
@@ -33,6 +35,7 @@
 #include <cstdint>
 #include <cmath>
 #include <algorithm>
+#include <tuple>
 
 namespace flan_fitq2_prefill {
 
@@ -115,17 +118,16 @@ __device__ __forceinline__ uint32_t q2_word(uint32_t X) {
   return r;
 }
 
-// Register-shuffle packed-tile decoder (zero shared memory, zero __syncwarp).
+// Compact 4-register register-shuffle packed-tile decoder (zero SMEM, zero __syncwarp;
+// packs 8 small lane/shift indices into 2 uint32s to unlock 3 CTAs/SM at 80 regs w/ 0 spills).
 // Lane `lane = (gid << 2) | tid4` decodes:
 //   w_lo bytes [0..3] = W[gid,     tid4*4 + {0,1,2,3}]  (unsigned int in [0, 57])
 //   w_hi bytes [0..3] = W[gid + 8, tid4*4 + {0,1,2,3}]  (unsigned int in [0, 57])
 template <int kCode>
 struct LaneTileAddr {
   using S = Fq2Spec<kCode>;
-  int cw0_lo, cw1_lo, cw0_hi, cw1_hi;
-  int c_sh;
-  int fw_lo, fw_hi;
-  int f_rot;
+  uint32_t pack_cw;   // [cw0_lo | cw1_lo<<8 | cw0_hi<<16 | cw1_hi<<24]
+  uint32_t pack_sh;   // [c_sh | fw_lo<<8 | fw_hi<<16 | f_rot<<24]
   uint32_t K0, K1;
 
   __device__ __forceinline__ explicit LaneTileAddr(int lane) {
@@ -133,27 +135,24 @@ struct LaneTileAddr {
     constexpr int kHalfWc = S::kWc >> 1;
     int b0 = (lane + 1) * S::kSc - S::kL;
     if (b0 < 0) b0 += kB;
-    const int w0 = b0 >> 5;
-    const int w1 = (w0 + 1 < S::kWc) ? (w0 + 1) : 0;
-    cw0_lo = w0;
-    cw1_lo = w1;
-    cw0_hi = (w0 + kHalfWc < S::kWc) ? (w0 + kHalfWc) : (w0 - kHalfWc);
-    cw1_hi = (w1 + kHalfWc < S::kWc) ? (w1 + kHalfWc) : (w1 - kHalfWc);
-    c_sh = b0 & 31;
+    const uint32_t w0 = static_cast<uint32_t>(b0 >> 5);
+    const uint32_t w1 = (w0 + 1u < S::kWc) ? (w0 + 1u) : 0u;
+    const uint32_t w0h = (w0 + kHalfWc < S::kWc) ? (w0 + kHalfWc) : (w0 - kHalfWc);
+    const uint32_t w1h = (w1 + kHalfWc < S::kWc) ? (w1 + kHalfWc) : (w1 - kHalfWc);
+    pack_cw = w0 | (w1 << 8) | (w0h << 16) | (w1h << 24);
 
+    const uint32_t c_sh = static_cast<uint32_t>(b0 & 31);
+    uint32_t fw_lo = 0u, fw_hi = 0u, f_rot = 0u;
     if constexpr (S::kFBits == 1) {
-      fw_lo = S::kWc + (lane >> 3);
-      fw_hi = fw_lo + 4;
-      f_rot = (S::kDeltaShift - (lane & 7)) & 31;
+      fw_lo = static_cast<uint32_t>(S::kWc + (lane >> 3));
+      fw_hi = fw_lo + 4u;
+      f_rot = static_cast<uint32_t>((S::kDeltaShift - (lane & 7)) & 31);
     } else if constexpr (S::kFBits == 2) {
-      fw_lo = S::kWc + (lane >> 2);
-      fw_hi = fw_lo + 8;
-      f_rot = (S::kDeltaShift - 2 * (lane & 3)) & 31;
-    } else {
-      fw_lo = 0;
-      fw_hi = 0;
-      f_rot = 0;
+      fw_lo = static_cast<uint32_t>(S::kWc + (lane >> 2));
+      fw_hi = fw_lo + 8u;
+      f_rot = static_cast<uint32_t>((S::kDeltaShift - 2 * (lane & 3)) & 31);
     }
+    pack_sh = c_sh | (fw_lo << 8) | (fw_hi << 16) | (f_rot << 24);
 
     const int ph = lane & 3;
     K0 = k0_for_phase(ph);
@@ -162,6 +161,12 @@ struct LaneTileAddr {
 
   __device__ __forceinline__ void decode_pair_reg(
       uint32_t w_reg, uint32_t& w_lo, uint32_t& w_hi) const {
+    const int cw0_lo = static_cast<int>(pack_cw & 0xFFu);
+    const int cw1_lo = static_cast<int>((pack_cw >> 8) & 0xFFu);
+    const int cw0_hi = static_cast<int>((pack_cw >> 16) & 0xFFu);
+    const int cw1_hi = static_cast<int>(pack_cw >> 24);
+    const int c_sh   = static_cast<int>(pack_sh & 0xFFu);
+
     const uint32_t t_cw0_lo = __shfl_sync(0xFFFFFFFFu, w_reg, cw0_lo);
     const uint32_t t_cw1_lo = __shfl_sync(0xFFFFFFFFu, w_reg, cw1_lo);
     const uint32_t t_cw0_hi = __shfl_sync(0xFFFFFFFFu, w_reg, cw0_hi);
@@ -181,11 +186,17 @@ struct LaneTileAddr {
       c1 = q2_word(st1 * K0) + ((st1 * K1) & 0x0F0F0F0Fu);
     }
     if constexpr (S::kFBits == 1) {
+      const int fw_lo = static_cast<int>((pack_sh >> 8) & 0xFFu);
+      const int fw_hi = static_cast<int>((pack_sh >> 16) & 0xFFu);
+      const int f_rot = static_cast<int>(pack_sh >> 24);
       const uint32_t raw0 = __shfl_sync(0xFFFFFFFFu, w_reg, fw_lo);
       const uint32_t raw1 = __shfl_sync(0xFFFFFFFFu, w_reg, fw_hi);
       w_lo = c0 + (__funnelshift_l(raw0, raw0, f_rot) & 0x08080808u);
       w_hi = c1 + (__funnelshift_l(raw1, raw1, f_rot) & 0x08080808u);
     } else if constexpr (S::kFBits == 2) {
+      const int fw_lo = static_cast<int>((pack_sh >> 8) & 0xFFu);
+      const int fw_hi = static_cast<int>((pack_sh >> 16) & 0xFFu);
+      const int f_rot = static_cast<int>(pack_sh >> 24);
       const uint32_t raw0 = __shfl_sync(0xFFFFFFFFu, w_reg, fw_lo);
       const uint32_t raw1 = __shfl_sync(0xFFFFFFFFu, w_reg, fw_hi);
       w_lo = c0 + (__funnelshift_l(raw0, raw0, f_rot) & 0x0C0C0C0Cu);
@@ -233,6 +244,14 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
       "{%0, %1, %2, %3};\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Streaming L2 evict-first weight load so 661 MB/layer of packed FITQ2 weights
+// does not evict L2-resident x_rot, 80 MiB mid_rot, or out_f32 accumulation tiles.
+__device__ __forceinline__ uint32_t ld_fitq2_w(const uint32_t* ptr) {
+  uint32_t v;
+  asm volatile("ld.global.cs.u32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
+  return v;
 }
 
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
@@ -310,17 +329,12 @@ static constexpr int kStrideK = 80;              // 80 BF16s = 160 B -> 0 bank c
 static constexpr int kStageElems = kTileM * kStrideK;  // 5120 BF16s = 10 KiB per stage
 static constexpr int kEpiStride = 132;           // 132 floats -> 0 bank conflicts for 8x128 epilogue
 
+static constexpr int kRouteParts = 16;
+
 // ============================================================================
-// Stage A: GPU-only Routing, Compaction, Tile Scheduler & Pre-Rotation
-//   Blocks 0..M-1:
-//     - Zero out_f32[m, 0..H) with float4 stores
-//     - If w1_suh != nullptr (1D shared): pre-rotate x[m] -> BF16 x_rot[m] + FP32 sum_x[m]
-//       (sum_x[m] is summed over the exact BF16-rounded x_rot values entering W1 MMA!)
-//   Block M:
-//     - E-bin SMEM expert histogram -> exclusive prefix sum -> compact valid assignments
-//       into sorted_tok_ids, sorted_weights (+ sorted_expert if 2D w1_suh) ->
-//       emit TILE_M=64 PrefillTile worklist + *num_tiles + *total_valid.
-// Grid: (M + 1), Block: 256
+// Stage A1: Parallel zero out_f32 + 1D x pre-rotation (blocks 0..M-1)
+//           AND P-way parallel SMEM expert histogram (blocks M..M+P-1, 0 global atomics!)
+// Grid: (M + P), Block: 256
 // ============================================================================
 __global__ void fitq2_prefill_route_and_prerot_kernel(
     const __nv_bfloat16* __restrict__ x,          // [M, H]
@@ -329,14 +343,8 @@ __global__ void fitq2_prefill_route_and_prerot_kernel(
     float* __restrict__ sum_x,                    // [M] if 1D shared, else nullptr
     float* __restrict__ out_f32,                  // [M, H]
     const int32_t* __restrict__ topk_ids,         // [R]
-    const float* __restrict__ topk_weights,       // [R]
-    int32_t* __restrict__ sorted_tok_ids,         // [R]
-    float* __restrict__ sorted_weights,           // [R]
-    int32_t* __restrict__ sorted_expert,          // [R] if 2D w1_suh, else nullptr
-    PrefillTile* __restrict__ tiles,              // [max_tiles]
-    int32_t* __restrict__ num_tiles,              // [1]
-    int32_t* __restrict__ total_valid,            // [1]
-    int M, int H, int topk, int R, int E) {
+    int32_t* __restrict__ part_hist,              // [P, E]
+    int M, int H, int topk, int E, int P) {
   const int bid = blockIdx.x;
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -396,17 +404,20 @@ __global__ void fitq2_prefill_route_and_prerot_kernel(
     return;
   }
 
-  // Block M: GPU expert histogram -> exclusive scan -> scatter -> PrefillTile worklist
-  int32_t* s_counts   = reinterpret_cast<int32_t*>(raw_smem);
-  int32_t* s_cursor   = s_counts + E;
-  int32_t* s_tile_off = s_cursor + E;
+  // Blocks M..M+P-1: partial expert histogram over disjoint token slice [m0, m1)
+  const int p = bid - M;
+  const int m0 = static_cast<int>((static_cast<int64_t>(M) * p) / P);
+  const int m1 = static_cast<int>((static_cast<int64_t>(M) * (p + 1)) / P);
+  const int64_t r0 = static_cast<int64_t>(m0) * topk;
+  const int64_t r1 = static_cast<int64_t>(m1) * topk;
 
+  int32_t* s_counts = reinterpret_cast<int32_t*>(raw_smem);
   for (int e = tid; e < E; e += blockDim.x) {
     s_counts[e] = 0;
   }
   __syncthreads();
 
-  for (int i = tid; i < R; i += blockDim.x) {
+  for (int64_t i = r0 + tid; i < r1; i += blockDim.x) {
     const int32_t e = __ldg(topk_ids + i);
     if (e >= 0 && e < E) {
       atomicAdd(&s_counts[e], 1);
@@ -414,7 +425,40 @@ __global__ void fitq2_prefill_route_and_prerot_kernel(
   }
   __syncthreads();
 
-  // Chunked 256-thread exclusive scan over E bins (assignments + TILE_M=64 tiles)
+  int32_t* dst_hist = part_hist + static_cast<int64_t>(p) * E;
+  for (int e = tid; e < E; e += blockDim.x) {
+    dst_hist[e] = s_counts[e];
+  }
+}
+
+// Stage A1b (1 block, ~2 us): reduce P partial histograms -> exclusive scan -> emit tiles
+// and per-partition scatter offsets part_hist[p, e] in-place.
+__global__ void fitq2_prefill_route_scan_kernel(
+    int32_t* __restrict__ part_hist,              // [P, E] in: counts -> out: scatter offsets
+    PrefillTile* __restrict__ tiles,              // [max_tiles]
+    int32_t* __restrict__ num_tiles,              // [1]
+    int32_t* __restrict__ total_valid,            // [1]
+    int E, int P) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  extern __shared__ int32_t raw_i32[];
+  int32_t* s_counts   = raw_i32;
+  int32_t* s_base     = s_counts + E;
+  int32_t* s_tile_off = s_base + E;
+
+  for (int e = tid; e < E; e += blockDim.x) {
+    int32_t sum = 0;
+    for (int p = 0; p < P; ++p) {
+      const int32_t c = part_hist[p * E + e];
+      part_hist[p * E + e] = sum;
+      sum += c;
+    }
+    s_counts[e] = sum;
+  }
+  __syncthreads();
+
   __shared__ int32_t warp_tot_a[8];
   __shared__ int32_t warp_tot_t[8];
   __shared__ int32_t chunk_sum_a;
@@ -470,7 +514,7 @@ __global__ void fitq2_prefill_route_and_prerot_kernel(
     __syncthreads();
 
     if (e < E) {
-      s_cursor[e]   = running_a + warp_tot_a[warp] + (inc_a - v_a);
+      s_base[e]     = running_a + warp_tot_a[warp] + (inc_a - v_a);
       s_tile_off[e] = running_t + warp_tot_t[warp] + (inc_t - v_t);
     }
     running_a += chunk_sum_a;
@@ -483,25 +527,13 @@ __global__ void fitq2_prefill_route_and_prerot_kernel(
     *total_valid = running_a;
   }
 
-  // Scatter valid assignments into compacted expert-grouped buffers
-  for (int i = tid; i < R; i += blockDim.x) {
-    const int32_t e = __ldg(topk_ids + i);
-    if (e >= 0 && e < E) {
-      const int32_t pos = atomicAdd(&s_cursor[e], 1);
-      sorted_tok_ids[pos] = i / topk;
-      sorted_weights[pos] = __ldg(topk_weights + i);
-      if (sorted_expert != nullptr) {
-        sorted_expert[pos] = e;
-      }
-    }
-  }
-  __syncthreads();
-
-  // Emit flat PrefillTile worklist (TILE_M = 64)
   for (int e = tid; e < E; e += blockDim.x) {
+    const int32_t base = s_base[e];
+    for (int p = 0; p < P; ++p) {
+      part_hist[p * E + e] += base;
+    }
     const int32_t cnt = s_counts[e];
     if (cnt > 0) {
-      const int32_t base = s_cursor[e] - cnt;
       const int32_t t_base = s_tile_off[e];
       const int32_t nt = (cnt + kTileM - 1) >> 6;
       for (int32_t k = 0; k < nt; ++k) {
@@ -513,6 +545,57 @@ __global__ void fitq2_prefill_route_and_prerot_kernel(
         tile.m_len = (rem < kTileM) ? rem : kTileM;
         tile.pad = 0;
         tiles[t_base + k] = tile;
+      }
+    }
+  }
+}
+
+// Stage A1c (P blocks, ~4 us): parallel scatter with 0 per-element integer division.
+__global__ void fitq2_prefill_route_scatter_kernel(
+    const int32_t* __restrict__ topk_ids,         // [R]
+    const float* __restrict__ topk_weights,       // [R]
+    const int32_t* __restrict__ part_off,         // [P, E]
+    int32_t* __restrict__ sorted_tok_ids,         // [R]
+    float* __restrict__ sorted_weights,           // [R]
+    int32_t* __restrict__ sorted_expert,          // [R] or nullptr
+    int M, int topk, int E, int P) {
+  const int p = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int m0 = static_cast<int>((static_cast<int64_t>(M) * p) / P);
+  const int m1 = static_cast<int>((static_cast<int64_t>(M) * (p + 1)) / P);
+
+  extern __shared__ int32_t s_cursor[];
+  const int32_t* my_off = part_off + static_cast<int64_t>(p) * E;
+  for (int e = tid; e < E; e += blockDim.x) {
+    s_cursor[e] = my_off[e];
+  }
+  __syncthreads();
+
+  const int n_tok = m1 - m0;
+  const int64_t total_r = static_cast<int64_t>(n_tok) * topk;
+  int64_t idx = tid;
+  if (idx < total_r) {
+    int tok_rel = static_cast<int>(idx / topk);
+    int slot = static_cast<int>(idx) - tok_rel * topk;
+    const int step_tok = static_cast<int>(blockDim.x) / topk;
+    const int step_slot = static_cast<int>(blockDim.x) - step_tok * topk;
+    while (idx < total_r) {
+      const int64_t g_idx = static_cast<int64_t>(m0 + tok_rel) * topk + slot;
+      const int32_t e = __ldg(topk_ids + g_idx);
+      if (e >= 0 && e < E) {
+        const int32_t pos = atomicAdd(&s_cursor[e], 1);
+        sorted_tok_ids[pos] = m0 + tok_rel;
+        sorted_weights[pos] = __ldg(topk_weights + g_idx);
+        if (sorted_expert != nullptr) {
+          sorted_expert[pos] = e;
+        }
+      }
+      idx += blockDim.x;
+      tok_rel += step_tok;
+      slot += step_slot;
+      if (slot >= topk) {
+        slot -= topk;
+        tok_rel += 1;
       }
     }
   }
@@ -601,7 +684,6 @@ __device__ __forceinline__ void fitq2_tc_gemm_k_loop(
   const LaneTileAddr<kCode> addr(lane);
   const int gid = lane >> 2;
   const int tid4 = lane & 3;
-  const int k_tiles = K >> 4;
   const int num_stages = K >> 6;
   const int n_vecs = n_m8 << 6;  // n_m8 * 8 rows * 8 (16B chunks / row)
 
@@ -633,17 +715,28 @@ __device__ __forceinline__ void fitq2_tc_gemm_k_loop(
 
   if (num_stages == 0) return;
 
-  // Prologue: async stage 0 activations + prefetch first K16 packed weight tile
+  // Prologue: 3-stage cp.async ring (stages 0 & 1 in flight, 1 __syncthreads()/stage)
+  // + 4-tile stage-ahead streaming weight prefetch (420 B/warp -> 1.71 MB in flight at 3 CTAs/SM!)
   issue_stage(0, sX);
-  uint32_t w_cur = (lane < S::kW) ? __ldg(w_ntile_base + lane) : 0u;
+  if (num_stages > 1) {
+    issue_stage(1, sX + kStageElems);
+  }
+  const bool w_lane = (lane < S::kW);
+  const uint32_t* w_stage_ptr = w_ntile_base + lane;
+  uint32_t w_buf[4];
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    w_buf[j] = w_lane ? ld_fitq2_w(w_stage_ptr + j * S::kW) : 0u;
+  }
 
+  int cur_buf = 0;
+  int iss_buf = 2;
   for (int ks = 0; ks < num_stages; ++ks) {
-    const int cur_buf = ks & 1;
-    const int nxt_buf = cur_buf ^ 1;
     __nv_bfloat16* sX_cur = sX + cur_buf * kStageElems;
+    const bool has_next_stage = (ks + 1 < num_stages);
+    const uint32_t* w_next_stage_ptr = w_stage_ptr + static_cast<int64_t>((ks + 1) << 2) * S::kW;
 
-    if (ks + 1 < num_stages) {
-      issue_stage(ks + 1, sX + nxt_buf * kStageElems);
+    if (has_next_stage) {
       cp_async_wait<1>();
     } else {
       cp_async_wait<0>();
@@ -652,14 +745,14 @@ __device__ __forceinline__ void fitq2_tc_gemm_k_loop(
 
     #pragma unroll
     for (int tk_sub = 0; tk_sub < 4; ++tk_sub) {
-      const int tk_next = (ks << 2) + tk_sub + 1;
-      uint32_t w_next = 0u;
-      if (tk_next < k_tiles && lane < S::kW) {
-        w_next = __ldg(w_ntile_base + static_cast<int64_t>(tk_next) * S::kW + lane);
+      const uint32_t w_this = w_buf[tk_sub];
+      uint32_t w_pref = 0u;
+      if (has_next_stage && w_lane) {
+        w_pref = ld_fitq2_w(w_next_stage_ptr + tk_sub * S::kW);
       }
 
       uint32_t w_lo, w_hi;
-      addr.decode_pair_reg(w_cur, w_lo, w_hi);
+      addr.decode_pair_reg(w_this, w_lo, w_hi);
 
       uint32_t a0, a1, a2, a3;
       u8x4_to_bf16x2_pair(w_lo, a0, a2);
@@ -674,10 +767,18 @@ __device__ __forceinline__ void fitq2_tc_gemm_k_loop(
           mma_m16n8k16_bf16(acc[mi], a0, a1, a2, a3, xb.x, xb.y);
         }
       }
-      w_cur = w_next;
+      w_buf[tk_sub] = w_pref;
     }
-    __syncthreads();
+
+    // iss_buf was last read in iteration ks-1 (before this iteration's __syncthreads()),
+    // so issuing stage ks+2 into iss_buf needs no second barrier per stage.
+    if (ks + 2 < num_stages) {
+      issue_stage(ks + 2, sX + iss_buf * kStageElems);
+    }
+    cur_buf = (cur_buf == 2) ? 0 : (cur_buf + 1);
+    iss_buf = (iss_buf == 2) ? 0 : (iss_buf + 1);
   }
+  __syncthreads();
 }
 
 template <bool kIndexedX>
@@ -732,11 +833,11 @@ __device__ __forceinline__ float fitq2_tc_gemm_dispatch(
 //   mid_sum  = sum_128(float(mid_rot))                   -> FP32 [R_valid, I / 128]
 // Grid: (I / 128, max_tiles), Block: 256 (8 warps = 128 output rows)
 // ============================================================================
-// NOTE: "cutlass_" prefix enables CUDA 13.0 ptxas SM120 LDS/HMMA interleaving
-// pass (-1.9% to -2.3% across M=128..2048 on real L03 shard, 0/0/0 spills,
-// identical 2 CTAs/SM occupancy at 128 regs; inspired by @maknee).
+// NOTE: "cutlass_" prefix enables CUDA 13.0+ ptxas SM120 LDS/HMMA interleaving
+// pass. __launch_bounds__(256, 3) + compact LaneTileAddr hits 80 regs / 32 KiB SMEM
+// (3 CTAs/SM = 24 warps/SM, 0/0/0 spills; +15.6% to +19.0% across M=1024..4096).
 template <bool kIndexedX>
-__global__ __launch_bounds__(256, 2) void cutlass_fitq2_prefill_w1_tc_kernel(
+__global__ __launch_bounds__(256, 3) void cutlass_fitq2_prefill_w1_tc_kernel(
     const __nv_bfloat16* __restrict__ x_rot,         // [M, K] if kIndexedX else [R, K]
     const float* __restrict__ sum_x,                 // [M] if kIndexedX else [R]
     const int32_t* __restrict__ sorted_tok_ids,      // [R]
@@ -811,85 +912,105 @@ __global__ __launch_bounds__(256, 2) void cutlass_fitq2_prefill_w1_tc_kernel(
       code, exp_base, n_tile, k_tiles,
       x_rot, s_tok_ids, sX, m_start, m_len, n_m8, K, tid, lane, acc);
 
-  // Fused Epilogue: reuse sX as s_epi[8 * 132] FP32 (4.2 KiB <= 20 KiB)
+  // Fused Epilogue: reuse 30 KiB sX as 4x-batched s_epi[32 * 132] FP32 (16.5 KiB <= 30 KiB)
+  // Cuts epilogue barriers from 16 down to 4 (or 1 when n_m8 <= 4) and hoists scale regs.
   float* s_epi = reinterpret_cast<float*>(sX);
   const float sr_lo = s_srow_u[(warp << 4) + gid];
   const float sr_hi = s_srow_u[(warp << 4) + gid + 8];
   const int num_n_blk = N >> 7;
+  const int r_lo = (warp << 4) + gid;
+  const int r_hi = r_lo + 8;
+
+  float r_svh[4], r_suh[4];
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int idx = lane + (j << 5);
+    r_svh[j] = s_w1_svh[idx];
+    r_suh[j] = s_w2_suh[idx];
+  }
 
   #pragma unroll
-  for (int mi = 0; mi < 8; ++mi) {
-    if (mi < n_m8) {
-      const int c0 = (mi << 3) + (tid4 << 1);
-      const int c1 = c0 + 1;
-      const float sx0 = (c0 < m_len) ? s_sum_x[c0] : 0.0f;
-      const float sx1 = (c1 < m_len) ? s_sum_x[c1] : 0.0f;
+  for (int grp = 0; grp < 2; ++grp) {
+    const int mi_base = grp << 2;
+    if (mi_base < n_m8) {
+      #pragma unroll
+      for (int dm = 0; dm < 4; ++dm) {
+        const int mi = mi_base + dm;
+        if (mi < n_m8) {
+          const int c0 = (mi << 3) + (tid4 << 1);
+          const int c1 = c0 + 1;
+          const float sx0 = (c0 < m_len) ? s_sum_x[c0] : 0.0f;
+          const float sx1 = (c1 < m_len) ? s_sum_x[c1] : 0.0f;
 
-      const float y0 = (acc[mi][0] - centre * sx0) * sr_lo;
-      const float y1 = (acc[mi][1] - centre * sx1) * sr_lo;
-      const float y2 = (acc[mi][2] - centre * sx0) * sr_hi;
-      const float y3 = (acc[mi][3] - centre * sx1) * sr_hi;
+          const float y0 = (acc[mi][0] - centre * sx0) * sr_lo;
+          const float y1 = (acc[mi][1] - centre * sx1) * sr_lo;
+          const float y2 = (acc[mi][2] - centre * sx0) * sr_hi;
+          const float y3 = (acc[mi][3] - centre * sx1) * sr_hi;
 
-      const int r_lo = (warp << 4) + gid;
-      const int r_hi = r_lo + 8;
-      s_epi[(tid4 * 2 + 0) * kEpiStride + r_lo] = y0;
-      s_epi[(tid4 * 2 + 1) * kEpiStride + r_lo] = y1;
-      s_epi[(tid4 * 2 + 0) * kEpiStride + r_hi] = y2;
-      s_epi[(tid4 * 2 + 1) * kEpiStride + r_hi] = y3;
-      __syncthreads();
-
-      // Each warp w owns token c = mi * 8 + w (128 elements = exact H_128 block!)
-      const int c = (mi << 3) + warp;
-      if (c < m_len) {
-        const float* sy_c = s_epi + warp * kEpiStride;
-        float v0 = sy_c[lane];
-        float v1 = sy_c[lane + 32];
-        float v2 = sy_c[lane + 64];
-        float v3 = sy_c[lane + 96];
-        warp_hadamard128_regs(v0, v1, v2, v3, lane);
-
-        const float vals[4] = {v0, v1, v2, v3};
-        float u[4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const int idx = lane + (j << 5);
-          const float y = vals[j] * s_w1_svh[idx];
-          const float clamped = (clamp_scale > 0.0f)
-              ? (clamp_scale * tanhf(y * inv_clamp_scale))
-              : y;
-          const float relu = fmaxf(0.0f, clamped);
-          // Match exact BF16 intermediate boundary before W2 suh + H_128
-          const float m_bf16 = __bfloat162float(__float2bfloat16(relu * relu));
-          u[j] = m_bf16 * s_w2_suh[idx];
-        }
-
-        float u0 = u[0], u1 = u[1], u2 = u[2], u3 = u[3];
-        warp_hadamard128_regs(u0, u1, u2, u3, lane);
-
-        // Round mid_rot to BF16 and compute exact mid_sum over the BF16 values!
-        const __nv_bfloat16 b0 = __float2bfloat16(u0);
-        const __nv_bfloat16 b1 = __float2bfloat16(u1);
-        const __nv_bfloat16 b2 = __float2bfloat16(u2);
-        const __nv_bfloat16 b3 = __float2bfloat16(u3);
-
-        const int pos = m_start + c;
-        __nv_bfloat16* dst_rot = mid_rot + static_cast<int64_t>(pos) * N + n_block;
-        dst_rot[lane]      = b0;
-        dst_rot[lane + 32] = b1;
-        dst_rot[lane + 64] = b2;
-        dst_rot[lane + 96] = b3;
-
-        float blk_sum = (__bfloat162float(b0) + __bfloat162float(b1))
-                      + (__bfloat162float(b2) + __bfloat162float(b3));
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-          blk_sum += __shfl_xor_sync(0xFFFFFFFFu, blk_sum, off);
-        }
-        if (lane == 0) {
-          mid_sum[static_cast<int64_t>(pos) * num_n_blk + n_blk] = blk_sum;
+          const int row_base = (dm << 3) + (tid4 << 1);
+          s_epi[(row_base + 0) * kEpiStride + r_lo] = y0;
+          s_epi[(row_base + 1) * kEpiStride + r_lo] = y1;
+          s_epi[(row_base + 0) * kEpiStride + r_hi] = y2;
+          s_epi[(row_base + 1) * kEpiStride + r_hi] = y3;
         }
       }
       __syncthreads();
+
+      #pragma unroll
+      for (int dm = 0; dm < 4; ++dm) {
+        const int c = ((mi_base + dm) << 3) + warp;
+        if (c < m_len) {
+          const float* sy_c = s_epi + ((dm << 3) + warp) * kEpiStride;
+          float v0 = sy_c[lane];
+          float v1 = sy_c[lane + 32];
+          float v2 = sy_c[lane + 64];
+          float v3 = sy_c[lane + 96];
+          warp_hadamard128_regs(v0, v1, v2, v3, lane);
+
+          const float vals[4] = {v0, v1, v2, v3};
+          float u[4];
+          #pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const float y = vals[j] * r_svh[j];
+            const float clamped = (clamp_scale > 0.0f)
+                ? (clamp_scale * tanhf(y * inv_clamp_scale))
+                : y;
+            const float relu = fmaxf(0.0f, clamped);
+            // Match exact BF16 intermediate boundary before W2 suh + H_128
+            const float m_bf16 = __bfloat162float(__float2bfloat16(relu * relu));
+            u[j] = m_bf16 * r_suh[j];
+          }
+
+          float u0 = u[0], u1 = u[1], u2 = u[2], u3 = u[3];
+          warp_hadamard128_regs(u0, u1, u2, u3, lane);
+
+          // Round mid_rot to BF16 and compute exact mid_sum over the BF16 values!
+          const __nv_bfloat16 b0 = __float2bfloat16(u0);
+          const __nv_bfloat16 b1 = __float2bfloat16(u1);
+          const __nv_bfloat16 b2 = __float2bfloat16(u2);
+          const __nv_bfloat16 b3 = __float2bfloat16(u3);
+
+          const int pos = m_start + c;
+          __nv_bfloat16* dst_rot = mid_rot + static_cast<int64_t>(pos) * N + n_block;
+          dst_rot[lane]      = b0;
+          dst_rot[lane + 32] = b1;
+          dst_rot[lane + 64] = b2;
+          dst_rot[lane + 96] = b3;
+
+          float blk_sum = (__bfloat162float(b0) + __bfloat162float(b1))
+                        + (__bfloat162float(b2) + __bfloat162float(b3));
+          #pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            blk_sum += __shfl_xor_sync(0xFFFFFFFFu, blk_sum, off);
+          }
+          if (lane == 0) {
+            mid_sum[static_cast<int64_t>(pos) * num_n_blk + n_blk] = blk_sum;
+          }
+        }
+      }
+      if (grp == 0 && n_m8 > 4) {
+        __syncthreads();
+      }
     }
   }
 }
@@ -902,9 +1023,10 @@ __global__ __launch_bounds__(256, 2) void cutlass_fitq2_prefill_w1_tc_kernel(
 //   out_f32[tok_id, n] += y2  (FP32 atomicAdd into L2-resident out_f32)
 // Grid: (H / 128, max_tiles), Block: 256 (8 warps = 128 output rows)
 // ============================================================================
-// NOTE: "cutlass_" prefix enables CUDA 13.0 ptxas SM120 LDS/HMMA interleaving
-// pass (0/0/0 spills, identical 2 CTAs/SM occupancy at 128 regs).
-__global__ __launch_bounds__(256, 2) void cutlass_fitq2_prefill_w2_tc_kernel(
+// NOTE: "cutlass_" prefix enables CUDA 13.0+ ptxas SM120 LDS/HMMA interleaving
+// pass. __launch_bounds__(256, 3) + compact LaneTileAddr hits 80 regs / 32 KiB SMEM
+// (3 CTAs/SM = 24 warps/SM, 0/0/0 spills).
+__global__ __launch_bounds__(256, 3) void cutlass_fitq2_prefill_w2_tc_kernel(
     const __nv_bfloat16* __restrict__ mid_rot,       // [R, K] (compacted sorted order)
     const float* __restrict__ mid_sum,               // [R, K / 128]
     const int32_t* __restrict__ sorted_tok_ids,      // [R]
@@ -974,53 +1096,71 @@ __global__ __launch_bounds__(256, 2) void cutlass_fitq2_prefill_w2_tc_kernel(
       code, exp_base, n_tile, k_tiles,
       mid_rot, nullptr, sX, m_start, m_len, n_m8, K, tid, lane, acc);
 
-  // Fused Epilogue: srow_u -> H_128 -> w2_svh * routed_weight -> FP32 atomicAdd
+  // Fused Epilogue: 4x-batched s_epi[32 * 132] FP32 -> srow_u -> H_128 -> w2_svh * rw -> atomicAdd
   float* s_epi = reinterpret_cast<float*>(sX);
   const float sr_lo = s_srow_u[(warp << 4) + gid];
   const float sr_hi = s_srow_u[(warp << 4) + gid + 8];
+  const int r_lo = (warp << 4) + gid;
+  const int r_hi = r_lo + 8;
+
+  float r_svh[4];
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    r_svh[j] = s_w2_svh[lane + (j << 5)];
+  }
 
   #pragma unroll
-  for (int mi = 0; mi < 8; ++mi) {
-    if (mi < n_m8) {
-      const int c0 = (mi << 3) + (tid4 << 1);
-      const int c1 = c0 + 1;
-      const float sx0 = (c0 < m_len) ? s_sum_x[c0] : 0.0f;
-      const float sx1 = (c1 < m_len) ? s_sum_x[c1] : 0.0f;
+  for (int grp = 0; grp < 2; ++grp) {
+    const int mi_base = grp << 2;
+    if (mi_base < n_m8) {
+      #pragma unroll
+      for (int dm = 0; dm < 4; ++dm) {
+        const int mi = mi_base + dm;
+        if (mi < n_m8) {
+          const int c0 = (mi << 3) + (tid4 << 1);
+          const int c1 = c0 + 1;
+          const float sx0 = (c0 < m_len) ? s_sum_x[c0] : 0.0f;
+          const float sx1 = (c1 < m_len) ? s_sum_x[c1] : 0.0f;
 
-      const float y0 = (acc[mi][0] - centre * sx0) * sr_lo;
-      const float y1 = (acc[mi][1] - centre * sx1) * sr_lo;
-      const float y2 = (acc[mi][2] - centre * sx0) * sr_hi;
-      const float y3 = (acc[mi][3] - centre * sx1) * sr_hi;
+          const float y0 = (acc[mi][0] - centre * sx0) * sr_lo;
+          const float y1 = (acc[mi][1] - centre * sx1) * sr_lo;
+          const float y2 = (acc[mi][2] - centre * sx0) * sr_hi;
+          const float y3 = (acc[mi][3] - centre * sx1) * sr_hi;
 
-      const int r_lo = (warp << 4) + gid;
-      const int r_hi = r_lo + 8;
-      s_epi[(tid4 * 2 + 0) * kEpiStride + r_lo] = y0;
-      s_epi[(tid4 * 2 + 1) * kEpiStride + r_lo] = y1;
-      s_epi[(tid4 * 2 + 0) * kEpiStride + r_hi] = y2;
-      s_epi[(tid4 * 2 + 1) * kEpiStride + r_hi] = y3;
-      __syncthreads();
-
-      const int c = (mi << 3) + warp;
-      if (c < m_len) {
-        const float* sy_c = s_epi + warp * kEpiStride;
-        float v0 = sy_c[lane];
-        float v1 = sy_c[lane + 32];
-        float v2 = sy_c[lane + 64];
-        float v3 = sy_c[lane + 96];
-        warp_hadamard128_regs(v0, v1, v2, v3, lane);
-
-        const float rw = s_weights[c];
-        const int tok = s_tok_ids[c];
-        float* dst = out_f32 + static_cast<int64_t>(tok) * N + n_block;
-
-        const float vals[4] = {v0 * rw, v1 * rw, v2 * rw, v3 * rw};
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const int idx = lane + (j << 5);
-          atomicAdd(&dst[idx], vals[j] * s_w2_svh[idx]);
+          const int row_base = (dm << 3) + (tid4 << 1);
+          s_epi[(row_base + 0) * kEpiStride + r_lo] = y0;
+          s_epi[(row_base + 1) * kEpiStride + r_lo] = y1;
+          s_epi[(row_base + 0) * kEpiStride + r_hi] = y2;
+          s_epi[(row_base + 1) * kEpiStride + r_hi] = y3;
         }
       }
       __syncthreads();
+
+      #pragma unroll
+      for (int dm = 0; dm < 4; ++dm) {
+        const int c = ((mi_base + dm) << 3) + warp;
+        if (c < m_len) {
+          const float* sy_c = s_epi + ((dm << 3) + warp) * kEpiStride;
+          float v0 = sy_c[lane];
+          float v1 = sy_c[lane + 32];
+          float v2 = sy_c[lane + 64];
+          float v3 = sy_c[lane + 96];
+          warp_hadamard128_regs(v0, v1, v2, v3, lane);
+
+          const float rw = s_weights[c];
+          const int tok = s_tok_ids[c];
+          float* dst = out_f32 + static_cast<int64_t>(tok) * N + n_block;
+
+          const float vals[4] = {v0 * rw, v1 * rw, v2 * rw, v3 * rw};
+          #pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            atomicAdd(&dst[lane + (j << 5)], vals[j] * r_svh[j]);
+          }
+        }
+      }
+      if (grp == 0 && n_m8 > 4) {
+        __syncthreads();
+      }
     }
   }
 }
@@ -1081,7 +1221,7 @@ static inline void ensure_smem(const void* kernel_ptr, size_t smem_bytes) {
       static_cast<int>(smem_bytes));
 }
 
-void fitq2_ml5_prefill_tc_forward(
+void fitq2_ml5_prefill_tc_forward_impl(
     const torch::Tensor& x,
     const torch::Tensor& topk_ids,
     const torch::Tensor& topk_weights,
@@ -1098,7 +1238,13 @@ void fitq2_ml5_prefill_tc_forward(
     const torch::Tensor& w2_suh,
     const torch::Tensor& w2_svh,
     double clamp_scale,
-    torch::Tensor& out) {
+    torch::Tensor& out,
+    int /*max_ctas*/,
+    cudaEvent_t ev0,
+    cudaEvent_t ev1,
+    cudaEvent_t ev2,
+    cudaEvent_t ev3,
+    cudaEvent_t ev4) {
   const int M = static_cast<int>(x.size(0));
   const int H = static_cast<int>(x.size(1));
   const int topk = static_cast<int>(topk_ids.size(1));
@@ -1192,6 +1338,9 @@ void fitq2_ml5_prefill_tc_forward(
   off += align256(sizeof(int32_t));
   const size_t off_total_valid = off;
   off += align256(sizeof(int32_t));
+  const int route_p = (M >= 64) ? kRouteParts : 1;
+  const size_t off_part_hist = off;
+  off += align256(static_cast<size_t>(route_p) * E * sizeof(int32_t));
 
   auto workspace = torch::empty(
       {static_cast<int64_t>(off)}, x_c.options().dtype(torch::kUInt8));
@@ -1210,30 +1359,42 @@ void fitq2_ml5_prefill_tc_forward(
   PrefillTile* tiles_ptr     = reinterpret_cast<PrefillTile*>(ws_base + off_tiles);
   int32_t* num_tiles_ptr     = reinterpret_cast<int32_t*>(ws_base + off_num_tiles);
   int32_t* total_valid_ptr   = reinterpret_cast<int32_t*>(ws_base + off_total_valid);
+  int32_t* part_hist_ptr     = reinterpret_cast<int32_t*>(ws_base + off_part_hist);
 
   const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+  if (ev0 != nullptr) cudaEventRecord(ev0, stream);
 
-  // Stage A: GPU-only routing + tile worklist + zero out_f32 + 1D x pre-rotation
+  // Stage A: GPU-only parallel P-way routing + tile worklist + zero out_f32 + 1D x pre-rotation
   {
     const size_t smem_rot = shared_w1_suh ? (static_cast<size_t>(H) * sizeof(float)) : 0u;
-    const size_t smem_grp = static_cast<size_t>(3) * E * sizeof(int32_t);
-    const size_t smem_a = (smem_rot > smem_grp) ? smem_rot : smem_grp;
-    ensure_smem(reinterpret_cast<const void*>(fitq2_prefill_route_and_prerot_kernel), smem_a);
-    fitq2_prefill_route_and_prerot_kernel<<<M + 1, 256, smem_a, stream>>>(
+    const size_t smem_h1  = static_cast<size_t>(E) * sizeof(int32_t);
+    const size_t smem_a1  = (smem_rot > smem_h1) ? smem_rot : smem_h1;
+    ensure_smem(reinterpret_cast<const void*>(fitq2_prefill_route_and_prerot_kernel), smem_a1);
+    fitq2_prefill_route_and_prerot_kernel<<<M + route_p, 256, smem_a1, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_c.data_ptr()),
         shared_w1_suh ? reinterpret_cast<const __half*>(w1_suh_h.data_ptr()) : nullptr,
         shared_w1_suh ? x_rot_ptr : nullptr,
         shared_w1_suh ? sum_x_ptr : nullptr,
         out_f32_ptr,
         ids_i32.data_ptr<int32_t>(),
+        part_hist_ptr,
+        M, H, topk, E, route_p);
+
+    const size_t smem_a2 = static_cast<size_t>(3) * E * sizeof(int32_t);
+    ensure_smem(reinterpret_cast<const void*>(fitq2_prefill_route_scan_kernel), smem_a2);
+    fitq2_prefill_route_scan_kernel<<<1, 256, smem_a2, stream>>>(
+        part_hist_ptr, tiles_ptr, num_tiles_ptr, total_valid_ptr, E, route_p);
+
+    const size_t smem_a3 = static_cast<size_t>(E) * sizeof(int32_t);
+    ensure_smem(reinterpret_cast<const void*>(fitq2_prefill_route_scatter_kernel), smem_a3);
+    fitq2_prefill_route_scatter_kernel<<<route_p, 256, smem_a3, stream>>>(
+        ids_i32.data_ptr<int32_t>(),
         wts_f32.data_ptr<float>(),
+        part_hist_ptr,
         sorted_tok_ptr,
         sorted_wt_ptr,
         sorted_exp_ptr,
-        tiles_ptr,
-        num_tiles_ptr,
-        total_valid_ptr,
-        M, H, topk, R, E);
+        M, topk, E, route_p);
   }
 
   // Stage A2 (only when w1_suh is 2D per-expert): per-assignment pre-rotation
@@ -1250,11 +1411,12 @@ void fitq2_ml5_prefill_tc_forward(
         sum_x_ptr,
         H);
   }
+  if (ev1 != nullptr) cudaEventRecord(ev1, stream);
 
-  // Stage B1: Zero-materialization fused grouped Tensor-Core W1
+  // Stage B1: Zero-materialization fused grouped Tensor-Core W1 (3-stage cp.async, 3 CTAs/SM)
   {
     const dim3 grid_w1(I / 128, max_tiles);
-    const size_t smem_tc = static_cast<size_t>(2) * kStageElems * sizeof(__nv_bfloat16);
+    const size_t smem_tc = static_cast<size_t>(3) * kStageElems * sizeof(__nv_bfloat16);
     const float cs = static_cast<float>(clamp_scale);
     const float inv_cs = (cs > 0.0f) ? (1.0f / cs) : 0.0f;
     if (shared_w1_suh) {
@@ -1293,11 +1455,12 @@ void fitq2_ml5_prefill_tc_forward(
           H, I, cs, inv_cs);
     }
   }
+  if (ev2 != nullptr) cudaEventRecord(ev2, stream);
 
-  // Stage B2: Zero-materialization fused grouped Tensor-Core W2 + FP32 atomicAdd reduction
+  // Stage B2: Zero-materialization fused grouped Tensor-Core W2 + FP32 atomicAdd (3-stage, 3 CTAs/SM)
   {
     const dim3 grid_w2(H / 128, max_tiles);
-    const size_t smem_tc = static_cast<size_t>(2) * kStageElems * sizeof(__nv_bfloat16);
+    const size_t smem_tc = static_cast<size_t>(3) * kStageElems * sizeof(__nv_bfloat16);
     cutlass_fitq2_prefill_w2_tc_kernel<<<grid_w2, 256, smem_tc, stream>>>(
         mid_rot_ptr,
         mid_sum_ptr,
@@ -1313,12 +1476,106 @@ void fitq2_ml5_prefill_tc_forward(
         out_f32_ptr,
         I, H);
   }
+  if (ev3 != nullptr) cudaEventRecord(ev3, stream);
 
   // Stage C: Fast float4 -> __nv_bfloat162 cast
   fp32_to_bf16_vec4_kernel<<<M, 192, 0, stream>>>(
       out_f32_ptr,
       reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
       H);
+  if (ev4 != nullptr) cudaEventRecord(ev4, stream);
+}
+
+void fitq2_ml5_prefill_tc_forward(
+    const torch::Tensor& x,
+    const torch::Tensor& topk_ids,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& w1_pool,
+    const torch::Tensor& w1_offsets,
+    const torch::Tensor& w1_codes,
+    const torch::Tensor& w1_srow_u,
+    const torch::Tensor& w1_suh,
+    const torch::Tensor& w1_svh,
+    const torch::Tensor& w2_pool,
+    const torch::Tensor& w2_offsets,
+    const torch::Tensor& w2_codes,
+    const torch::Tensor& w2_srow_u,
+    const torch::Tensor& w2_suh,
+    const torch::Tensor& w2_svh,
+    double clamp_scale,
+    torch::Tensor& out,
+    int max_ctas = 0) {
+  fitq2_ml5_prefill_tc_forward_impl(
+      x, topk_ids, topk_weights,
+      w1_pool, w1_offsets, w1_codes, w1_srow_u, w1_suh, w1_svh,
+      w2_pool, w2_offsets, w2_codes, w2_srow_u, w2_suh, w2_svh,
+      clamp_scale, out, max_ctas, nullptr, nullptr, nullptr, nullptr, nullptr);
+}
+
+std::tuple<double, double, double, double, double> fitq2_ml5_prefill_tc_profile(
+    const torch::Tensor& x,
+    const torch::Tensor& topk_ids,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& w1_pool,
+    const torch::Tensor& w1_offsets,
+    const torch::Tensor& w1_codes,
+    const torch::Tensor& w1_srow_u,
+    const torch::Tensor& w1_suh,
+    const torch::Tensor& w1_svh,
+    const torch::Tensor& w2_pool,
+    const torch::Tensor& w2_offsets,
+    const torch::Tensor& w2_codes,
+    const torch::Tensor& w2_srow_u,
+    const torch::Tensor& w2_suh,
+    const torch::Tensor& w2_svh,
+    double clamp_scale,
+    torch::Tensor& out,
+    int warmup = 8,
+    int iters = 20,
+    int max_ctas = 0) {
+  for (int i = 0; i < warmup; ++i) {
+    fitq2_ml5_prefill_tc_forward(
+        x, topk_ids, topk_weights,
+        w1_pool, w1_offsets, w1_codes, w1_srow_u, w1_suh, w1_svh,
+        w2_pool, w2_offsets, w2_codes, w2_srow_u, w2_suh, w2_svh,
+        clamp_scale, out, max_ctas);
+  }
+  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+  cudaStreamSynchronize(stream);
+
+  cudaEvent_t ev0, ev1, ev2, ev3, ev4;
+  cudaEventCreate(&ev0);
+  cudaEventCreate(&ev1);
+  cudaEventCreate(&ev2);
+  cudaEventCreate(&ev3);
+  cudaEventCreate(&ev4);
+  double t_route = 0.0, t_w1 = 0.0, t_w2 = 0.0, t_cast = 0.0, t_tot = 0.0;
+  for (int i = 0; i < iters; ++i) {
+    fitq2_ml5_prefill_tc_forward_impl(
+        x, topk_ids, topk_weights,
+        w1_pool, w1_offsets, w1_codes, w1_srow_u, w1_suh, w1_svh,
+        w2_pool, w2_offsets, w2_codes, w2_srow_u, w2_suh, w2_svh,
+        clamp_scale, out, max_ctas, ev0, ev1, ev2, ev3, ev4);
+    cudaEventSynchronize(ev4);
+    float d01 = 0.0f, d12 = 0.0f, d23 = 0.0f, d34 = 0.0f, d04 = 0.0f;
+    cudaEventElapsedTime(&d01, ev0, ev1);
+    cudaEventElapsedTime(&d12, ev1, ev2);
+    cudaEventElapsedTime(&d23, ev2, ev3);
+    cudaEventElapsedTime(&d34, ev3, ev4);
+    cudaEventElapsedTime(&d04, ev0, ev4);
+    t_route += d01 * 1000.0;
+    t_w1    += d12 * 1000.0;
+    t_w2    += d23 * 1000.0;
+    t_cast  += d34 * 1000.0;
+    t_tot   += d04 * 1000.0;
+  }
+  cudaEventDestroy(ev0);
+  cudaEventDestroy(ev1);
+  cudaEventDestroy(ev2);
+  cudaEventDestroy(ev3);
+  cudaEventDestroy(ev4);
+  const double inv = 1.0 / std::max(1, iters);
+  return std::make_tuple(t_route * inv, t_w1 * inv, t_w2 * inv, t_cast * inv, t_tot * inv);
 }
 
 }  // namespace flan_fitq2_prefill
@@ -1332,5 +1589,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("w1_srow_u"), py::arg("w1_suh"), py::arg("w1_svh"),
         py::arg("w2_pool"), py::arg("w2_offsets"), py::arg("w2_codes"),
         py::arg("w2_srow_u"), py::arg("w2_suh"), py::arg("w2_svh"),
-        py::arg("clamp_scale"), py::arg("out"));
+        py::arg("clamp_scale"), py::arg("out"),
+        py::arg("max_ctas") = 0);
+  m.def("fitq2_ml5_prefill_tc_profile",
+        &flan_fitq2_prefill::fitq2_ml5_prefill_tc_profile,
+        "Per-stage CUDA-event profiler for SM120 FITQ 2.0 MoE prefill (us)",
+        py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),
+        py::arg("w1_pool"), py::arg("w1_offsets"), py::arg("w1_codes"),
+        py::arg("w1_srow_u"), py::arg("w1_suh"), py::arg("w1_svh"),
+        py::arg("w2_pool"), py::arg("w2_offsets"), py::arg("w2_codes"),
+        py::arg("w2_srow_u"), py::arg("w2_suh"), py::arg("w2_svh"),
+        py::arg("clamp_scale"), py::arg("out"),
+        py::arg("warmup") = 8, py::arg("iters") = 20, py::arg("max_ctas") = 0);
 }

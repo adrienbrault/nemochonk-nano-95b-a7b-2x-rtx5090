@@ -311,6 +311,24 @@ __device__ __forceinline__ void cp_async_wait_all() {
 #endif
 }
 
+// Streaming weight load helper (Wave B9 Pro #5):
+//   When kStreamW == true (m_tiles == 1, every weight tile is read exactly once),
+//   ld.global.cs.v4.u32 applies evict-first cache policy so ~1 GB/step of streaming
+//   weights does not evict hot activations (X) or concurrent FITQ2 tiles from 96 MiB L2.
+template <bool kStreamW>
+__device__ __forceinline__ uint4 ld_w_u4(const void* gmem_src) {
+  if constexpr (kStreamW) {
+    uint4 v;
+    asm volatile(
+        "ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(gmem_src));
+    return v;
+  } else {
+    return __ldg(reinterpret_cast<const uint4*>(gmem_src));
+  }
+}
+
 // Transposes 4 uint32_t words across the 4 lanes of a quad (t0 = lane & 3):
 //   Input:  lane t0 holds v = {row[t0][0], row[t0][1], row[t0][2], row[t0][3]}
 //   Output: lane t0 holds r0=row[0][t0], r1=row[1][t0], r2=row[2][t0], r3=row[3][t0]
@@ -805,7 +823,7 @@ __device__ __forceinline__ float dot4_fp8_bf16_scaled(
   return acc;
 }
 
-template <bool kSafeScale>
+template <bool kSafeScale, bool kStreamW = false>
 __global__ void __launch_bounds__(64, 8) mxfp8_w8a16_m1_sm120_kernel(
     const __nv_bfloat16* __restrict__ x,     // [1, K]
     const uint8_t* __restrict__ w,           // [N, K] E4M3FN
@@ -825,7 +843,7 @@ __global__ void __launch_bounds__(64, 8) mxfp8_w8a16_m1_sm120_kernel(
   for (int k = 0; k < K; k += 512) {
     const int col = k + (lane << 4);
     if constexpr (kSafeScale) {
-      const uint4 w_u4 = __ldg(reinterpret_cast<const uint4*>(w_row + col));
+      const uint4 w_u4 = ld_w_u4<kStreamW>(w_row + col);
       const uint8_t s_u8 = __ldg(ws_row + (col >> 5));
       const float scale = __uint_as_float(static_cast<uint32_t>(s_u8) << 23);
       const uint4* xp = reinterpret_cast<const uint4*>(x + col);
@@ -837,7 +855,7 @@ __global__ void __launch_bounds__(64, 8) mxfp8_w8a16_m1_sm120_kernel(
       acc = dot4_fp8_bf16_scaled(w_u4.w, x1.z, x1.w, scale, acc);
     } else {
       if (col < K) {
-        const uint4 w_u4 = __ldg(reinterpret_cast<const uint4*>(w_row + col));
+        const uint4 w_u4 = ld_w_u4<kStreamW>(w_row + col);
         const uint8_t s_u8 = __ldg(ws_row + (col >> 5));
         const float scale = ue8m0_to_float(s_u8);
         const uint4* xp = reinterpret_cast<const uint4*>(x + col);
@@ -953,7 +971,7 @@ __device__ __forceinline__ void issue_x_tile_cp_async(
   cp_async_commit_group();
 }
 
-template <bool kAlignedK>
+template <bool kAlignedK, bool kStreamW = false>
 __device__ __forceinline__ WTileRegs64TF load_w_tile_64_tf(
     const uint8_t* __restrict__ w_row_lo,
     const uint8_t* __restrict__ w_row_hi,
@@ -963,16 +981,16 @@ __device__ __forceinline__ WTileRegs64TF load_w_tile_64_tf(
   WTileRegs64TF r;
   const int k_lane = kb_tile + k_warp * 64 + (t0 << 4);
   if constexpr (kAlignedK) {
-    r.lo = __ldg(reinterpret_cast<const uint4*>(w_row_lo + k_lane));
-    r.hi = __ldg(reinterpret_cast<const uint4*>(w_row_hi + k_lane));
+    r.lo = ld_w_u4<kStreamW>(w_row_lo + k_lane);
+    r.hi = ld_w_u4<kStreamW>(w_row_hi + k_lane);
     const int s_idx = k_lane >> 5;
     const uint8_t s_lo = __ldg(ws_row_lo + s_idx);
     const uint8_t s_hi = __ldg(ws_row_hi + s_idx);
     r.s_lo_hi = static_cast<uint16_t>(s_lo) | (static_cast<uint16_t>(s_hi) << 8);
   } else {
     if (k_lane < k_end) {
-      r.lo = __ldg(reinterpret_cast<const uint4*>(w_row_lo + k_lane));
-      r.hi = __ldg(reinterpret_cast<const uint4*>(w_row_hi + k_lane));
+      r.lo = ld_w_u4<kStreamW>(w_row_lo + k_lane);
+      r.hi = ld_w_u4<kStreamW>(w_row_hi + k_lane);
       const int s_idx = k_lane >> 5;
       const uint8_t s_lo = __ldg(ws_row_lo + s_idx);
       const uint8_t s_hi = __ldg(ws_row_hi + s_idx);
@@ -1583,8 +1601,37 @@ __device__ __forceinline__ void compute_w_tile_32_tf(
   }
 }
 
+// Wave B9 Astra #1: Register-direct M <= 4 activation loads & MMA (zero SMEM X,
+// zero cp.async, zero K-loop __syncthreads()). Matches SMEM LDS.128 bit-for-bit.
+__device__ __forceinline__ void load_x_pair_reg(
+    const __nv_bfloat16* __restrict__ x_row, bool x_valid, int kb_tile,
+    uint4& xv0, uint4& xv1) {
+  if (x_valid) {
+    const uint4* xp = reinterpret_cast<const uint4*>(x_row + kb_tile);
+    xv0 = __ldg(xp);
+    xv1 = __ldg(xp + 1);
+  } else {
+    xv0 = make_uint4(0u, 0u, 0u, 0u);
+    xv1 = make_uint4(0u, 0u, 0u, 0u);
+  }
+}
+
+__device__ __forceinline__ void compute_w_tile_64_tf_reg(
+    float (&acc0)[4],
+    const WTileRegs64TF& wc,
+    uint4 xv0, uint4 xv1) {
+  const uint8_t s_lo = static_cast<uint8_t>(wc.s_lo_hi & 0xFFu);
+  const uint8_t s_hi = static_cast<uint8_t>(wc.s_lo_hi >> 8);
+  const __nv_bfloat162 sb_lo = make_ue8m0_adj_bf16x2(s_lo);
+  const __nv_bfloat162 sb_hi = make_ue8m0_adj_bf16x2(s_hi);
+  mma_one_w8a16_fast1_m1(acc0, wc.lo.x, wc.hi.x, sb_lo, sb_hi, xv0.x, xv0.y);
+  mma_one_w8a16_fast1_m1(acc0, wc.lo.y, wc.hi.y, sb_lo, sb_hi, xv0.z, xv0.w);
+  mma_one_w8a16_fast1_m1(acc0, wc.lo.z, wc.hi.z, sb_lo, sb_hi, xv1.x, xv1.y);
+  mma_one_w8a16_fast1_m1(acc0, wc.lo.w, wc.hi.w, sb_lo, sb_hi, xv1.z, xv1.w);
+}
+
 template <int BM, int BN, int kNWarps, int kKWarps, int BK, bool kSplitK, bool kSafeScale,
-          bool kTransposeFree = true>
+          bool kTransposeFree = true, bool kStreamW = false, bool kM4RegDirect = false>
 __global__ void __launch_bounds__(128, (BM == 64) ? 3 : 4) mxfp8_w8a16_tc_sm120_kernel(
     const __nv_bfloat16* __restrict__ x,      // [M, K]
     const uint8_t* __restrict__ w,            // [N, K] E4M3FN
@@ -1602,6 +1649,10 @@ __global__ void __launch_bounds__(128, (BM == 64) ? 3 : 4) mxfp8_w8a16_tc_sm120_
                 "64 K/warp (uint4) or 32 K/warp (BM=32/64 BN=16 BK=128)");
   static_assert(BK == 128 || BK == 256, "BK=128 or BK=256");
   static_assert(!(BM >= 32 && BK == 256), "BM=32/64 uses BK=128 with XOR-swizzled SMEM");
+  static_assert(!kM4RegDirect || (BM == 8 && kSafeScale && kTransposeFree && kKPerWarp == 64),
+                "kM4RegDirect requires BM=8, kSafeScale=true, kTransposeFree=true, kKPerWarp=64");
+  static_assert(!kStreamW || (BM == 8 && kTransposeFree),
+                "kStreamW is only instantiated for BM=8 transpose-free kernels");
 
   constexpr int kMT = BM / 8;
   constexpr bool kSwizzleX = (BM >= 32);
@@ -1619,7 +1670,9 @@ __global__ void __launch_bounds__(128, (BM == 64) ? 3 : 4) mxfp8_w8a16_tc_sm120_
   constexpr int kStages = 2;
 
   constexpr int kBnPad = BN + 1;
-  constexpr size_t kXBufU4 = static_cast<size_t>(kStages) * BM * kStrideU4;
+  constexpr size_t kXBufU4 = kM4RegDirect
+      ? 1u
+      : (static_cast<size_t>(kStages) * BM * kStrideU4);
   constexpr size_t kEpiFloats = static_cast<size_t>(kKWarps) * BM * kBnPad;
 
   union SmemStorage {
@@ -1678,13 +1731,48 @@ __global__ void __launch_bounds__(128, (BM == 64) ? 3 : 4) mxfp8_w8a16_tc_sm120_
       ? ((k_end - k_start) / BK)
       : ((k_end - k_start + BK - 1) / BK);
   if (num_tiles > 0) {
-    if constexpr (kKPerWarp == 64) {
+    if constexpr (kM4RegDirect) {
+      // Astra #1 Wave B9: register-direct M <= 4 path (zero SMEM X, zero cp.async,
+      // zero K-loop __syncthreads()!). Host guarantees m_tiles == 1 (m_base == 0),
+      // M <= 4, K % (split_k * BK) == 0, and 16B-aligned x.
+      const bool x_valid = (g < M);
+      const __nv_bfloat16* __restrict__ x_row = x_valid
+          ? (x + static_cast<int64_t>(g) * K + (k_warp * 64 + (t0 << 4)))
+          : nullptr;
+
+      WTileRegs64TF w_cur = load_w_tile_64_tf<true, kStreamW>(
+          w_row_lo, w_row_hi, ws_row_lo, ws_row_hi, k_start, k_end, k_warp, t0);
+      uint4 x_cur0, x_cur1;
+      load_x_pair_reg(x_row, x_valid, k_start, x_cur0, x_cur1);
+
+      for (int t = 0; t < num_tiles; ++t) {
+        const int kb = k_start + t * BK;
+        const bool has_next = (t + 1 < num_tiles);
+        const int kb_next = kb + BK;
+
+        WTileRegs64TF w_next;
+        uint4 x_next0, x_next1;
+        if (has_next) {
+          w_next = load_w_tile_64_tf<true, kStreamW>(
+              w_row_lo, w_row_hi, ws_row_lo, ws_row_hi, kb_next, k_end, k_warp, t0);
+          load_x_pair_reg(x_row, x_valid, kb_next, x_next0, x_next1);
+        }
+
+        compute_w_tile_64_tf_reg(acc[0], w_cur, x_cur0, x_cur1);
+
+        if (has_next) {
+          w_cur = w_next;
+          x_cur0 = x_next0;
+          x_cur1 = x_next1;
+        }
+      }
+    } else if constexpr (kKPerWarp == 64) {
       if constexpr (kTransposeFree) {
         // Astra #1: 128-bit uint4 double-buffered transpose-free weight pipeline
         // (0 SHFL, 0 PRMT, 2x fewer scale loads, 0-bank-conflict LDS.128 X loads!)
         issue_x_tile_cp_async<BM, kBkU4, kStrideU4, kSafeScale, kSwizzleMode>(
             smem.sx_u4, x, M, K, m_base, k_start, k_end, tid);
-        WTileRegs64TF w_cur = load_w_tile_64_tf<kSafeScale>(
+        WTileRegs64TF w_cur = load_w_tile_64_tf<kSafeScale, kStreamW>(
             w_row_lo, w_row_hi, ws_row_lo, ws_row_hi, k_start, k_end, k_warp, t0);
         cp_async_wait_all();
         __syncthreads();
@@ -1700,7 +1788,7 @@ __global__ void __launch_bounds__(128, (BM == 64) ? 3 : 4) mxfp8_w8a16_tc_sm120_
             issue_x_tile_cp_async<BM, kBkU4, kStrideU4, kSafeScale, kSwizzleMode>(
                 smem.sx_u4 + (cur_stage ^ 1) * (BM * kStrideU4),
                 x, M, K, m_base, kb_next, k_end, tid);
-            w_next = load_w_tile_64_tf<kSafeScale>(
+            w_next = load_w_tile_64_tf<kSafeScale, kStreamW>(
                 w_row_lo, w_row_hi, ws_row_lo, ws_row_hi, kb_next, k_end, k_warp, t0);
           }
 
@@ -1802,7 +1890,9 @@ __global__ void __launch_bounds__(128, (BM == 64) ? 3 : 4) mxfp8_w8a16_tc_sm120_
     }
   }
 
-  __syncthreads();
+  if constexpr (!kM4RegDirect) {
+    __syncthreads();
+  }
 
   const int tile_id = kSplitK ? (m_tile * static_cast<int>(gridDim.y) + n_tile) : 0;
   epilogue_reduce_and_store<BM, BN, kNWarps, kKWarps, kSplitK>(
@@ -2253,6 +2343,56 @@ static inline void check_mxfp8_args(
   }
 }
 
+template <int BN, int kNWarps, int kKWarps, int BK, bool kSplitK>
+static inline void launch_w8a16_bm8_tf(
+    dim3 grid, cudaStream_t stream,
+    const __nv_bfloat16* x_ptr,
+    const uint8_t* w_ptr,
+    const uint8_t* ws_ptr,
+    const __nv_bfloat16* b_ptr,
+    __nv_bfloat16* out_ptr,
+    float* partials_ptr,
+    int32_t* counters_ptr,
+    int M, int N, int K, int split_k,
+    bool fast_safe, bool reg_direct, bool stream_w) {
+  float* p_arg = kSplitK ? partials_ptr : nullptr;
+  int32_t* c_arg = kSplitK ? counters_ptr : nullptr;
+  const int sk_arg = kSplitK ? split_k : 1;
+  if (fast_safe) {
+    if (reg_direct) {
+      if (stream_w) {
+        mxfp8_w8a16_tc_sm120_kernel<8, BN, kNWarps, kKWarps, BK, kSplitK, true, true, true, true>
+            <<<grid, 128, 0, stream>>>(
+                x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, p_arg, c_arg, M, N, K, sk_arg);
+      } else {
+        mxfp8_w8a16_tc_sm120_kernel<8, BN, kNWarps, kKWarps, BK, kSplitK, true, true, false, true>
+            <<<grid, 128, 0, stream>>>(
+                x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, p_arg, c_arg, M, N, K, sk_arg);
+      }
+    } else {
+      if (stream_w) {
+        mxfp8_w8a16_tc_sm120_kernel<8, BN, kNWarps, kKWarps, BK, kSplitK, true, true, true, false>
+            <<<grid, 128, 0, stream>>>(
+                x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, p_arg, c_arg, M, N, K, sk_arg);
+      } else {
+        mxfp8_w8a16_tc_sm120_kernel<8, BN, kNWarps, kKWarps, BK, kSplitK, true, true, false, false>
+            <<<grid, 128, 0, stream>>>(
+                x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, p_arg, c_arg, M, N, K, sk_arg);
+      }
+    }
+  } else {
+    if (stream_w) {
+      mxfp8_w8a16_tc_sm120_kernel<8, BN, kNWarps, kKWarps, BK, kSplitK, false, true, true, false>
+          <<<grid, 128, 0, stream>>>(
+              x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, p_arg, c_arg, M, N, K, sk_arg);
+    } else {
+      mxfp8_w8a16_tc_sm120_kernel<8, BN, kNWarps, kKWarps, BK, kSplitK, false, true, false, false>
+          <<<grid, 128, 0, stream>>>(
+              x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, p_arg, c_arg, M, N, K, sk_arg);
+    }
+  }
+}
+
 template <bool kIsW8A8, int BM, int BN, int kNWarps, int kKWarps, int BK,
           bool kAllowSplitK = (BN == 16), bool kTransposeFree = true>
 static void launch_kernel_cfg(
@@ -2264,7 +2404,10 @@ static void launch_kernel_cfg(
     int M, int N, int K,
     int dev, cudaStream_t stream,
     bool safe_scales = false,
-    bool legacy_v31 = false) {
+    bool legacy_v31 = false,
+    bool use_reg_direct = true,
+    bool use_stream_w = true,
+    int split_k_override = 0) {
   const int64_t n_tiles_64 = static_cast<int64_t>(N) / BN;
   const int64_t m_tiles_64 = (static_cast<int64_t>(M) + BM - 1) / BM;
   TORCH_CHECK(
@@ -2279,7 +2422,16 @@ static void launch_kernel_cfg(
   int32_t* counters_ptr = nullptr;
   int split_k = 1;
   if constexpr (kAllowSplitK) {
-    split_k = choose_split_k(M, N, K, BM, BN, BK, /*has_ws=*/true, legacy_v31);
+    if (split_k_override > 0) {
+      TORCH_CHECK(split_k_override <= 8,
+                  "mxfp8_tc_sm120: split_k_override (", split_k_override, ") must be in [1, 8]");
+      split_k = split_k_override;
+      if (split_k > 1 && K < split_k * 32) {
+        split_k = 1;
+      }
+    } else {
+      split_k = choose_split_k(M, N, K, BM, BN, BK, /*has_ws=*/true, legacy_v31);
+    }
     if (split_k > 1) {
       const uint64_t base_tiles_u64 =
           static_cast<uint64_t>(m_tiles_64) * static_cast<uint64_t>(n_tiles_64);
@@ -2327,7 +2479,24 @@ static void launch_kernel_cfg(
         kTransposeFree || ((reinterpret_cast<uintptr_t>(ws_ptr) & 1u) == 0u);
     const bool fast_safe =
         safe_scales && ws_aligned && ((K % (split_k * BK)) == 0);
-    if (split_k == 1) {
+    if constexpr (BM == 8 && kTransposeFree) {
+      const bool stream_w = use_stream_w && (m_tiles == 1);
+      const bool x_aligned16 =
+          ((reinterpret_cast<uintptr_t>(x_ptr) & 15u) == 0u) && ((K & 7) == 0);
+      const bool reg_direct =
+          use_reg_direct && fast_safe && (M <= 4) && (m_tiles == 1) && x_aligned16;
+      if (split_k == 1) {
+        launch_w8a16_bm8_tf<BN, kNWarps, kKWarps, BK, false>(
+            grid, stream, x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr,
+            partials_ptr, counters_ptr, M, N, K, 1,
+            fast_safe, reg_direct, stream_w);
+      } else if constexpr (kAllowSplitK) {
+        launch_w8a16_bm8_tf<BN, kNWarps, kKWarps, BK, true>(
+            grid, stream, x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr,
+            partials_ptr, counters_ptr, M, N, K, split_k,
+            fast_safe, reg_direct, stream_w);
+      }
+    } else if (split_k == 1) {
       if (fast_safe) {
         mxfp8_w8a16_tc_sm120_kernel<BM, BN, kNWarps, kKWarps, BK, false, true, kTransposeFree>
             <<<grid, 128, 0, stream>>>(
@@ -2362,7 +2531,9 @@ static void dispatch_n_cfg(
     int M, int N, int K,
     int dev, cudaStream_t stream,
     bool safe_scales = false,
-    bool legacy_v31 = false) {
+    bool legacy_v31 = false,
+    bool use_reg_direct = true,
+    bool use_stream_w = true) {
   static_assert(BM == 8 || BM == 16 || BM == 32,
                 "dispatch_n_cfg supports BM in {8, 16, 32}; BM=64 is dispatched directly");
   const int64_t m_tiles = (static_cast<int64_t>(M) + BM - 1) / BM;
@@ -2399,10 +2570,12 @@ static void dispatch_n_cfg(
         (N % 32 == 0) && (m_tiles * (static_cast<int64_t>(N) / 32) >= kMinBn32Tiles) && (K >= 256);
     if (use_bn32) {
       launch_kernel_cfg<kIsW8A8, BM, 32, 2, 2, 128, false, kTransposeFree>(
-          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales, legacy_v31);
+          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream,
+          safe_scales, legacy_v31, use_reg_direct, use_stream_w);
     } else {
       launch_kernel_cfg<kIsW8A8, BM, 16, 1, 4, 256, true, kTransposeFree>(
-          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales, legacy_v31);
+          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream,
+          safe_scales, legacy_v31, use_reg_direct, use_stream_w);
     }
   }
 }
@@ -2415,7 +2588,9 @@ static torch::Tensor dispatch_mxfp8_tc(
     const torch::Tensor& w_scale_linear_u8,
     torch::Tensor& out_bf16,
     const c10::optional<torch::Tensor>& bias,
-    bool safe_scales = false) {
+    bool safe_scales = false,
+    bool use_reg_direct = true,
+    bool use_stream_w = true) {
   check_mxfp8_args(name, x_bf16, w_e4m3_u8, w_scale_linear_u8, out_bf16, bias);
   const int M = static_cast<int>(x_bf16.size(0));
   const int K = static_cast<int>(x_bf16.size(1));
@@ -2434,9 +2609,10 @@ static torch::Tensor dispatch_mxfp8_tc(
   __nv_bfloat16* out_ptr = reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr());
 
   if constexpr (!kIsW8A8) {
-    // W8A16 Wave B7 hardware-tuned SM120 dispatch (zero Split-K penalty on 96 MiB L2!):
-    //   M == 1    -> dedicated 2-warp/CTA 0-SMEM 0-SplitK GEMV (full 170-SM coverage)
-    //   M <= 8    -> BM=8  (100% uint4: BN=32 BK=128 if >=170 CTAs, else BN=16 BK=256)
+    // W8A16 Wave B7/B9 hardware-tuned SM120 dispatch (zero Split-K penalty on 96 MiB L2!):
+    //   M == 1    -> dedicated 2-warp/CTA 0-SMEM 0-SplitK GEMV (full 170-SM coverage, kStreamW)
+    //   M <= 8    -> BM=8  (100% uint4: BN=32 BK=128 if >=170 CTAs, else BN=16 BK=256;
+    //                       kStreamW when m_tiles==1; kM4RegDirect when M<=4 & kSafeScale)
     //   M <= 16   -> BM=16 (100% uint4: BN=32 BK=128 if >=170 CTAs, else BN=16 BK=256)
     //   M <= 32   -> BM=32 (BN=32 sk=1 for N>=3072 K<=2048 or >=160 CTAs; BN=32 Split-K
     //                       for N>=2048 K>=3072; else BN=16 Split-K)
@@ -2452,17 +2628,29 @@ static torch::Tensor dispatch_mxfp8_tc(
                   name, ": M=1 GEMV grid.x (", m1_blocks, ") out of range");
       const dim3 grid(static_cast<unsigned int>(m1_blocks));
       const bool fast_safe_m1 = safe_scales && ((K % 512) == 0);
+      const bool stream_w_m1 = kTransposeFree && use_stream_w;
       if (fast_safe_m1) {
-        mxfp8_w8a16_m1_sm120_kernel<true><<<grid, 64, 0, stream>>>(
-            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, N, K);
+        if (stream_w_m1) {
+          mxfp8_w8a16_m1_sm120_kernel<true, true><<<grid, 64, 0, stream>>>(
+              x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, N, K);
+        } else {
+          mxfp8_w8a16_m1_sm120_kernel<true, false><<<grid, 64, 0, stream>>>(
+              x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, N, K);
+        }
       } else {
-        mxfp8_w8a16_m1_sm120_kernel<false><<<grid, 64, 0, stream>>>(
-            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, N, K);
+        if (stream_w_m1) {
+          mxfp8_w8a16_m1_sm120_kernel<false, true><<<grid, 64, 0, stream>>>(
+              x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, N, K);
+        } else {
+          mxfp8_w8a16_m1_sm120_kernel<false, false><<<grid, 64, 0, stream>>>(
+              x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, N, K);
+        }
       }
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else if (M <= 8) {
       dispatch_n_cfg<false, 8, kTransposeFree>(
-          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream,
+          safe_scales, /*legacy_v31=*/false, use_reg_direct, use_stream_w);
     } else if (M <= 16) {
       dispatch_n_cfg<false, 16, kTransposeFree>(
           x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
@@ -2525,6 +2713,36 @@ torch::Tensor mxfp8_w8a16_tc_sm120(
       "mxfp8_w8a16_tc_sm120", x_bf16, w_e4m3_u8, w_scale_linear_u8, out_bf16, bias, safe_scales);
 }
 
+// Benchmark/exactness A/B reference replicating pre-Wave-B9 Wave B8 (SMEM X + __ldg weights).
+torch::Tensor mxfp8_w8a16_tc_sm120_b8_ref(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w_e4m3_u8,
+    const torch::Tensor& w_scale_linear_u8,
+    torch::Tensor& out_bf16,
+    const c10::optional<torch::Tensor>& bias = c10::nullopt,
+    bool safe_scales = false) {
+  return dispatch_mxfp8_tc<false, true>(
+      "mxfp8_w8a16_tc_sm120_b8_ref", x_bf16, w_e4m3_u8, w_scale_linear_u8,
+      out_bf16, bias, safe_scales, /*use_reg_direct=*/false, /*use_stream_w=*/false);
+}
+
+// Benchmark/exactness A/B helper to independently toggle Wave B9 Pillars:
+//   - use_reg_direct: Astra #1 M<=4 register-direct X (no SMEM X, no cp.async, no K-loop barrier)
+//   - use_stream_w:   Pro #5 ld.global.cs.v4.u32 streaming weight loads when m_tiles==1 (M<=8)
+torch::Tensor mxfp8_w8a16_tc_sm120_b9_ab(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w_e4m3_u8,
+    const torch::Tensor& w_scale_linear_u8,
+    torch::Tensor& out_bf16,
+    const c10::optional<torch::Tensor>& bias = c10::nullopt,
+    bool safe_scales = false,
+    bool use_reg_direct = true,
+    bool use_stream_w = true) {
+  return dispatch_mxfp8_tc<false, true>(
+      "mxfp8_w8a16_tc_sm120_b9_ab", x_bf16, w_e4m3_u8, w_scale_linear_u8,
+      out_bf16, bias, safe_scales, use_reg_direct, use_stream_w);
+}
+
 // Benchmark/exactness A/B reference replicating pre-Astra-1 Wave B7 (identical dispatch,
 // transposed weight path with quad_transpose_4x4 / quad_transpose_32_to_k16 + LDS.32).
 torch::Tensor mxfp8_w8a16_tc_sm120_b7_ref(
@@ -2535,7 +2753,8 @@ torch::Tensor mxfp8_w8a16_tc_sm120_b7_ref(
     const c10::optional<torch::Tensor>& bias = c10::nullopt,
     bool safe_scales = false) {
   return dispatch_mxfp8_tc<false, false>(
-      "mxfp8_w8a16_tc_sm120_b7_ref", x_bf16, w_e4m3_u8, w_scale_linear_u8, out_bf16, bias, safe_scales);
+      "mxfp8_w8a16_tc_sm120_b7_ref", x_bf16, w_e4m3_u8, w_scale_linear_u8,
+      out_bf16, bias, safe_scales, /*use_reg_direct=*/false, /*use_stream_w=*/false);
 }
 
 // Benchmark-only A/B reference replicating pre-Wave-B6 v3.1 dispatch
@@ -2668,8 +2887,8 @@ torch::Tensor mxfp8_w8a16_tc_sm120_b6_ref(
 }
 
 // Benchmark/verification helper to directly invoke an already-instantiated W8A16
-// (BM in {32, 64}, BN in {16, 32}) XOR-swizzled kernel (zero extra cubin instantiations;
-// note BM=64 BN=32 only instantiates allow_split_k=false).
+// (BM in {8, 32, 64}, BN in {16, 32}) kernel (zero extra cubin instantiations;
+// note BM=8 BN=32 and BM=64 BN=32 only instantiate allow_split_k=false).
 torch::Tensor mxfp8_w8a16_tc_sm120_ab_cfg(
     const torch::Tensor& x_bf16,
     const torch::Tensor& w_e4m3_u8,
@@ -2679,15 +2898,23 @@ torch::Tensor mxfp8_w8a16_tc_sm120_ab_cfg(
     int bn,
     const c10::optional<torch::Tensor>& bias = c10::nullopt,
     bool safe_scales = false,
-    bool allow_split_k = true) {
+    bool allow_split_k = true,
+    int split_k_override = 0,
+    bool use_reg_direct = true,
+    bool use_stream_w = true) {
   check_mxfp8_args(
       "mxfp8_w8a16_tc_sm120_ab_cfg", x_bf16, w_e4m3_u8, w_scale_linear_u8, out_bf16, bias);
-  TORCH_CHECK(bm == 32 || bm == 64,
-              "mxfp8_w8a16_tc_sm120_ab_cfg: bm must be 32 or 64, got ", bm);
+  TORCH_CHECK(bm == 8 || bm == 32 || bm == 64,
+              "mxfp8_w8a16_tc_sm120_ab_cfg: bm must be 8, 32, or 64, got ", bm);
   TORCH_CHECK(bn == 16 || bn == 32,
               "mxfp8_w8a16_tc_sm120_ab_cfg: bn must be 16 or 32, got ", bn);
-  TORCH_CHECK(!(bm == 64 && bn == 32 && allow_split_k),
+  TORCH_CHECK(!(bm == 8 && bn == 32 && (allow_split_k || split_k_override > 1)),
+              "mxfp8_w8a16_tc_sm120_ab_cfg: BM=8 BN=32 only instantiates allow_split_k=false");
+  TORCH_CHECK(!(bm == 64 && bn == 32 && (allow_split_k || split_k_override > 1)),
               "mxfp8_w8a16_tc_sm120_ab_cfg: BM=64 BN=32 only instantiates allow_split_k=false");
+  TORCH_CHECK(!allow_split_k ? (split_k_override <= 1) : (split_k_override >= 0 && split_k_override <= 8),
+              "mxfp8_w8a16_tc_sm120_ab_cfg: invalid split_k_override=", split_k_override,
+              " for allow_split_k=", allow_split_k);
   const int M = static_cast<int>(x_bf16.size(0));
   const int K = static_cast<int>(x_bf16.size(1));
   const int N = static_cast<int>(w_e4m3_u8.size(0));
@@ -2706,11 +2933,23 @@ torch::Tensor mxfp8_w8a16_tc_sm120_ab_cfg(
       : nullptr;
   __nv_bfloat16* out_ptr = reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr());
 
-  if (bm == 32) {
+  const int sk_eff = allow_split_k ? split_k_override : 1;
+  if (bm == 8) {
+    if (bn == 32) {
+      launch_kernel_cfg<false, 8, 32, 2, 2, 128, false>(
+          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream,
+          safe_scales, /*legacy_v31=*/false, use_reg_direct, use_stream_w, 0);
+    } else {
+      launch_kernel_cfg<false, 8, 16, 1, 4, 256, true>(
+          x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream,
+          safe_scales, /*legacy_v31=*/false, use_reg_direct, use_stream_w, sk_eff);
+    }
+  } else if (bm == 32) {
     if (bn == 32) {
       if (allow_split_k) {
         launch_kernel_cfg<false, 32, 32, 2, 2, 128, true>(
-            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream,
+            safe_scales, /*legacy_v31=*/false, true, true, sk_eff);
       } else {
         launch_kernel_cfg<false, 32, 32, 2, 2, 128, false>(
             x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
@@ -2718,7 +2957,8 @@ torch::Tensor mxfp8_w8a16_tc_sm120_ab_cfg(
     } else {
       if (allow_split_k) {
         launch_kernel_cfg<false, 32, 16, 1, 4, 128, true>(
-            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream,
+            safe_scales, /*legacy_v31=*/false, true, true, sk_eff);
       } else {
         launch_kernel_cfg<false, 32, 16, 1, 4, 128, false>(
             x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
@@ -2731,7 +2971,8 @@ torch::Tensor mxfp8_w8a16_tc_sm120_ab_cfg(
     } else {
       if (allow_split_k) {
         launch_kernel_cfg<false, 64, 16, 1, 4, 128, true>(
-            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
+            x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream,
+            safe_scales, /*legacy_v31=*/false, true, true, sk_eff);
       } else {
         launch_kernel_cfg<false, 64, 16, 1, 4, 128, false>(
             x_ptr, w_ptr, ws_ptr, b_ptr, out_ptr, M, N, K, dev, stream, safe_scales);
@@ -2868,10 +3109,25 @@ bool has_sm120_mxfp8_tc() {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mxfp8_w8a16_tc_sm120", &flan_mxfp8_tc::mxfp8_w8a16_tc_sm120,
         "SM120 lossless W8A16 MXFP8 swap-AB BF16 Tensor-Core small-M linear "
-        "(Astra #1 transpose-free weight path + LDS.128, kSafeScale, BM=8/16/32/64, M=1 GEMV)",
+        "(Wave B9: Astra #1 M<=4 reg-direct X + Pro #5 ld.global.cs streaming W when m_tiles==1, "
+        "transpose-free weight path + LDS.128, kSafeScale, BM=8/16/32/64, M=1 GEMV)",
         py::arg("x_bf16"), py::arg("w_e4m3_u8"), py::arg("w_scale_linear_u8"),
         py::arg("out_bf16"), py::arg("bias") = c10::nullopt,
         py::arg("safe_scales") = false);
+  m.def("mxfp8_w8a16_tc_sm120_b8_ref", &flan_mxfp8_tc::mxfp8_w8a16_tc_sm120_b8_ref,
+        "Benchmark/exactness A/B reference: pre-Wave-B9 Wave B8 SMEM X + __ldg weights path "
+        "(identical dispatch to mxfp8_w8a16_tc_sm120)",
+        py::arg("x_bf16"), py::arg("w_e4m3_u8"), py::arg("w_scale_linear_u8"),
+        py::arg("out_bf16"), py::arg("bias") = c10::nullopt,
+        py::arg("safe_scales") = false);
+  m.def("mxfp8_w8a16_tc_sm120_b9_ab", &flan_mxfp8_tc::mxfp8_w8a16_tc_sm120_b9_ab,
+        "Benchmark/exactness A/B helper: independently toggle Wave B9 use_reg_direct (M<=4) "
+        "and use_stream_w (m_tiles==1, M<=8 & M==1 GEMV)",
+        py::arg("x_bf16"), py::arg("w_e4m3_u8"), py::arg("w_scale_linear_u8"),
+        py::arg("out_bf16"), py::arg("bias") = c10::nullopt,
+        py::arg("safe_scales") = false,
+        py::arg("use_reg_direct") = true,
+        py::arg("use_stream_w") = true);
   m.def("mxfp8_w8a16_tc_sm120_b7_ref", &flan_mxfp8_tc::mxfp8_w8a16_tc_sm120_b7_ref,
         "Benchmark/exactness A/B reference: pre-Astra-1 Wave B7 transposed weight path "
         "(quad_transpose + byte_perm + LDS.32, identical dispatch to mxfp8_w8a16_tc_sm120)",
@@ -2888,12 +3144,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("out_bf16"), py::arg("bias") = c10::nullopt,
         py::arg("safe_scales") = false);
   m.def("mxfp8_w8a16_tc_sm120_ab_cfg", &flan_mxfp8_tc::mxfp8_w8a16_tc_sm120_ab_cfg,
-        "Benchmark/verification helper to directly select W8A16 (bm in {32,64}, bn in {16,32}) "
-        "(same binary, zero extra kernels; BM=64 BN=32 requires allow_split_k=false)",
+        "Benchmark/verification helper to directly select W8A16 (bm in {8,32,64}, bn in {16,32}), "
+        "optional split_k_override, and Wave B9 toggles (same binary, zero extra kernels)",
         py::arg("x_bf16"), py::arg("w_e4m3_u8"), py::arg("w_scale_linear_u8"),
         py::arg("out_bf16"), py::arg("bm"), py::arg("bn"),
         py::arg("bias") = c10::nullopt, py::arg("safe_scales") = false,
-        py::arg("allow_split_k") = true);
+        py::arg("allow_split_k") = true, py::arg("split_k_override") = 0,
+        py::arg("use_reg_direct") = true, py::arg("use_stream_w") = true);
   m.def("mxfp8_w8a8_tc_sm120", &flan_mxfp8_tc::mxfp8_w8a8_tc_sm120,
         "SM120 native Blackwell block-scaled MXFP8 W8A8 Tensor-Core small-M linear "
         "with fused in-CTA UE8M0 activation quantization",

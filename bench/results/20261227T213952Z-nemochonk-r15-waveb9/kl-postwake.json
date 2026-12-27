@@ -1,0 +1,262 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r15-waveb9-postwake",
+  "candidate_image_digest": "sha256:4f6c42e8f9578ccb504c2a81056f232a85094fa5a268653b6d3bb3e6b9ffb1bc",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.01820929205842533,
+  "p95_kl": 0.08711008569876247,
+  "max_kl": 0.3240480438836711,
+  "top1_agreement": 0.951278928136419,
+  "top5_agreement": 0.887210718635798,
+  "high_conf_positions": 923,
+  "high_conf_flips": 0,
+  "high_conf_flip_rate": 0.0,
+  "reference_ppl": 2.4118774057548165,
+  "candidate_ppl": 2.3949182732173986,
+  "delta_ppl_pct": -0.7031506865545009,
+  "mean_abs_delta_logprob": 0.1041694935555942,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.009163758228547168,
+      "top1_agreement": 0.9774011299435028,
+      "high_conf_positions": 394,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.019018104717984343,
+      "top1_agreement": 0.9539641943734015,
+      "high_conf_positions": 208,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.0335152020603545,
+      "top1_agreement": 0.890282131661442,
+      "high_conf_positions": 86,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.01722262727828139,
+      "top1_agreement": 0.9625935162094763,
+      "high_conf_positions": 235,
+      "high_conf_flips": 0
+    }
+  ],
+  "worst": [
+    {
+      "item": "structured-tools",
+      "category": "structured",
+      "position": 22,
+      "kl": 0.3240480438836711,
+      "token": "_calls",
+      "context": ", and should I take an umbrella?\nAssistant: {\"tool",
+      "reference_top": [
+        {
+          "token": "_calls",
+          "prob": 0.371
+        },
+        {
+          "token": "\":",
+          "prob": 0.18
+        },
+        {
+          "token": "_name",
+          "prob": 0.105
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "_calls",
+          "prob": 0.666
+        },
+        {
+          "token": "_code",
+          "prob": 0.092
+        },
+        {
+          "token": "\":",
+          "prob": 0.08
+        }
+      ]
+    },
+    {
+      "item": "prose-explain",
+      "category": "prose",
+      "position": 12,
+      "kl": 0.30078531535464353,
+      "token": ",",
+      "context": "Tides are the regular rise and fall of the sea",
+      "reference_top": [
+        {
+          "token": " level",
+          "prob": 0.508
+        },
+        {
+          "token": " surface",
+          "prob": 0.293
+        },
+        {
+          "token": ".",
+          "prob": 0.029
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " level",
+          "prob": 0.785
+        },
+        {
+          "token": " surface",
+          "prob": 0.091
+        },
+        {
+          "token": " levels",
+          "prob": 0.039
+        }
+      ]
+    },
+    {
+      "item": "structured-json",
+      "category": "structured",
+      "position": 5,
+      "kl": 0.2792264651755544,
+      "token": "\":",
+      "context": "{\n  \"service",
+      "reference_top": [
+        {
+          "token": "\":",
+          "prob": 0.503
+        },
+        {
+          "token": "Name",
+          "prob": 0.087
+        },
+        {
+          "token": "Type",
+          "prob": 0.058
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "\":",
+          "prob": 0.377
+        },
+        {
+          "token": "Name",
+          "prob": 0.24
+        },
+        {
+          "token": "Workspace",
+          "prob": 0.134
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 27,
+      "kl": 0.27453061256893535,
+      "token": " Ana",
+      "context": " pet: a cat, a dog or a parrot.",
+      "reference_top": [
+        {
+          "token": " Each",
+          "prob": 0.465
+        },
+        {
+          "token": " The",
+          "prob": 0.135
+        },
+        {
+          "token": " Ben",
+          "prob": 0.083
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ana",
+          "prob": 0.197
+        },
+        {
+          "token": " Each",
+          "prob": 0.171
+        },
+        {
+          "token": " The",
+          "prob": 0.158
+        }
+      ]
+    },
+    {
+      "item": "prose-explain",
+      "category": "prose",
+      "position": 121,
+      "kl": 0.2571351136361596,
+      "token": " ranges",
+      "context": " the largest range; when they sit at right angles, the",
+      "reference_top": [
+        {
+          "token": " smaller",
+          "prob": 0.231
+        },
+        {
+          "token": " range",
+          "prob": 0.17
+        },
+        {
+          "token": " ne",
+          "prob": 0.084
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " range",
+          "prob": 0.369
+        },
+        {
+          "token": " smaller",
+          "prob": 0.1
+        },
+        {
+          "token": " t",
+          "prob": 0.085
+        }
+      ]
+    }
+  ],
+  "thresholds": {
+    "max_kl": 0.025,
+    "min_top1": 0.94
+  }
+}

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Launch Mistral 5 NemoChonk-Nano-95B-A7B (FITQ 2.0 3.15 bpw + BreadChonk v3 + Vision + MTP=3)
-# in vLLM (TP=2 on 2x RTX 5090, SM120, Wave B8 audited + Level 2 sleep/wake).
+# in vLLM (TP=2 on 2x RTX 5090, SM120, Wave B9+ audited + Level 2 sleep/wake).
 #
 # Paths come from scripts/host.env (copy scripts/host.env.example and source it):
 #   MODEL_DIR        exported Mistral-format checkpoint dir, mounted read-only
 #   FITQ_DIR         pre-packed TP2 FITQ 2.0 shard dir (default: $MODEL_DIR/fitq2-shards)
 #   CACHE_ROOT       per-image compile and kernel cache root
-#   NEMOCHONK_IMAGE  image ref or sha256 ID; defaults to the pinned GHCR r14-waveb8 digest
+#   NEMOCHONK_IMAGE  image ref or sha256 ID; defaults to the pinned GHCR r15-waveb9 digest
 #
 # All overlay switches and rollbacks are documented in docs/CONFIGURATION.md.
 # Validate before booting:
@@ -18,7 +18,7 @@ set -euo pipefail
 NAME=nemochonk-nano-95b-a7b
 PORT=18022
 IMAGE_REPO=ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090
-IMAGE_DIGEST=${NEMOCHONK_IMAGE_DIGEST:-sha256:cfd6de2ed795ba23de0eee98e76509bc1e77dad1a74a838ef3037e6c5cb33afd}
+IMAGE_DIGEST=${NEMOCHONK_IMAGE_DIGEST:-sha256:4f6c42e8f9578ccb504c2a81056f232a85094fa5a268653b6d3bb3e6b9ffb1bc}
 [[ $IMAGE_DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || {
   echo "NEMOCHONK_IMAGE_DIGEST=$IMAGE_DIGEST: expected sha256:..." >&2
   exit 1
@@ -56,27 +56,28 @@ DOCKER=(
   -e VLLM_MISTRAL_ROUTED_MOE_OVERLAP=1
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
-  # Online MXFP8 (trunk, GDP, vision), lossless BF16 lm_head, CPU UVA embeddings, 288B NVFP4 KV
+  # Online MXFP8 (trunk, GDP, vision), lossless BF12+CSR lm_head (-191 MiB/GPU), CPU UVA embeddings,
+  # 288B NVFP4 KV + native SM120 NVFP4 Sparse-MQA CUDA (0 DtoH syncs, no prefill compaction)
   -e FLAN_ML5_VRAM_CAP_FRAC=0
   -e FLAN_ML5_ONLINE_MXFP8_GDP=1
   -e FLAN_ML5_ONLINE_MXFP8_VISION=1
   -e FLAN_ML5_ONLINE_MXFP8_TRUNK=1
   -e FLAN_ML5_ONLINE_MXFP8_LM_HEAD=0
+  -e FLAN_ML5_BF12_LM_HEAD=1
   -e FLAN_ML5_CPU_EMBED=1
   -e FLAN_ML5_NVFP4_KV=1
   -e FLAN_ML5_NVFP4_PREFILL_WS_ROWS=32768
   -e FLAN_ML5_NVFP4_PTX_DEQUANT=1
-  -e FLAN_ML5_NVFP4_PREFILL_COMPACT=1
-  -e FLAN_ML5_NVFP4_PREFILL_COMPACT_MIN_TOKENS=128
-  -e FLAN_ML5_NVFP4_PREFILL_COMPACT_MIN_SUBCHUNK=512
+  -e FLAN_ML5_SPARSE_MQA_NVFP4_CUDA=1
+  -e FLAN_ML5_NVFP4_PREFILL_COMPACT=0
 
-  # SM120 FITQ 2.0 v3, MXFP8 small-M TC (kSafeScale + M=1 GEMV + BM=32/64), BF16 fused router+topk
+  # SM120 FITQ 2.0 v3 + 3-CTA/SM prefill TC, MXFP8 small-M TC (M<=4 reg-direct), BF16 fused router+topk
   -e FLAN_ML5_FAST_MXFP8_GEMV=1
   -e FLAN_ML5_MXFP8_TC=1
   -e FLAN_ML5_MXFP8_TC_MODE=w8a16
   -e FLAN_ML5_MXFP8_SAFE_SCALES=1
   -e FLAN_ML5_FAST_MXFP8_MAX_M=64
-  -e FLAN_ML5_FAST_MXFP8_LARGE_M_MAX_ELEMS=12582912
+  -e FLAN_ML5_FAST_MXFP8_LARGE_M_MAX_ELEMS=18874368
   -e FLAN_ML5_FAST_FP32_GATE=1
   -e FLAN_ML5_BF16_GATE_SM120=1
   -e FLAN_ML5_FUSED_ROUTER_TOPK=1
@@ -87,7 +88,7 @@ DOCKER=(
   -e FLAN_ML5_FITQ2_V3_TC_MIN_M=8
   -e FLAN_ML5_FITQ2_V3_SIDE_MAX_CTAS=0
 
-  # Fused MTP=3 graph, cache-only L40 prefill, Tekken-Latin shortlist, dist sampling, local grammar
+  # Fused MTP=3 graph, cache-only L40 prefill, Tekken-Latin shortlist, dist sampling + delta-hist, local grammar
   -e FLAN_ML5_FUSED_MTP_GRAPH=1
   -e FLAN_ML5_MTP_CACHE_ONLY_PREFILL=1
   -e FLAN_ML5_MTP_PREFILL_REUSE_EMBED=1
@@ -100,13 +101,19 @@ DOCKER=(
   -e FLAN_ML5_TARGET_GREEDY_LOCAL_ARGMAX=1
   -e FLAN_ML5_TARGET_DIST_STOCHASTIC=1
   -e FLAN_ML5_TARGET_DIST_STOCHASTIC_SYNC_MIN_REQS=1
+  -e FLAN_ML5_TAIL_FAST_DELTA=1
   -e FLAN_ML5_LOCAL_GRAMMAR_MASK=1
 
-  # TP2 PCIe Gen5 4-subslot pipelined bulk IPC, Green-112/128, prefill MoE overlap, fused GDP, sharded indexer
+  # TP2 PCIe Gen5 CE-DMA BF12-wire AllReduce (32.4 GB/s) + 4-subslot bulk IPC, Green-96/128, fused GDP, sharded indexer
   -e FLAN_ML5_PCIE_BULK_AR=1
+  -e FLAN_ML5_PCIE_BULK_AR_MIN_ELEMS=49152
   -e FLAN_ML5_PCIE_BULK_AR_PREFER_OVER_FI=1
-  -e FLAN_ML5_PCIE_BULK_AR_PREFER_OVER_FI_ELEMS=147456
-  -e FLAN_ML5_PCIE_BULK_AR_PREFILL_BLOCKS=26
+  -e FLAN_ML5_PCIE_BULK_AR_PREFER_OVER_FI_ELEMS=49152
+  -e FLAN_ML5_PCIE_BULK_AR_PREFILL_BLOCKS=
+  -e FLAN_ML5_PCIE_BULK_AR_DMA_BF12=1
+  -e FLAN_ML5_PCIE_BULK_AR_DMA_BF12_MIN_ELEMS=786432
+  -e FLAN_ML5_PCIE_BULK_AR_DMA=0
+  -e FLAN_ML5_PCIE_BULK_AR_EXP12=0
   -e FLAN_ML5_PCIE_BULK_AR_INT8_PREFILL=0
   -e FLAN_ML5_PCIE_BULK_PDL=1
   -e FLAN_ML5_PCIE_BULK_AG=1
@@ -118,7 +125,7 @@ DOCKER=(
   -e FLAN_ML5_MOE_OVERLAP_GREEN_SM_COUNT=128
   -e FLAN_ML5_MOE_OVERLAP_GREEN_MIN_TOKENS=16
   -e FLAN_ML5_PREFILL_MOE_OVERLAP=1
-  -e FLAN_ML5_PREFILL_GREEN_SM_COUNT=112
+  -e FLAN_ML5_PREFILL_GREEN_SM_COUNT=96
   -e FLAN_ML5_PREFILL_GREEN_MIN_TOKENS=129
   -e FLAN_ML5_PREFILL_SIDE_EPILOGUE=0
   -e FLAN_ML5_GDP_ZERO_COPY=1
@@ -158,7 +165,7 @@ VLLM=(
   --max-num-seqs 16
   --no-enable-extensible-kv-cache
   --kv-cache-memory-bytes 6800000000
-  --max-num-batched-tokens 2048
+  --max-num-batched-tokens 3072
   --disable-custom-all-reduce
 
   # Per-row sparse indexer top-k, CUDA graph sizes, and native MTP=3 speculative decoding

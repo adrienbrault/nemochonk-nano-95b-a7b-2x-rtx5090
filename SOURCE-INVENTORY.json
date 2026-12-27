@@ -10,6 +10,10 @@
       "spdx": "MIT"
     },
     {
+      "path": "docker/csrc/bf12_csr_lm_head_sm120.cu",
+      "spdx": "Apache-2.0"
+    },
+    {
       "path": "docker/csrc/bf16_router_topk_sm120.cu",
       "spdx": "MIT"
     },
@@ -31,7 +35,7 @@
     },
     {
       "path": "docker/csrc/fitq2_ml5_prefill_tc.cu",
-      "spdx": "MIT"
+      "spdx": "Apache-2.0"
     },
     {
       "path": "docker/csrc/fp8_mqa_logits_4h_sm120.cu",
@@ -48,6 +52,10 @@
     {
       "path": "docker/csrc/pcie_tp2_bulk_ar.cu",
       "spdx": "Apache-2.0"
+    },
+    {
+      "path": "docker/csrc/sparse_mqa_nvfp4_sm120.cu",
+      "spdx": "MIT"
     },
     {
       "path": "docker/csrc/topk_per_row_sm120.cu",
@@ -96,6 +104,10 @@
     {
       "path": "docker/patches/patch-waveb8.py",
       "spdx": "MIT"
+    },
+    {
+      "path": "docker/patches/patch-waveb9.py",
+      "spdx": "MIT"
     }
   ],
   "credits": [
@@ -139,6 +151,12 @@
       "repo": "https://maknee.github.io/blog/2025/Maybe-Consider-Putting-Cutlass-In-Your-CUDA-Kernels/",
       "kind": "inspired",
       "what": "ptxas cutlass kernel-name SASS scheduling pass on SM120 FITQ 2.0 prefill TC kernels (-2.0% to -2.3% across M=128..2048)"
+    },
+    {
+      "author": "NVIDIA Hyperflare & local-inference-lab (b12x)",
+      "repo": "https://github.com/NVIDIA/hyperflare-inference",
+      "kind": "inspired",
+      "what": "Lossless BF12+CSR exponent-table lm_head compression (-191 MiB/GPU, 1.35-1.41x faster) and zero-SM Copy-Engine PCIe DMA + BF12-wire AllReduce (32.4 GB/s effective)"
     }
   ]
 }
