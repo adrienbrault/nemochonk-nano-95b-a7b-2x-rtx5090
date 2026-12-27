@@ -40,6 +40,12 @@
 //      all_to_all_vocab_shards. Handles symmetric, asymmetric (send_n0 != send_n1),
 //      zero-side (send_n1 == 0 at c1), and multi-chunk payloads in lockstep.
 //
+//   3b. all_gather_i32(local_rows, out_rows, n0, n1, blocks=0, threads=256, enable_pdl=False)
+//      Fast TP=2 PCIe IPC int32 row AllGather for arbitrary [n0, K] (rank 0) and
+//      [n1, K] (rank 1) -> [n0+n1, K] on both ranks (K % 4 == 0, e.g. K=2048).
+//      1-shot ultra-low-latency push+pull for decode (<= slot_bytes) and 4-subslot
+//      chunk-pipelined bidirectional transfer for large prefill (> slot_bytes, 0 extra VRAM).
+//
 //   4. dist_stochastic_top64_exchange(...)
 //      100%-exact distributed Top-64 nucleus + Philox-4x32-10 Gumbel-max + LSE +
 //      draft logit exchange using 2-level exact radix/histogram Top-64 (0 spills,
@@ -48,9 +54,10 @@
 //
 //   4b. apply_local_min_tokens_inplace(...) & dist_stochastic_mtp_sample(...)
 //      1-launch native BF16/FP32 local-shard min_tokens masking (< 2 us, 0 allocs)
-//      and fully fused zero-Python-dispatch TP=2 distributed stochastic + MTP
-//      rejection sampling (prep + native-BF16 top64 exchange + 64-thread finalize
-//      with 0-D2H-sync fast path for pure-temp / top_k <= 64, 0 spills).
+//      and fully fused zero-fallback, zero-D2H-sync TP=2 distributed stochastic +
+//      MTP rejection sampling (prep w/ TP-identical all_unseeded PRNG + native-BF16
+//      top64 exchange + conditional distributed 256-bin exact radix tail bisection
+//      + filtered Philox Gumbel-Max + 64-thread finalize, 100% CUDA-graph safe, 0 spills).
 //
 //   5. exchange_pairs_f32_i64 / argmax_reduce_f32_i64
 //      1-CTA ultra-low-latency scalar (float32, int64) pair exchange and tie-broken
@@ -1843,6 +1850,429 @@ __global__ __launch_bounds__(512, 2) void tp2_all_to_all_vocab_shards_u4_kernel(
     if (prev == gdim - 1u) {
       st_cg_u32(cta_done_ptr, 0u);
       st_cg_u64(call_epoch_ptr, base_epoch + static_cast<uint64_t>(num_chunks));
+      __threadfence();
+    }
+  }
+
+#if __CUDA_ARCH__ >= 900
+  if constexpr (kUsePdl) {
+    __syncthreads();
+    asm volatile("griddepcontrol.launch_dependents;");
+  }
+#endif
+}
+
+// ============================================================================
+// Kernel 4b: TP=2 Fast PCIe IPC int32 Row AllGather (all_gather_i32)
+//   Gathers [n0, K] from rank 0 and [n1, K] from rank 1 -> contiguous [n0+n1, K]
+//   on both ranks (K % 4 == 0 -> row_bytes % 16 == 0, e.g. K=2048 = 8 KiB/row).
+//   - Single-chunk fast path (kPipelined=false): pushes peer rows immediately,
+//     releases peer flag before overlapped local HBM copy, then unpacks peer rows.
+//   - Multi-chunk pipelined path (kPipelined=true, even num_chunks >= 4):
+//     4-subslot (2x 2 MiB per 4 MiB half-slab, 0 extra VRAM) overlapping Push(c+2)
+//     with Unpack(c) at full bidirectional PCIe Gen5 speed.
+// ============================================================================
+
+__device__ __forceinline__ void ag_i32_push_only_chunk(
+    const uint4* inp,
+    uint4* p_dst,
+    uint32_t in_start,
+    uint32_t lane_packs,
+    uint32_t send_packs,
+    uint32_t tid,
+    uint32_t bdim,
+    uint32_t stride2) {
+  const uint32_t rem = (in_start < send_packs) ? (send_packs - in_start) : 0u;
+  const uint32_t count = (rem < lane_packs) ? rem : lane_packs;
+  if (count == 0u) return;
+  const uint4* sc = inp + in_start;
+  uint32_t i = tid;
+  for (; i + bdim < count; i += stride2) {
+    const uint4 v0 = sc[i];
+    const uint4 v1 = sc[i + bdim];
+    st_wt_u4(p_dst + i, v0);
+    st_wt_u4(p_dst + i + bdim, v1);
+  }
+  for (; i < count; i += bdim) {
+    st_wt_u4(p_dst + i, sc[i]);
+  }
+}
+
+__device__ __forceinline__ void ag_i32_copy_local_chunk(
+    const uint4* inp,
+    uint4* out_own,
+    uint32_t in_start,
+    uint32_t lane_packs,
+    uint32_t send_packs,
+    uint32_t tid,
+    uint32_t bdim,
+    uint32_t stride2) {
+  const uint32_t rem = (in_start < send_packs) ? (send_packs - in_start) : 0u;
+  const uint32_t count = (rem < lane_packs) ? rem : lane_packs;
+  if (count == 0u) return;
+  const uint4* sc = inp + in_start;
+  uint4* oc = out_own + in_start;
+  uint32_t i = tid;
+  for (; i + bdim < count; i += stride2) {
+    const uint4 v0 = sc[i];
+    const uint4 v1 = sc[i + bdim];
+    oc[i] = v0;
+    oc[i + bdim] = v1;
+  }
+  for (; i < count; i += bdim) {
+    oc[i] = sc[i];
+  }
+}
+
+__device__ __forceinline__ void ag_i32_push_and_local_chunk(
+    const uint4* inp,
+    uint4* out_own,
+    uint4* p_dst,
+    uint32_t in_start,
+    uint32_t lane_packs,
+    uint32_t send_packs,
+    bool skip_local_copy,
+    uint32_t tid,
+    uint32_t bdim,
+    uint32_t stride2) {
+  const uint32_t rem = (in_start < send_packs) ? (send_packs - in_start) : 0u;
+  const uint32_t count = (rem < lane_packs) ? rem : lane_packs;
+  if (count == 0u) return;
+  const uint4* sc = inp + in_start;
+  if (skip_local_copy) {
+    uint32_t i = tid;
+    for (; i + bdim < count; i += stride2) {
+      const uint4 v0 = sc[i];
+      const uint4 v1 = sc[i + bdim];
+      st_wt_u4(p_dst + i, v0);
+      st_wt_u4(p_dst + i + bdim, v1);
+    }
+    for (; i < count; i += bdim) {
+      st_wt_u4(p_dst + i, sc[i]);
+    }
+  } else {
+    uint4* oc = out_own + in_start;
+    uint32_t i = tid;
+    for (; i + bdim < count; i += stride2) {
+      const uint4 v0 = sc[i];
+      const uint4 v1 = sc[i + bdim];
+      st_wt_u4(p_dst + i, v0);
+      st_wt_u4(p_dst + i + bdim, v1);
+      oc[i] = v0;
+      oc[i + bdim] = v1;
+    }
+    for (; i < count; i += bdim) {
+      const uint4 v = sc[i];
+      st_wt_u4(p_dst + i, v);
+      oc[i] = v;
+    }
+  }
+}
+
+__device__ __forceinline__ void ag_i32_unpack_peer_chunk(
+    uint4* out_peer,
+    const uint4* l_src,
+    uint32_t in_start,
+    uint32_t lane_packs,
+    uint32_t recv_packs,
+    uint32_t tid,
+    uint32_t bdim,
+    uint32_t stride2) {
+  const uint32_t rem = (in_start < recv_packs) ? (recv_packs - in_start) : 0u;
+  const uint32_t count = (rem < lane_packs) ? rem : lane_packs;
+  if (count == 0u) return;
+  uint4* dp = out_peer + in_start;
+  uint32_t i = tid;
+  for (; i + bdim < count; i += stride2) {
+    const uint4 v0 = ld_cv_u4(l_src + i);
+    const uint4 v1 = ld_cv_u4(l_src + i + bdim);
+    dp[i] = v0;
+    dp[i + bdim] = v1;
+  }
+  for (; i < count; i += bdim) {
+    dp[i] = ld_cv_u4(l_src + i);
+  }
+}
+
+__device__ __forceinline__ void ag_i32_push_and_unpack_interleaved(
+    const uint4* inp,
+    uint4* out_own,
+    uint4* out_peer,
+    uint4* p_dst_next,
+    const uint4* l_src_cur,
+    uint32_t in_start_next,
+    uint32_t in_start_cur,
+    uint32_t lane_packs,
+    uint32_t send_packs,
+    uint32_t recv_packs,
+    bool skip_local_copy,
+    uint32_t tid,
+    uint32_t bdim,
+    uint32_t stride2) {
+  const uint32_t rem_s = (in_start_next < send_packs) ? (send_packs - in_start_next) : 0u;
+  const uint32_t count_s = (rem_s < lane_packs) ? rem_s : lane_packs;
+  const uint32_t rem_r = (in_start_cur < recv_packs) ? (recv_packs - in_start_cur) : 0u;
+  const uint32_t count_r = (rem_r < lane_packs) ? rem_r : lane_packs;
+  const uint32_t common = (count_s < count_r) ? count_s : count_r;
+
+  const uint4* sc = inp + in_start_next;
+  uint4* oc = out_own + in_start_next;
+  uint4* dp = out_peer + in_start_cur;
+
+  uint32_t i = tid;
+  if (skip_local_copy) {
+    for (; i + bdim < common; i += stride2) {
+      const uint4 vs0 = sc[i];
+      const uint4 vs1 = sc[i + bdim];
+      st_wt_u4(p_dst_next + i, vs0);
+      st_wt_u4(p_dst_next + i + bdim, vs1);
+      const uint4 vr0 = ld_cv_u4(l_src_cur + i);
+      const uint4 vr1 = ld_cv_u4(l_src_cur + i + bdim);
+      dp[i] = vr0;
+      dp[i + bdim] = vr1;
+    }
+    for (; i < common; i += bdim) {
+      st_wt_u4(p_dst_next + i, sc[i]);
+      dp[i] = ld_cv_u4(l_src_cur + i);
+    }
+    for (uint32_t j = i; j < count_s; j += bdim) {
+      st_wt_u4(p_dst_next + j, sc[j]);
+    }
+  } else {
+    for (; i + bdim < common; i += stride2) {
+      const uint4 vs0 = sc[i];
+      const uint4 vs1 = sc[i + bdim];
+      st_wt_u4(p_dst_next + i, vs0);
+      st_wt_u4(p_dst_next + i + bdim, vs1);
+      oc[i] = vs0;
+      oc[i + bdim] = vs1;
+      const uint4 vr0 = ld_cv_u4(l_src_cur + i);
+      const uint4 vr1 = ld_cv_u4(l_src_cur + i + bdim);
+      dp[i] = vr0;
+      dp[i + bdim] = vr1;
+    }
+    for (; i < common; i += bdim) {
+      const uint4 vs = sc[i];
+      st_wt_u4(p_dst_next + i, vs);
+      oc[i] = vs;
+      dp[i] = ld_cv_u4(l_src_cur + i);
+    }
+    for (uint32_t j = i; j < count_s; j += bdim) {
+      const uint4 vs = sc[j];
+      st_wt_u4(p_dst_next + j, vs);
+      oc[j] = vs;
+    }
+  }
+  for (uint32_t j = i; j < count_r; j += bdim) {
+    dp[j] = ld_cv_u4(l_src_cur + j);
+  }
+}
+
+template <bool kPipelined, bool kUsePdl>
+__global__ __launch_bounds__(512, 2) void tp2_all_gather_i32_u4_kernel(
+    const uint4* inp,
+    uint4* out,
+    uint4* __restrict__ local_buf,
+    uint4* __restrict__ peer_buf,
+    uint8_t* __restrict__ local_flags,
+    uint8_t* __restrict__ peer_flags,
+    uint64_t* __restrict__ call_epoch_ptr,
+    uint32_t* __restrict__ cta_done_ptr,
+    uint32_t slot_stride_packs,
+    uint32_t send_packs,
+    uint32_t recv_packs,
+    uint32_t own_out_base,
+    uint32_t peer_out_base,
+    uint32_t lane_packs,
+    int num_chunks,
+    bool skip_local_copy) {
+  const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t bdim = static_cast<uint32_t>(blockDim.x);
+  const uint32_t gdim = static_cast<uint32_t>(gridDim.x);
+
+  uint64_t* const local_flag = flag_ptr_for_cta(local_flags, static_cast<int>(bid));
+  uint64_t* const peer_flag = flag_ptr_for_cta(peer_flags, static_cast<int>(bid));
+
+  const uint32_t chunk_packs = gdim * lane_packs;
+  const uint32_t lane_slot_base = bid * lane_packs;
+  const uint32_t stride2 = bdim * 2u;
+
+#if __CUDA_ARCH__ >= 900
+  if constexpr (kUsePdl) {
+    asm volatile("griddepcontrol.wait;");
+  }
+#endif
+
+  __shared__ uint64_t s_base_epoch;
+  if (tid == 0u) {
+    s_base_epoch = ld_cg_u64(call_epoch_ptr);
+  }
+  __syncthreads();
+  const uint64_t base_epoch = s_base_epoch;
+
+  uint4* const out_own = out + static_cast<size_t>(own_out_base);
+  uint4* const out_peer = out + static_cast<size_t>(peer_out_base);
+  uint64_t epoch_advance = static_cast<uint64_t>(num_chunks);
+
+  if constexpr (!kPipelined) {
+    for (int c = 0; c < num_chunks; ++c) {
+      const uint64_t e = base_epoch + 1ull + static_cast<uint64_t>(c);
+      const size_t slot_off =
+          (e & 1ull) ? static_cast<size_t>(slot_stride_packs) : static_cast<size_t>(0);
+      uint4* const p_dst = peer_buf + slot_off + lane_slot_base;
+      const uint4* const l_src = local_buf + slot_off + lane_slot_base;
+      const uint32_t in_start = static_cast<uint32_t>(c) * chunk_packs + lane_slot_base;
+
+      // Phase 1: Push local rows over PCIe immediately so peer sees them ASAP.
+      ag_i32_push_only_chunk(inp, p_dst, in_start, lane_packs, send_packs, tid, bdim, stride2);
+
+      // Release peer flag before local HBM copy so local copy overlaps PCIe flight!
+      __syncthreads();
+      if (tid == 0u) {
+        st_rel_sys_u64(peer_flag, e);
+      }
+
+      // Phase 2: Overlapped local HBM copy into out_rows[own_slice].
+      if (!skip_local_copy) {
+        ag_i32_copy_local_chunk(
+            inp, out_own, in_start, lane_packs, send_packs, tid, bdim, stride2);
+      }
+
+      // Wait for peer's push.
+      if (tid == 0u) {
+        while (ld_acq_sys_u64(local_flag) < e) {
+          // spin on local coherent flag
+        }
+      }
+      __syncthreads();
+
+      // Phase 3: Unpack peer rows from coherent local slab into out_rows[peer_slice].
+      ag_i32_unpack_peer_chunk(
+          out_peer, l_src, in_start, lane_packs, recv_packs, tid, bdim, stride2);
+    }
+  } else {
+    // 4-subslot pipelined path (num_chunks = 2k >= 4): identical epoch/half-slab
+    // contract as tp2_bulk_all_reduce_bf16_kernel<..., true>.
+    const uint32_t half_slot_packs = slot_stride_packs >> 1;
+    const uint32_t base_half = static_cast<uint32_t>((base_epoch + 1ull) & 1ull);
+    auto subslot_off = [&](int chunk_idx) -> size_t {
+      const uint32_t cu = static_cast<uint32_t>(chunk_idx);
+      const uint32_t half_sel = base_half ^ ((cu >> 1) & 1u);
+      const uint32_t sub_sel = cu & 1u;
+      return static_cast<size_t>(half_sel) * static_cast<size_t>(slot_stride_packs) +
+             static_cast<size_t>(sub_sel) * static_cast<size_t>(half_slot_packs);
+    };
+
+    // Prologue: push sub-chunks 0 and 1 back-to-back into free half H0.
+    ag_i32_push_and_local_chunk(
+        inp,
+        out_own,
+        peer_buf + subslot_off(0) + lane_slot_base,
+        lane_slot_base,
+        lane_packs,
+        send_packs,
+        skip_local_copy,
+        tid,
+        bdim,
+        stride2);
+    __syncthreads();
+    if (tid == 0u) {
+      st_rel_sys_u64(peer_flag, base_epoch + 1ull);
+    }
+
+    ag_i32_push_and_local_chunk(
+        inp,
+        out_own,
+        peer_buf + subslot_off(1) + lane_slot_base,
+        chunk_packs + lane_slot_base,
+        lane_packs,
+        send_packs,
+        skip_local_copy,
+        tid,
+        bdim,
+        stride2);
+    __syncthreads();
+    if (tid == 0u) {
+      st_rel_sys_u64(peer_flag, base_epoch + 2ull);
+      while (ld_acq_sys_u64(local_flag) < base_epoch + 1ull) {
+        // Wait for peer's sub-chunk 0.
+      }
+    }
+    __syncthreads();
+
+    // Steady-state pipelined loop: overlap Push(c + 2) with Unpack(c).
+    for (int c = 0; c < num_chunks - 2; ++c) {
+      const int next = c + 2;
+      const uint32_t in_start_next = static_cast<uint32_t>(next) * chunk_packs + lane_slot_base;
+      const uint32_t in_start_cur = static_cast<uint32_t>(c) * chunk_packs + lane_slot_base;
+      ag_i32_push_and_unpack_interleaved(
+          inp,
+          out_own,
+          out_peer,
+          peer_buf + subslot_off(next) + lane_slot_base,
+          local_buf + subslot_off(c) + lane_slot_base,
+          in_start_next,
+          in_start_cur,
+          lane_packs,
+          send_packs,
+          recv_packs,
+          skip_local_copy,
+          tid,
+          bdim,
+          stride2);
+      __syncthreads();
+      if (tid == 0u) {
+        st_rel_sys_u64(peer_flag, base_epoch + 1ull + static_cast<uint64_t>(next));
+        const uint64_t wait_e = base_epoch + 1ull + static_cast<uint64_t>(c + 1);
+        while (ld_acq_sys_u64(local_flag) < wait_e) {
+          // Wait for peer's sub-chunk c+1.
+        }
+      }
+      __syncthreads();
+    }
+
+    // Epilogue: unpack final two sub-chunks (both live in the same 4 MiB half).
+    const int c_penult = num_chunks - 2;
+    ag_i32_unpack_peer_chunk(
+        out_peer,
+        local_buf + subslot_off(c_penult) + lane_slot_base,
+        static_cast<uint32_t>(c_penult) * chunk_packs + lane_slot_base,
+        lane_packs,
+        recv_packs,
+        tid,
+        bdim,
+        stride2);
+
+    if (tid == 0u) {
+      const uint64_t wait_last = base_epoch + static_cast<uint64_t>(num_chunks);
+      while (ld_acq_sys_u64(local_flag) < wait_last) {
+        // Wait for peer's final sub-chunk.
+      }
+    }
+    __syncthreads();
+
+    const int c_last = num_chunks - 1;
+    ag_i32_unpack_peer_chunk(
+        out_peer,
+        local_buf + subslot_off(c_last) + lane_slot_base,
+        static_cast<uint32_t>(c_last) * chunk_packs + lane_slot_base,
+        lane_packs,
+        recv_packs,
+        tid,
+        bdim,
+        stride2);
+
+    epoch_advance = static_cast<uint64_t>(num_chunks) +
+                    static_cast<uint64_t>((num_chunks >> 1) & 1);
+  }
+
+  __syncthreads();
+  if (tid == 0u) {
+    const unsigned int prev = atomicAdd(cta_done_ptr, 1u);
+    if (prev == gdim - 1u) {
+      st_cg_u32(cta_done_ptr, 0u);
+      st_cg_u64(call_epoch_ptr, base_epoch + epoch_advance);
       __threadfence();
     }
   }
@@ -3677,6 +4107,7 @@ __global__ __launch_bounds__(64, 8) void tp2_dist_stoch_prep_kernel(
     int64_t step_counter,
     int64_t vocab_size,
     bool all_pure_temp,
+    bool all_unseeded,
     float* __restrict__ out_row_temp,
     float* __restrict__ out_row_top_p,
     int32_t* __restrict__ out_row_top_k,
@@ -3741,16 +4172,26 @@ __global__ __launch_bounds__(64, 8) void tp2_dist_stoch_prep_kernel(
     const float temp = ss_temp[req_idx];
     const bool temp_ok = isfinite(temp) && (temp > 0.0f);
     out_row_temp[m] = temp_ok ? temp : 1.0f;
+    bool params_ok = temp_ok;
     if (all_pure_temp) {
       out_row_top_p[m] = 1.0f;
       out_row_top_k[m] = 0;
       out_row_min_p[m] = 0.0f;
     } else {
-      out_row_top_p[m] = ss_top_p[req_idx];
-      const int32_t raw_tk = ss_top_k[req_idx];
-      out_row_top_k[m] =
-          (raw_tk <= 0 || static_cast<int64_t>(raw_tk) >= vocab_size) ? 0 : raw_tk;
-      out_row_min_p[m] = ss_min_p[req_idx];
+      const float raw_tp = ss_top_p[req_idx];
+      const float raw_mp = ss_min_p[req_idx];
+      if (!isfinite(raw_tp) || !isfinite(raw_mp)) {
+        params_ok = false;
+        out_row_top_p[m] = 1.0f;
+        out_row_top_k[m] = 0;
+        out_row_min_p[m] = 0.0f;
+      } else {
+        out_row_top_p[m] = raw_tp;
+        const int32_t raw_tk = ss_top_k[req_idx];
+        out_row_top_k[m] =
+            (raw_tk <= 0 || static_cast<int64_t>(raw_tk) >= vocab_size) ? 0 : raw_tk;
+        out_row_min_p[m] = raw_mp;
+      }
     }
 
     if (has_drafts && k < count - 1ll) {
@@ -3760,22 +4201,1127 @@ __global__ __launch_bounds__(64, 8) void tp2_dist_stoch_prep_kernel(
       out_verify_draft_ids[m] = -1ll;
     }
 
-    const int64_t raw_seed = load_index_i32_or_i64(ss_seeds_ptr, req_idx, seeds_is_i64);
+    // Wave B8 Bug fix #1 (PRNG rank-safety): when all_unseeded == true, NEVER read
+    // ss_seeds_ptr (vLLM assigns independent random signed int64 seeds per TP rank!).
     const int64_t unseeded_key = static_cast<int64_t>(
         (static_cast<uint64_t>(step_counter) << 16) ^ static_cast<uint64_t>(req_idx));
-    const int64_t rng_seed = (raw_seed >= 0ll) ? raw_seed : unseeded_key;
+    int64_t rng_seed = unseeded_key;
+    if (!all_unseeded && ss_seeds_ptr != nullptr) {
+      const int64_t raw_seed = load_index_i32_or_i64(ss_seeds_ptr, req_idx, seeds_is_i64);
+      if (raw_seed >= 0ll) {
+        rng_seed = raw_seed;
+      }
+    }
 
     const uint64_t g_lo = static_cast<uint64_t>(flan_hash_u32(rng_seed, pos, 0x7A3C19u));
     const uint64_t g_hi = static_cast<uint64_t>(flan_hash_u32(rng_seed, pos, 0x19F4E2u));
     out_gumbel_seeds[m] = static_cast<int64_t>(g_lo | (g_hi << 32));
     out_u_accept[m] = flan_uniform_open01(rng_seed, pos, 0x2B9E41u);
     out_u_sample[m] = flan_uniform_open01(rng_seed, pos, 0x51A7F3u);
-    out_row_meta_invalid[m] = temp_ok ? 0u : 1u;
+    out_row_meta_invalid[m] = params_ok ? 0u : 1u;
   }
 }
 
 // ============================================================================
-// Kernel 8: Fused Top-64 Certificate + Filter + Sequential MTP Rejection
+// Kernel 7b & 7c: Zero-Fallback Exact Distributed Tail top_p / min_p / top_k
+//   - Kernel 7b (grid=1, block=256, ~1.2 us): classifies every row on GPU into
+//     mode 0 (certified by top-64 / pure-temp / invalid), mode 1 (pure min_p),
+//     mode 2 (top_p w/ or w/o min_p), mode 3 (top_k > 64 only), or mode 4
+//     (top_k > 64 + top_p < 1.0), compacting uncertified row indices in strict
+//     ascending order (100% bit-identical across TP=2 ranks, ZERO D2H syncs).
+//   - Kernel 7c (grid=min(M, kMaxCTAs, slot_cap), block=256, <= 4.6 KiB SMEM,
+//     0 spills): exits immediately (~1.3 us, 0 PCIe traffic) when uncert_count == 0;
+//     otherwise runs exact 256-bin (8-bit) ordered-u32 distributed radix search
+//     (4 rounds = bit-exact 32-bit IEEE-754 tau_key!) + exact ascending-gid tie
+//     inclusion + exact filtered Z_filt, p_draft, and residual Philox Gumbel-Max.
+// ============================================================================
+
+static constexpr uint32_t kTailHistPayloadPacks = 128u;  // 256 * 8 B = 2048 B = 128 uint4
+static constexpr size_t kTailHistPayloadBytes =
+    static_cast<size_t>(kTailHistPayloadPacks) * 16u;
+
+struct alignas(16) TailFinalPayload {
+  float z_filt;
+  float draft_w;
+  float gumbel_val;
+  uint32_t draft_kept;
+  int64_t gumbel_id;
+  uint64_t pad0;
+};
+static_assert(sizeof(TailFinalPayload) == 32, "TailFinalPayload size mismatch");
+static_assert(sizeof(TailFinalPayload) % 16 == 0, "TailFinalPayload must be 16B aligned");
+
+__global__ __launch_bounds__(256, 2) void tp2_dist_stoch_classify_tail_kernel(
+    const float* __restrict__ row_top_p,
+    const int32_t* __restrict__ row_top_k,
+    const float* __restrict__ row_min_p,
+    const uint8_t* __restrict__ row_meta_invalid,
+    const float* __restrict__ global_lse,
+    const float* __restrict__ global_max,
+    const float* __restrict__ top64_vals,
+    const float* __restrict__ top64_mass,
+    int64_t M,
+    uint8_t* __restrict__ out_row_uncert,
+    int32_t* __restrict__ out_uncert_rows,
+    int32_t* __restrict__ out_uncert_count,
+    int32_t* __restrict__ out_tail_max_rounds) {
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t lane = tid & 31u;
+  const uint32_t warp = tid >> 5u;
+
+  __shared__ uint32_t s_warp_u[9];
+  __shared__ uint32_t s_warp_max[8];
+
+  uint32_t total_uncert = 0u;
+  uint32_t local_max_mode = 0u;
+
+  for (int64_t base = 0ll; base < M; base += 256ll) {
+    const int64_t m = base + static_cast<int64_t>(tid);
+    uint8_t mode = 0u;
+    if (m < M) {
+      const float top_p = row_top_p[m];
+      const int32_t top_k = row_top_k[m];
+      const float min_p = row_min_p[m];
+      const float g_max = global_max[m];
+      const float g_lse = global_lse[m];
+      const bool is_pure_temp = (top_p >= 1.0f) && (top_k <= 0) && (min_p <= 0.0f);
+      const bool row_invalid =
+          (row_meta_invalid[m] != 0u) || !isfinite(g_max) || (g_max <= -1e30f) || !isfinite(g_lse);
+      if (!row_invalid && !is_pure_temp) {
+        const float min_p_cutoff =
+            (min_p > 0.0f) ? __fadd_rn(g_max, logf(fmaxf(min_p, 1e-38f))) : neg_inf_f();
+        const bool is_topk_cov = (top_k > 0) && (top_k <= 64);
+        const float val63 = top64_vals[static_cast<size_t>(m) * 64u + 63u];
+        const bool min_p_cov =
+            (min_p > 0.0f) && isfinite(min_p_cutoff) && (val63 < min_p_cutoff);
+        const bool top_p_cov =
+            (top_k <= 0) && (min_p <= 0.0f) && (top_p < 1.0f) &&
+            isfinite(top64_mass[m]) && (top64_mass[m] >= top_p);
+        if (!(is_topk_cov || min_p_cov || top_p_cov)) {
+          if (top_k > 64) {
+            mode = (top_p < 1.0f) ? 4u : 3u;
+          } else if (top_p < 1.0f) {
+            mode = 2u;
+          } else {
+            mode = 1u;
+          }
+        }
+      }
+      out_row_uncert[m] = mode;
+      if (static_cast<uint32_t>(mode) > local_max_mode) {
+        local_max_mode = static_cast<uint32_t>(mode);
+      }
+    }
+
+    uint32_t step_cnt = 0u;
+    const uint32_t excl = block_scan_excl_256((mode != 0u) ? 1u : 0u, s_warp_u, &step_cnt);
+    if (m < M && mode != 0u) {
+      out_uncert_rows[total_uncert + excl] = static_cast<int32_t>(m);
+    }
+    total_uncert += step_cnt;
+    __syncthreads();
+  }
+
+  uint32_t wm = local_max_mode;
+#pragma unroll
+  for (int d = 16; d > 0; d >>= 1) {
+    const uint32_t ov = __shfl_down_sync(0xffffffffu, wm, d);
+    if (ov > wm) wm = ov;
+  }
+  if (lane == 0u) s_warp_max[warp] = wm;
+  __syncthreads();
+  if (warp == 0u) {
+    uint32_t gm = (lane < 8u) ? s_warp_max[lane] : 0u;
+#pragma unroll
+    for (int d = 4; d > 0; d >>= 1) {
+      const uint32_t ov = __shfl_down_sync(0xffffffffu, gm, d);
+      if (ov > gm) gm = ov;
+    }
+    if (lane == 0u) {
+      out_uncert_count[0] = static_cast<int32_t>(total_uncert);
+      int32_t rounds = 0;
+      if (total_uncert > 0u) {
+        rounds = (gm == 1u) ? 1 : ((gm <= 3u) ? 5 : 9);
+      }
+      out_tail_max_rounds[0] = rounds;
+    }
+  }
+}
+
+__device__ __forceinline__ void tail_radix_accum_elem(
+    float raw_v,
+    int64_t gid,
+    float scale,
+    float soft_cap,
+    float temp,
+    float g_max,
+    float min_p,
+    float min_p_cutoff,
+    int64_t top0_id,
+    uint32_t shift,
+    uint32_t prefix,
+    bool has_lower_bound,
+    uint32_t lower_bound_key,
+    float* s_hist_mass,
+    uint32_t* s_hist_cnt) {
+  if (!isfinite(raw_v) || raw_v <= -1e30f) return;
+  const float s = transform_logit(raw_v, scale, soft_cap, temp);
+  if (!isfinite(s) || s <= -1e30f) return;
+  if (min_p > 0.0f && s < min_p_cutoff && gid != top0_id) return;
+  const uint32_t key = float_to_ordered_u32(s);
+  if (has_lower_bound && key <= lower_bound_key) return;
+  if (shift < 24u && (key >> (shift + 8u)) != prefix) return;
+  const uint32_t bin = (key >> shift) & 0xffu;
+  const float w = expf(__fsub_rn(s, g_max));
+  atomicAdd(&s_hist_mass[bin], w);
+  atomicAdd(&s_hist_cnt[bin], 1u);
+}
+
+template <typename LogitT>
+__device__ __forceinline__ void tail_radix_scan_row(
+    const LogitT* __restrict__ row_ptr,
+    int64_t valid_cols,
+    int64_t vocab_start,
+    float scale,
+    float soft_cap,
+    float temp,
+    float g_max,
+    float min_p,
+    float min_p_cutoff,
+    int64_t top0_id,
+    uint32_t shift,
+    uint32_t prefix,
+    bool has_lower_bound,
+    uint32_t lower_bound_key,
+    float* s_hist_mass,
+    uint32_t* s_hist_cnt) {
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  s_hist_mass[tid] = 0.0f;
+  s_hist_cnt[tid] = 0u;
+  __syncthreads();
+
+  constexpr int64_t kVecMask = std::is_same_v<LogitT, float> ? 3ll : 7ll;
+  const bool can_vec = ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u);
+  const int64_t j_vec_end = can_vec ? (valid_cols & ~kVecMask) : 0ll;
+
+  if (can_vec && j_vec_end > 0ll) {
+    if constexpr (std::is_same_v<LogitT, float>) {
+      const float4* const row_f4 = reinterpret_cast<const float4*>(row_ptr);
+      const int64_t q_end = j_vec_end >> 2;
+      for (int64_t q = static_cast<int64_t>(tid); q < q_end; q += 256ll) {
+        const float4 v4 = row_f4[q];
+        const int64_t g0 = vocab_start + (q << 2);
+        tail_radix_accum_elem(
+            v4.x, g0 + 0ll, scale, soft_cap, temp, g_max, min_p, min_p_cutoff, top0_id,
+            shift, prefix, has_lower_bound, lower_bound_key, s_hist_mass, s_hist_cnt);
+        tail_radix_accum_elem(
+            v4.y, g0 + 1ll, scale, soft_cap, temp, g_max, min_p, min_p_cutoff, top0_id,
+            shift, prefix, has_lower_bound, lower_bound_key, s_hist_mass, s_hist_cnt);
+        tail_radix_accum_elem(
+            v4.z, g0 + 2ll, scale, soft_cap, temp, g_max, min_p, min_p_cutoff, top0_id,
+            shift, prefix, has_lower_bound, lower_bound_key, s_hist_mass, s_hist_cnt);
+        tail_radix_accum_elem(
+            v4.w, g0 + 3ll, scale, soft_cap, temp, g_max, min_p, min_p_cutoff, top0_id,
+            shift, prefix, has_lower_bound, lower_bound_key, s_hist_mass, s_hist_cnt);
+      }
+    } else {
+      const uint4* const row_u4 = reinterpret_cast<const uint4*>(row_ptr);
+      const int64_t q_end = j_vec_end >> 3;
+      for (int64_t q = static_cast<int64_t>(tid); q < q_end; q += 256ll) {
+        const uint4 v8 = row_u4[q];
+        const int64_t g0 = vocab_start + (q << 3);
+        {
+          const float2 f01 = bf16x2_u32_to_float2(v8.x);
+          const float2 f23 = bf16x2_u32_to_float2(v8.y);
+          tail_radix_accum_elem(
+              f01.x, g0 + 0ll, scale, soft_cap, temp, g_max, min_p, min_p_cutoff, top0_id,
+              shift, prefix, has_lower_bound, lower_bound_key, s_hist_mass, s_hist_cnt);
+          tail_radix_accum_elem(
+              f01.y, g0 + 1ll, scale, soft_cap, temp, g_max, min_p, min_p_cutoff, top0_id,
+              shift, prefix, has_lower_bound, lower_bound_key, s_hist_mass, s_hist_cnt);
+          tail_radix_accum_elem(
+              f23.x, g0 + 2ll, scale, soft_cap, temp, g_max, min_p, min_p_cutoff, top0_id,
+              shift, prefix, has_lower_bound, lower_bound_key, s_hist_mass, s_hist_cnt);
+          tail_radix_accum_elem(
+              f23.y, g0 + 3ll, scale, soft_cap, temp, g_max, min_p, min_p_cutoff, top0_id,
+              shift, prefix, has_lower_bound, lower_bound_key, s_hist_mass, s_hist_cnt);
+        }
+        {
+          const float2 f45 = bf16x2_u32_to_float2(v8.z);
+          const float2 f67 = bf16x2_u32_to_float2(v8.w);
+          tail_radix_accum_elem(
+              f45.x, g0 + 4ll, scale, soft_cap, temp, g_max, min_p, min_p_cutoff, top0_id,
+              shift, prefix, has_lower_bound, lower_bound_key, s_hist_mass, s_hist_cnt);
+          tail_radix_accum_elem(
+              f45.y, g0 + 5ll, scale, soft_cap, temp, g_max, min_p, min_p_cutoff, top0_id,
+              shift, prefix, has_lower_bound, lower_bound_key, s_hist_mass, s_hist_cnt);
+          tail_radix_accum_elem(
+              f67.x, g0 + 6ll, scale, soft_cap, temp, g_max, min_p, min_p_cutoff, top0_id,
+              shift, prefix, has_lower_bound, lower_bound_key, s_hist_mass, s_hist_cnt);
+          tail_radix_accum_elem(
+              f67.y, g0 + 7ll, scale, soft_cap, temp, g_max, min_p, min_p_cutoff, top0_id,
+              shift, prefix, has_lower_bound, lower_bound_key, s_hist_mass, s_hist_cnt);
+        }
+      }
+    }
+  }
+
+  for (int64_t j = j_vec_end + static_cast<int64_t>(tid); j < valid_cols; j += 256ll) {
+    tail_radix_accum_elem(
+        logit_to_float(row_ptr[j]), vocab_start + j, scale, soft_cap, temp, g_max,
+        min_p, min_p_cutoff, top0_id, shift, prefix, has_lower_bound, lower_bound_key,
+        s_hist_mass, s_hist_cnt);
+  }
+  __syncthreads();
+}
+
+__device__ __forceinline__ uint32_t tail_compute_top_p_k_tie(
+    float top_p,
+    double z_pre,
+    double m_gt,
+    float w_eq,
+    uint32_t c_gt,
+    uint32_t c_eq_limit) {
+  if (c_eq_limit == 0u) return 0u;
+  if (top_p <= 0.0f) return (c_gt == 0u) ? 1u : 0u;
+  const double target = static_cast<double>(top_p) * z_pre;
+  const double rem = target - m_gt;
+  if (rem <= 0.0) {
+    return (c_gt == 0u) ? 1u : 0u;
+  }
+  if (!(w_eq > 0.0f) || !isfinite(w_eq)) {
+    return c_eq_limit;
+  }
+  const double raw = ceil(rem / static_cast<double>(w_eq));
+  uint32_t k_tie = 1u;
+  if (raw >= static_cast<double>(c_eq_limit)) {
+    k_tie = c_eq_limit;
+  } else if (raw >= 1.0) {
+    k_tie = static_cast<uint32_t>(raw);
+  }
+  // Exact FP32 excl_cum < top_p boundary polish (at most 4 steps).
+  const float z_f = static_cast<float>(z_pre);
+  if (z_f > 0.0f && isfinite(z_f)) {
+    const uint32_t min_k = (c_gt == 0u) ? 1u : 0u;
+    for (int it = 0; it < 4 && k_tie < c_eq_limit; ++it) {
+      const float excl =
+          static_cast<float>(m_gt + static_cast<double>(k_tie) * static_cast<double>(w_eq)) / z_f;
+      if (excl < top_p) {
+        ++k_tie;
+      } else {
+        break;
+      }
+    }
+    for (int it = 0; it < 4 && k_tie > min_k; ++it) {
+      const float excl_prev =
+          static_cast<float>(m_gt + static_cast<double>(k_tie - 1u) * static_cast<double>(w_eq)) /
+          z_f;
+      if (excl_prev >= top_p) {
+        --k_tie;
+      } else {
+        break;
+      }
+    }
+  }
+  return k_tie;
+}
+
+__device__ __forceinline__ bool tail_final_eval_elem(
+    float raw_v,
+    int64_t gid,
+    float scale,
+    float soft_cap,
+    float temp,
+    float min_p,
+    float min_p_cutoff,
+    int64_t top0_id,
+    uint32_t tau_key,
+    bool keep_eq,
+    float& out_s) {
+  out_s = neg_inf_f();
+  if (!isfinite(raw_v) || raw_v <= -1e30f) return false;
+  const float s = transform_logit(raw_v, scale, soft_cap, temp);
+  if (!isfinite(s) || s <= -1e30f) return false;
+  if (min_p > 0.0f && s < min_p_cutoff && gid != top0_id) return false;
+  const uint32_t key = float_to_ordered_u32(s);
+  const bool kept = keep_eq ? (key >= tau_key) : (key > tau_key);
+  if (kept) {
+    out_s = s;
+  }
+  return kept;
+}
+
+__device__ __forceinline__ void tail_final_accum_kept(
+    float raw_v,
+    float s,
+    int64_t gid,
+    uint32_t r_u32,
+    float g_max,
+    int64_t draft_id,
+    float& t_z_filt,
+    float& t_gval,
+    int64_t& t_gid,
+    uint32_t* s_draft_kept,
+    float* s_draft_w) {
+  const float w = expf(__fsub_rn(s, g_max));
+  t_z_filt += w;
+  if (gid == draft_id) {
+    *s_draft_kept = 1u;
+    *s_draft_w = w;
+  } else {
+    gumbel_update(raw_v, s, r_u32, gid, t_gval, t_gid);
+  }
+}
+
+template <typename LogitT, bool kUsePdl>
+__global__ __launch_bounds__(256, 2) void tp2_dist_stoch_tail_ipc_kernel(
+    const LogitT* __restrict__ logits_local,
+    const float* __restrict__ row_temp,
+    const float* __restrict__ row_top_p,
+    const int32_t* __restrict__ row_top_k,
+    const float* __restrict__ row_min_p,
+    const int64_t* __restrict__ verify_draft_ids,
+    const int64_t* __restrict__ gumbel_seeds,
+    const float* __restrict__ global_max,
+    const int64_t* __restrict__ top64_ids,
+    const uint8_t* __restrict__ row_uncert,
+    const int32_t* __restrict__ uncert_rows,
+    const int32_t* __restrict__ uncert_count_ptr,
+    const int32_t* __restrict__ tail_max_rounds_ptr,
+    uint4* __restrict__ local_buf,
+    uint4* __restrict__ peer_buf,
+    uint8_t* __restrict__ local_flags,
+    uint8_t* __restrict__ peer_flags,
+    uint64_t* __restrict__ call_epoch_ptr,
+    uint32_t* __restrict__ cta_done_ptr,
+    uint32_t slot_stride_packs,
+    int64_t v_local,
+    int64_t valid_cols,
+    int64_t vocab_start,
+    float scale,
+    float soft_cap,
+    uint32_t rank,
+    float* __restrict__ out_tail_p_draft,
+    int64_t* __restrict__ out_tail_sampled) {
+  const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t lane = tid & 31u;
+  const uint32_t warp = tid >> 5u;
+  const uint32_t gdim = static_cast<uint32_t>(gridDim.x);
+
+#if __CUDA_ARCH__ >= 900
+  if constexpr (kUsePdl) {
+    asm volatile("griddepcontrol.wait;");
+  }
+#endif
+
+  __shared__ float s_hist_mass[256];
+  __shared__ uint32_t s_hist_cnt[256];
+  __shared__ float s_peer_mass[256];
+  __shared__ uint32_t s_peer_cnt[256];
+  __shared__ uint32_t s_warp_u[9];
+  __shared__ float s_warp_f[8];
+  __shared__ int64_t s_warp_i[8];
+  __shared__ TailFinalPayload s_loc_fin;
+  __shared__ TailFinalPayload s_peer_fin;
+
+  __shared__ uint64_t s_base_epoch;
+  __shared__ int32_t s_uncert_count;
+  __shared__ int32_t s_batch_rounds;
+  __shared__ int32_t s_m;
+  __shared__ uint32_t s_mode;
+  __shared__ float s_temp;
+  __shared__ float s_top_p;
+  __shared__ uint32_t s_top_k;
+  __shared__ float s_min_p;
+  __shared__ float s_min_p_cutoff;
+  __shared__ float s_g_max;
+  __shared__ int64_t s_draft_id;
+  __shared__ uint64_t s_seed;
+  __shared__ int64_t s_top0_id;
+
+  __shared__ uint32_t s_prefix;
+  __shared__ double s_M_gt;
+  __shared__ uint32_t s_C_gt;
+  __shared__ uint32_t s_c_eq_0;
+  __shared__ uint32_t s_c_eq_1;
+  __shared__ double s_Z_pre;
+  __shared__ double s_target_mass;
+  __shared__ uint32_t s_is_count;
+  __shared__ uint32_t s_init_z_from_r0;
+  __shared__ uint32_t s_has_lower;
+  __shared__ uint32_t s_lower_key;
+  __shared__ uint32_t s_continue_phase1;
+
+  __shared__ uint32_t s_tau_key;
+  __shared__ uint32_t s_local_c_eq;
+  __shared__ uint32_t s_local_k_tie;
+  __shared__ uint32_t s_keep_all_eq;
+  __shared__ uint32_t s_draft_kept;
+  __shared__ float s_draft_w;
+
+  if (tid == 0u) {
+    s_uncert_count = *uncert_count_ptr;
+    s_batch_rounds = *tail_max_rounds_ptr;
+  }
+  __syncthreads();
+
+  const int32_t uncert_count = s_uncert_count;
+  const int32_t batch_rounds = s_batch_rounds;
+  if (uncert_count <= 0 || batch_rounds <= 0) {
+    // Fast exit when all rows are certified inside top-64 (~1.5 us, 0 PCIe traffic).
+#if __CUDA_ARCH__ >= 900
+    if constexpr (kUsePdl) {
+      __syncthreads();
+      asm volatile("griddepcontrol.launch_dependents;");
+    }
+#endif
+    return;
+  }
+
+  if (tid == 0u) {
+    s_base_epoch = ld_cg_u64(call_epoch_ptr);
+  }
+  __syncthreads();
+  const uint64_t base_epoch = s_base_epoch;
+
+  uint64_t* const local_flag = flag_ptr_for_cta(local_flags, static_cast<int>(bid));
+  uint64_t* const peer_flag = flag_ptr_for_cta(peer_flags, static_cast<int>(bid));
+
+  const int32_t num_batches =
+      (uncert_count + static_cast<int32_t>(gdim) - 1) / static_cast<int32_t>(gdim);
+
+  for (int32_t b = 0; b < num_batches; ++b) {
+    const uint64_t batch_base =
+        base_epoch + static_cast<uint64_t>(b) * static_cast<uint64_t>(batch_rounds);
+    const uint64_t e_final = batch_base + static_cast<uint64_t>(batch_rounds);
+    const int32_t idx = b * static_cast<int32_t>(gdim) + static_cast<int32_t>(bid);
+
+    if (idx >= uncert_count) {
+      if (b > 0) {
+        if (tid == 0u) {
+          st_rel_sys_u64(peer_flag, e_final);
+          while (ld_acq_sys_u64(local_flag) < e_final) {
+            // Drain batch b - 1 slot before returning.
+          }
+        }
+        __syncthreads();
+      }
+      continue;
+    }
+
+    if (tid == 0u) {
+      const int32_t m = uncert_rows[idx];
+      const uint32_t mode = static_cast<uint32_t>(row_uncert[m]);
+      const float g_max = global_max[m];
+      const float min_p = row_min_p[m];
+      const float min_p_cutoff =
+          (min_p > 0.0f) ? __fadd_rn(g_max, logf(fmaxf(min_p, 1e-38f))) : neg_inf_f();
+
+      s_m = m;
+      s_mode = mode;
+      s_temp = row_temp[m];
+      s_top_p = row_top_p[m];
+      s_top_k = static_cast<uint32_t>(row_top_k[m]);
+      s_min_p = min_p;
+      s_min_p_cutoff = min_p_cutoff;
+      s_g_max = g_max;
+      s_draft_id = verify_draft_ids[m];
+      s_seed = static_cast<uint64_t>(gumbel_seeds[m]);
+      s_top0_id = top64_ids[static_cast<size_t>(m) * 64u];
+
+      s_prefix = 0u;
+      s_M_gt = 0.0;
+      s_C_gt = 0u;
+      s_c_eq_0 = 0u;
+      s_c_eq_1 = 0u;
+      s_Z_pre = 0.0;
+      s_target_mass = 0.0;
+      s_is_count = (mode >= 3u) ? 1u : 0u;
+      s_init_z_from_r0 = (mode == 2u) ? 1u : 0u;
+      s_has_lower = 0u;
+      s_lower_key = 0u;
+      s_continue_phase1 = 0u;
+
+      s_tau_key = 0u;
+      s_local_c_eq = 0u;
+      s_local_k_tie = 0u;
+      s_keep_all_eq = (mode == 1u) ? 1u : 0u;
+      s_draft_kept = 0u;
+      s_draft_w = 0.0f;
+    }
+    __syncthreads();
+
+    const LogitT* const row_ptr =
+        logits_local + static_cast<size_t>(s_m) * static_cast<size_t>(v_local);
+
+    // Phase A: Exact 4-round (or 8-round for top_k>64 + top_p<1) 256-bin distributed radix search.
+    if (s_mode >= 2u) {
+      const int max_phases = (s_mode == 4u) ? 2 : 1;
+      for (int phase = 0; phase < max_phases; ++phase) {
+        if (phase == 1 && s_continue_phase1 == 0u) {
+          break;
+        }
+        for (int r = 0; r < 4; ++r) {
+          const uint32_t shift = static_cast<uint32_t>(24 - r * 8);
+          const uint64_t round_epoch =
+              batch_base + 1ull + static_cast<uint64_t>(phase * 4 + r);
+          tail_radix_scan_row<LogitT>(
+              row_ptr,
+              valid_cols,
+              vocab_start,
+              scale,
+              soft_cap,
+              s_temp,
+              s_g_max,
+              s_min_p,
+              s_min_p_cutoff,
+              s_top0_id,
+              shift,
+              s_prefix,
+              s_has_lower != 0u,
+              s_lower_key,
+              s_hist_mass,
+              s_hist_cnt);
+
+          const size_t slot_off =
+              (round_epoch & 1ull) ? static_cast<size_t>(slot_stride_packs) : static_cast<size_t>(0);
+          uint4* const p_dst =
+              peer_buf + slot_off + static_cast<size_t>(bid) * kTailHistPayloadPacks;
+          const uint4* const l_src =
+              local_buf + slot_off + static_cast<size_t>(bid) * kTailHistPayloadPacks;
+
+          if (tid < 128u) {
+            uint4 pkt;
+            pkt.x = __float_as_uint(s_hist_mass[tid * 2u]);
+            pkt.y = s_hist_cnt[tid * 2u];
+            pkt.z = __float_as_uint(s_hist_mass[tid * 2u + 1u]);
+            pkt.w = s_hist_cnt[tid * 2u + 1u];
+            st_wt_u4(p_dst + tid, pkt);
+          }
+          __syncthreads();
+          if (tid == 0u) {
+            st_rel_sys_u64(peer_flag, round_epoch);
+            while (ld_acq_sys_u64(local_flag) < round_epoch) {
+              // spin on local coherent flag
+            }
+          }
+          __syncthreads();
+          if (tid < 128u) {
+            const uint4 pv = ld_cv_u4(l_src + tid);
+            s_peer_mass[tid * 2u] = __uint_as_float(pv.x);
+            s_peer_cnt[tid * 2u] = pv.y;
+            s_peer_mass[tid * 2u + 1u] = __uint_as_float(pv.z);
+            s_peer_cnt[tid * 2u + 1u] = pv.w;
+          }
+          __syncthreads();
+
+          if (tid == 0u) {
+            if (r == 0 && s_init_z_from_r0 != 0u) {
+              double z_tot = 0.0;
+              for (int bi = 255; bi >= 0; --bi) {
+                const float m0 = (rank == 0u) ? s_hist_mass[bi] : s_peer_mass[bi];
+                const float m1 = (rank == 0u) ? s_peer_mass[bi] : s_hist_mass[bi];
+                z_tot += static_cast<double>(__fadd_rn(m0, m1));
+              }
+              s_Z_pre = z_tot;
+              s_target_mass = static_cast<double>(s_top_p) * z_tot;
+            }
+
+            double run_m = s_M_gt;
+            uint32_t run_c = s_C_gt;
+            uint32_t chosen_b = 0u;
+            bool found = false;
+            uint32_t last_b = 0u;
+            double last_m = s_M_gt;
+            uint32_t last_c = s_C_gt;
+            uint32_t last_c0 = 0u;
+            uint32_t last_c1 = 0u;
+            bool has_any = false;
+            const bool is_count = (s_is_count != 0u);
+            const uint32_t target_c = s_top_k;
+            const double target_m = s_target_mass;
+
+            for (int bi = 255; bi >= 0; --bi) {
+              const uint32_t c0 = (rank == 0u) ? s_hist_cnt[bi] : s_peer_cnt[bi];
+              const uint32_t c1 = (rank == 0u) ? s_peer_cnt[bi] : s_hist_cnt[bi];
+              const uint32_t bc = c0 + c1;
+              if (bc == 0u) continue;
+              const float m0 = (rank == 0u) ? s_hist_mass[bi] : s_peer_mass[bi];
+              const float m1 = (rank == 0u) ? s_peer_mass[bi] : s_hist_mass[bi];
+              const double bm = static_cast<double>(__fadd_rn(m0, m1));
+              last_b = static_cast<uint32_t>(bi);
+              last_m = run_m;
+              last_c = run_c;
+              last_c0 = c0;
+              last_c1 = c1;
+              has_any = true;
+
+              const bool hit = is_count
+                  ? ((run_c + bc) >= target_c)
+                  : ((run_m + bm) >= target_m || target_m <= 0.0);
+              if (hit) {
+                chosen_b = static_cast<uint32_t>(bi);
+                s_M_gt = run_m;
+                s_C_gt = run_c;
+                s_c_eq_0 = c0;
+                s_c_eq_1 = c1;
+                found = true;
+                break;
+              }
+              run_m += bm;
+              run_c += bc;
+            }
+            if (!found && has_any) {
+              chosen_b = last_b;
+              s_M_gt = last_m;
+              s_C_gt = last_c;
+              s_c_eq_0 = last_c0;
+              s_c_eq_1 = last_c1;
+            }
+            s_prefix = (s_prefix << 8) | chosen_b;
+          }
+          __syncthreads();
+        }
+
+        if (tid == 0u) {
+          const uint32_t c0 = s_c_eq_0;
+          const uint32_t c1 = s_c_eq_1;
+          const uint32_t c_eq_tot = c0 + c1;
+          const uint32_t key_found = s_prefix;
+          const float w_eq = expf(__fsub_rn(ordered_u32_to_float(key_found), s_g_max));
+
+          if (phase == 0 && s_mode == 4u) {
+            const uint32_t need_tk = (s_top_k > s_C_gt) ? (s_top_k - s_C_gt) : 0u;
+            const uint32_t k_tie_tk = (need_tk < c_eq_tot) ? need_tk : c_eq_tot;
+            const double z_post_tk =
+                s_M_gt + static_cast<double>(k_tie_tk) * static_cast<double>(w_eq);
+            const double target_m = static_cast<double>(s_top_p) * z_post_tk;
+            if (target_m > s_M_gt || s_C_gt == 0u) {
+              const uint32_t k_tie = tail_compute_top_p_k_tie(
+                  s_top_p, z_post_tk, s_M_gt, w_eq, s_C_gt, k_tie_tk);
+              s_tau_key = key_found;
+              s_local_c_eq = (rank == 0u) ? c0 : c1;
+              s_local_k_tie = (rank == 0u)
+                                  ? ((k_tie < c0) ? k_tie : c0)
+                                  : ((k_tie > c0)
+                                         ? (((k_tie - c0) < c1) ? (k_tie - c0) : c1)
+                                         : 0u);
+              s_keep_all_eq = 0u;
+              s_continue_phase1 = 0u;
+            } else {
+              s_is_count = 0u;
+              s_init_z_from_r0 = 0u;
+              s_has_lower = 1u;
+              s_lower_key = key_found;
+              s_Z_pre = z_post_tk;
+              s_target_mass = target_m;
+              s_prefix = 0u;
+              s_M_gt = 0.0;
+              s_C_gt = 0u;
+              s_c_eq_0 = 0u;
+              s_c_eq_1 = 0u;
+              s_continue_phase1 = 1u;
+            }
+          } else {
+            uint32_t k_tie = 0u;
+            if (s_is_count != 0u) {
+              const uint32_t need_tk = (s_top_k > s_C_gt) ? (s_top_k - s_C_gt) : 0u;
+              k_tie = (need_tk < c_eq_tot) ? need_tk : c_eq_tot;
+            } else {
+              k_tie = tail_compute_top_p_k_tie(
+                  s_top_p, s_Z_pre, s_M_gt, w_eq, s_C_gt, c_eq_tot);
+            }
+            s_tau_key = key_found;
+            s_local_c_eq = (rank == 0u) ? c0 : c1;
+            s_local_k_tie = (rank == 0u)
+                                ? ((k_tie < c0) ? k_tie : c0)
+                                : ((k_tie > c0)
+                                       ? (((k_tie - c0) < c1) ? (k_tie - c0) : c1)
+                                       : 0u);
+            s_keep_all_eq = 0u;
+          }
+        }
+        __syncthreads();
+      }
+    }
+
+    // Phase B: Final pass computing exact Z_filt, draft_w/draft_kept, and filtered
+    // Philox-4x32-10 Gumbel-Max excluding verify_draft_ids[m].
+    float t_z_filt = 0.0f;
+    float t_gval = neg_inf_f();
+    int64_t t_gid = kInvalidTokenId;
+
+    const float temp = s_temp;
+    const float g_max = s_g_max;
+    const float min_p = s_min_p;
+    const float min_p_cutoff = s_min_p_cutoff;
+    const int64_t draft_id = s_draft_id;
+    const uint64_t seed = s_seed;
+    const int64_t top0_id = s_top0_id;
+    const uint32_t tau_key = s_tau_key;
+    const bool keep_all_eq = (s_keep_all_eq != 0u);
+    const uint32_t local_c_eq = s_local_c_eq;
+    const uint32_t local_k_tie = s_local_k_tie;
+    const bool use_tie_scan =
+        (!keep_all_eq) && (local_k_tie > 0u) && (local_k_tie < local_c_eq);
+
+    if (!use_tie_scan) {
+      const bool keep_eq = keep_all_eq || (local_k_tie >= local_c_eq && local_c_eq > 0u);
+      constexpr int64_t kVecMask = std::is_same_v<LogitT, float> ? 3ll : 7ll;
+      const bool can_vec =
+          ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) &&
+          ((vocab_start & kVecMask) == 0ll);
+      const int64_t j_vec_end = can_vec ? (valid_cols & ~kVecMask) : 0ll;
+
+      if (can_vec && j_vec_end > 0ll) {
+        const uint64_t vstart_q = static_cast<uint64_t>(vocab_start) >> 2;
+        if constexpr (std::is_same_v<LogitT, float>) {
+          const float4* const row_f4 = reinterpret_cast<const float4*>(row_ptr);
+          const int64_t q_end = j_vec_end >> 2;
+          for (int64_t q = static_cast<int64_t>(tid); q < q_end; q += 256ll) {
+            const float4 v4 = row_f4[q];
+            const int64_t g0 = vocab_start + (q << 2);
+            float s0, s1, s2, s3;
+            const bool k0 = tail_final_eval_elem(
+                v4.x, g0 + 0ll, scale, soft_cap, temp, min_p, min_p_cutoff, top0_id, tau_key,
+                keep_eq, s0);
+            const bool k1 = tail_final_eval_elem(
+                v4.y, g0 + 1ll, scale, soft_cap, temp, min_p, min_p_cutoff, top0_id, tau_key,
+                keep_eq, s1);
+            const bool k2 = tail_final_eval_elem(
+                v4.z, g0 + 2ll, scale, soft_cap, temp, min_p, min_p_cutoff, top0_id, tau_key,
+                keep_eq, s2);
+            const bool k3 = tail_final_eval_elem(
+                v4.w, g0 + 3ll, scale, soft_cap, temp, min_p, min_p_cutoff, top0_id, tau_key,
+                keep_eq, s3);
+            if (k0 || k1 || k2 || k3) {
+              const uint4 r4 = philox4x32_10(seed, vstart_q + static_cast<uint64_t>(q));
+              if (k0) {
+                tail_final_accum_kept(
+                    v4.x, s0, g0 + 0ll, r4.x, g_max, draft_id, t_z_filt, t_gval, t_gid,
+                    &s_draft_kept, &s_draft_w);
+              }
+              if (k1) {
+                tail_final_accum_kept(
+                    v4.y, s1, g0 + 1ll, r4.y, g_max, draft_id, t_z_filt, t_gval, t_gid,
+                    &s_draft_kept, &s_draft_w);
+              }
+              if (k2) {
+                tail_final_accum_kept(
+                    v4.z, s2, g0 + 2ll, r4.z, g_max, draft_id, t_z_filt, t_gval, t_gid,
+                    &s_draft_kept, &s_draft_w);
+              }
+              if (k3) {
+                tail_final_accum_kept(
+                    v4.w, s3, g0 + 3ll, r4.w, g_max, draft_id, t_z_filt, t_gval, t_gid,
+                    &s_draft_kept, &s_draft_w);
+              }
+            }
+          }
+        } else {
+          const uint4* const row_u4 = reinterpret_cast<const uint4*>(row_ptr);
+          const int64_t q_end = j_vec_end >> 3;
+          for (int64_t q = static_cast<int64_t>(tid); q < q_end; q += 256ll) {
+            const uint4 v8 = row_u4[q];
+            const int64_t g0 = vocab_start + (q << 3);
+            {
+              const float2 f01 = bf16x2_u32_to_float2(v8.x);
+              const float2 f23 = bf16x2_u32_to_float2(v8.y);
+              float s0, s1, s2, s3;
+              const bool k0 = tail_final_eval_elem(
+                  f01.x, g0 + 0ll, scale, soft_cap, temp, min_p, min_p_cutoff, top0_id, tau_key,
+                  keep_eq, s0);
+              const bool k1 = tail_final_eval_elem(
+                  f01.y, g0 + 1ll, scale, soft_cap, temp, min_p, min_p_cutoff, top0_id, tau_key,
+                  keep_eq, s1);
+              const bool k2 = tail_final_eval_elem(
+                  f23.x, g0 + 2ll, scale, soft_cap, temp, min_p, min_p_cutoff, top0_id, tau_key,
+                  keep_eq, s2);
+              const bool k3 = tail_final_eval_elem(
+                  f23.y, g0 + 3ll, scale, soft_cap, temp, min_p, min_p_cutoff, top0_id, tau_key,
+                  keep_eq, s3);
+              if (k0 || k1 || k2 || k3) {
+                const uint4 r4 = philox4x32_10(seed, vstart_q + static_cast<uint64_t>(q << 1));
+                if (k0) {
+                  tail_final_accum_kept(
+                      f01.x, s0, g0 + 0ll, r4.x, g_max, draft_id, t_z_filt, t_gval, t_gid,
+                      &s_draft_kept, &s_draft_w);
+                }
+                if (k1) {
+                  tail_final_accum_kept(
+                      f01.y, s1, g0 + 1ll, r4.y, g_max, draft_id, t_z_filt, t_gval, t_gid,
+                      &s_draft_kept, &s_draft_w);
+                }
+                if (k2) {
+                  tail_final_accum_kept(
+                      f23.x, s2, g0 + 2ll, r4.z, g_max, draft_id, t_z_filt, t_gval, t_gid,
+                      &s_draft_kept, &s_draft_w);
+                }
+                if (k3) {
+                  tail_final_accum_kept(
+                      f23.y, s3, g0 + 3ll, r4.w, g_max, draft_id, t_z_filt, t_gval, t_gid,
+                      &s_draft_kept, &s_draft_w);
+                }
+              }
+            }
+            {
+              const float2 f45 = bf16x2_u32_to_float2(v8.z);
+              const float2 f67 = bf16x2_u32_to_float2(v8.w);
+              float s4, s5, s6, s7;
+              const bool k4 = tail_final_eval_elem(
+                  f45.x, g0 + 4ll, scale, soft_cap, temp, min_p, min_p_cutoff, top0_id, tau_key,
+                  keep_eq, s4);
+              const bool k5 = tail_final_eval_elem(
+                  f45.y, g0 + 5ll, scale, soft_cap, temp, min_p, min_p_cutoff, top0_id, tau_key,
+                  keep_eq, s5);
+              const bool k6 = tail_final_eval_elem(
+                  f67.x, g0 + 6ll, scale, soft_cap, temp, min_p, min_p_cutoff, top0_id, tau_key,
+                  keep_eq, s6);
+              const bool k7 = tail_final_eval_elem(
+                  f67.y, g0 + 7ll, scale, soft_cap, temp, min_p, min_p_cutoff, top0_id, tau_key,
+                  keep_eq, s7);
+              if (k4 || k5 || k6 || k7) {
+                const uint4 r4 =
+                    philox4x32_10(seed, vstart_q + static_cast<uint64_t>((q << 1) + 1ll));
+                if (k4) {
+                  tail_final_accum_kept(
+                      f45.x, s4, g0 + 4ll, r4.x, g_max, draft_id, t_z_filt, t_gval, t_gid,
+                      &s_draft_kept, &s_draft_w);
+                }
+                if (k5) {
+                  tail_final_accum_kept(
+                      f45.y, s5, g0 + 5ll, r4.y, g_max, draft_id, t_z_filt, t_gval, t_gid,
+                      &s_draft_kept, &s_draft_w);
+                }
+                if (k6) {
+                  tail_final_accum_kept(
+                      f67.x, s6, g0 + 6ll, r4.z, g_max, draft_id, t_z_filt, t_gval, t_gid,
+                      &s_draft_kept, &s_draft_w);
+                }
+                if (k7) {
+                  tail_final_accum_kept(
+                      f67.y, s7, g0 + 7ll, r4.w, g_max, draft_id, t_z_filt, t_gval, t_gid,
+                      &s_draft_kept, &s_draft_w);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      for (int64_t j = j_vec_end + static_cast<int64_t>(tid); j < valid_cols; j += 256ll) {
+        const int64_t gid = vocab_start + j;
+        const float raw_v = logit_to_float(row_ptr[j]);
+        float s = neg_inf_f();
+        if (tail_final_eval_elem(
+                raw_v, gid, scale, soft_cap, temp, min_p, min_p_cutoff, top0_id, tau_key,
+                keep_eq, s)) {
+          const uint4 r4 = philox4x32_10(seed, static_cast<uint64_t>(gid) >> 2);
+          const uint32_t r_u32 = philox_lane_u32(r4, static_cast<uint32_t>(gid & 3ll));
+          tail_final_accum_kept(
+              raw_v, s, gid, r_u32, g_max, draft_id, t_z_filt, t_gval, t_gid,
+              &s_draft_kept, &s_draft_w);
+        }
+      }
+    } else {
+      // Exact ascending-gid partial tie inclusion at tau_key (0 < local_k_tie < local_c_eq).
+      uint32_t seen_eq = 0u;
+      for (int64_t base = 0ll; base < valid_cols; base += 256ll) {
+        const int64_t j = base + static_cast<int64_t>(tid);
+        const bool in_r = (j < valid_cols);
+        const int64_t gid = vocab_start + j;
+        float raw_v = neg_inf_f();
+        float s = neg_inf_f();
+        bool is_gt = false;
+        bool is_eq = false;
+        if (in_r) {
+          raw_v = logit_to_float(row_ptr[j]);
+          if (isfinite(raw_v) && raw_v > -1e30f) {
+            s = transform_logit(raw_v, scale, soft_cap, temp);
+            if (isfinite(s) && s > -1e30f &&
+                (min_p <= 0.0f || s >= min_p_cutoff || gid == top0_id)) {
+              const uint32_t key = float_to_ordered_u32(s);
+              is_gt = (key > tau_key);
+              is_eq = (key == tau_key);
+            }
+          }
+        }
+        uint32_t step_eq = 0u;
+        const uint32_t eq_excl =
+            block_scan_excl_256(is_eq ? 1u : 0u, s_warp_u, &step_eq);
+        const bool kept = is_gt || (is_eq && (seen_eq + eq_excl < local_k_tie));
+        seen_eq += step_eq;
+        if (kept) {
+          const uint4 r4 = philox4x32_10(seed, static_cast<uint64_t>(gid) >> 2);
+          const uint32_t r_u32 = philox_lane_u32(r4, static_cast<uint32_t>(gid & 3ll));
+          tail_final_accum_kept(
+              raw_v, s, gid, r_u32, g_max, draft_id, t_z_filt, t_gval, t_gid,
+              &s_draft_kept, &s_draft_w);
+        }
+        __syncthreads();
+      }
+    }
+
+    // Block-reduce t_z_filt
+    float bz = t_z_filt;
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+      bz = __fadd_rn(bz, __shfl_down_sync(0xffffffffu, bz, d));
+    }
+    if (lane == 0u) s_warp_f[warp] = bz;
+    __syncthreads();
+    if (warp == 0u) {
+      float wz = (lane < 8u) ? s_warp_f[lane] : 0.0f;
+#pragma unroll
+      for (int d = 4; d > 0; d >>= 1) {
+        wz = __fadd_rn(wz, __shfl_down_sync(0xffffffffu, wz, d));
+      }
+      if (lane == 0u) s_loc_fin.z_filt = wz;
+    }
+    __syncthreads();
+
+    // Block-reduce filtered Gumbel-max (t_gval, t_gid) with smaller-gid tie-break
+    float bg_v = t_gval;
+    int64_t bg_i = t_gid;
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+      const float ov = __shfl_down_sync(0xffffffffu, bg_v, d);
+      const uint32_t olo =
+          __shfl_down_sync(0xffffffffu, static_cast<uint32_t>(bg_i & 0xffffffffll), d);
+      const uint32_t ohi =
+          __shfl_down_sync(0xffffffffu, static_cast<uint32_t>(static_cast<uint64_t>(bg_i) >> 32), d);
+      const int64_t oi =
+          static_cast<int64_t>(static_cast<uint64_t>(olo) | (static_cast<uint64_t>(ohi) << 32));
+      if ((oi != kInvalidTokenId) &&
+          ((bg_i == kInvalidTokenId) || ov > bg_v || (ov == bg_v && oi < bg_i))) {
+        bg_v = ov;
+        bg_i = oi;
+      }
+    }
+    if (lane == 0u) {
+      s_warp_f[warp] = bg_v;
+      s_warp_i[warp] = bg_i;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+      float wv = (lane < 8u) ? s_warp_f[lane] : neg_inf_f();
+      int64_t wi = (lane < 8u) ? s_warp_i[lane] : kInvalidTokenId;
+#pragma unroll
+      for (int d = 4; d > 0; d >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, wv, d);
+        const uint32_t olo =
+            __shfl_down_sync(0xffffffffu, static_cast<uint32_t>(wi & 0xffffffffll), d);
+        const uint32_t ohi =
+            __shfl_down_sync(0xffffffffu, static_cast<uint32_t>(static_cast<uint64_t>(wi) >> 32), d);
+        const int64_t oi =
+            static_cast<int64_t>(static_cast<uint64_t>(olo) | (static_cast<uint64_t>(ohi) << 32));
+        if ((oi != kInvalidTokenId) &&
+            ((wi == kInvalidTokenId) || ov > wv || (ov == wv && oi < wi))) {
+          wv = ov;
+          wi = oi;
+        }
+      }
+      if (lane == 0u) {
+        s_loc_fin.gumbel_val = wv;
+        s_loc_fin.gumbel_id = wi;
+        s_loc_fin.draft_kept = s_draft_kept;
+        s_loc_fin.draft_w = s_draft_w;
+        s_loc_fin.pad0 = 0ull;
+      }
+    }
+    __syncthreads();
+
+    // Exchange 32-byte TailFinalPayload over PCIe IPC at e_final.
+    const size_t slot_off_fin =
+        (e_final & 1ull) ? static_cast<size_t>(slot_stride_packs) : static_cast<size_t>(0);
+    uint4* const p_dst_fin =
+        peer_buf + slot_off_fin + static_cast<size_t>(bid) * kTailHistPayloadPacks;
+    const uint4* const l_src_fin =
+        local_buf + slot_off_fin + static_cast<size_t>(bid) * kTailHistPayloadPacks;
+
+    if (tid < 2u) {
+      const uint4* const src_u4 = reinterpret_cast<const uint4*>(&s_loc_fin);
+      st_wt_u4(p_dst_fin + tid, src_u4[tid]);
+    }
+    __syncthreads();
+    if (tid == 0u) {
+      st_rel_sys_u64(peer_flag, e_final);
+      while (ld_acq_sys_u64(local_flag) < e_final) {
+        // spin
+      }
+    }
+    __syncthreads();
+    if (tid < 2u) {
+      uint4* const dst_u4 = reinterpret_cast<uint4*>(&s_peer_fin);
+      dst_u4[tid] = ld_cv_u4(l_src_fin + tid);
+    }
+    __syncthreads();
+
+    // Canonical Rank-0 + Rank-1 merge on thread 0 (100% bit-identical across TP=2 ranks!).
+    if (tid == 0u) {
+      const TailFinalPayload& p0 = (rank == 0u) ? s_loc_fin : s_peer_fin;
+      const TailFinalPayload& p1 = (rank == 0u) ? s_peer_fin : s_loc_fin;
+      const float z_total = __fadd_rn(p0.z_filt, p1.z_filt);
+      const bool d_kept = (p0.draft_kept != 0u) || (p1.draft_kept != 0u);
+      const float d_w = (p0.draft_kept != 0u)
+                            ? p0.draft_w
+                            : ((p1.draft_kept != 0u) ? p1.draft_w : 0.0f);
+      float p_draft = 0.0f;
+      if (d_kept && isfinite(z_total) && z_total > 0.0f) {
+        p_draft = fminf(1.0f, d_w / z_total);
+      }
+
+      const int64_t gi0 =
+          (p0.gumbel_id == kInvalidTokenId || !isfinite(p0.gumbel_val))
+              ? kInvalidTokenId
+              : p0.gumbel_id;
+      const int64_t gi1 =
+          (p1.gumbel_id == kInvalidTokenId || !isfinite(p1.gumbel_val))
+              ? kInvalidTokenId
+              : p1.gumbel_id;
+      const float gv0 = (gi0 == kInvalidTokenId) ? neg_inf_f() : p0.gumbel_val;
+      const float gv1 = (gi1 == kInvalidTokenId) ? neg_inf_f() : p1.gumbel_val;
+      const bool r1_wins =
+          (gi1 != kInvalidTokenId) &&
+          ((gi0 == kInvalidTokenId) || (gv1 > gv0) || (gv1 == gv0 && gi1 < gi0));
+      int64_t sampled = r1_wins ? gi1 : gi0;
+
+      if (draft_id >= 0ll && d_kept && (p_draft >= 1.0f || sampled == kInvalidTokenId)) {
+        p_draft = 1.0f;
+        sampled = draft_id;
+      } else if (sampled == kInvalidTokenId) {
+        sampled = (top0_id != kInvalidTokenId && top0_id >= 0ll) ? top0_id : 0ll;
+      }
+
+      out_tail_p_draft[s_m] = p_draft;
+      out_tail_sampled[s_m] = sampled;
+    }
+    __syncthreads();
+  }
+
+  // Advance device-side monotonic epoch once all CTAs have finished.
+  const uint64_t total_epochs =
+      static_cast<uint64_t>(num_batches) * static_cast<uint64_t>(batch_rounds);
+  if (tid == 0u) {
+    const unsigned int prev = atomicAdd(cta_done_ptr, 1u);
+    if (prev == gdim - 1u) {
+      st_cg_u32(cta_done_ptr, 0u);
+      st_cg_u64(call_epoch_ptr, base_epoch + total_epochs);
+      __threadfence();
+    }
+  }
+
+#if __CUDA_ARCH__ >= 900
+  if constexpr (kUsePdl) {
+    __syncthreads();
+    asm volatile("griddepcontrol.launch_dependents;");
+  }
+#endif
+}
+
+// ============================================================================
+// Kernel 8: Fused Top-64 + Zero-Fallback Tail + Sequential MTP Rejection
 //   grid = (num_reqs,), block = 64 (2 warps = 1 lane per top-64 element).
 //   536 B SMEM, 0 local arrays, 0 spills, ~2-3 us total.
 // ============================================================================
@@ -3787,6 +5333,9 @@ __global__ __launch_bounds__(64, 8) void tp2_dist_stoch_finalize_mtp_kernel(
     const int32_t* __restrict__ row_top_k,
     const float* __restrict__ row_min_p,
     const uint8_t* __restrict__ row_meta_invalid,
+    const uint8_t* __restrict__ row_uncert,
+    const float* __restrict__ tail_p_draft,
+    const int64_t* __restrict__ tail_sampled,
     const int64_t* __restrict__ verify_draft_ids,
     const float* __restrict__ u_accept,
     const float* __restrict__ u_sample,
@@ -3810,6 +5359,7 @@ __global__ __launch_bounds__(64, 8) void tp2_dist_stoch_finalize_mtp_kernel(
     bool out_ns_is_i64,
     int32_t* __restrict__ out_certified_flag) {
   (void)state_len;
+  (void)top64_mass;
   const int64_t req = static_cast<int64_t>(blockIdx.x);
   const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
   const uint32_t lane = tid & 31u;
@@ -3869,26 +5419,11 @@ __global__ __launch_bounds__(64, 8) void tp2_dist_stoch_finalize_mtp_kernel(
         all_pure_temp || ((top_p >= 1.0f) && (top_k <= 0) && (min_p <= 0.0f));
     bool row_invalid =
         (row_meta_invalid[m] != 0u) || !isfinite(g_max) || (g_max <= -1e30f) || !isfinite(g_lse);
+    const bool use_tail = (!all_pure_temp) && (!row_invalid) && (row_uncert[m] != 0u);
     const float min_p_cutoff =
         (min_p > 0.0f && isfinite(g_max))
             ? __fadd_rn(g_max, logf(fmaxf(min_p, 1e-38f)))
             : neg_inf_f();
-
-    if (!is_pure_temp) {
-      const bool is_topk_cov = (top_k > 0) && (top_k <= 64);
-      const float val63 = top64_vals[static_cast<size_t>(m) * 64u + 63u];
-      const bool min_p_cov = (min_p > 0.0f) && isfinite(min_p_cutoff) && (val63 < min_p_cutoff);
-      // P1-12: Full-distribution top_p coverage only certifies when top_k <= 0;
-      // when top_k > 0, the full truncated top-k support must fit in <= 64 candidates.
-      const bool top_p_cov =
-          (top_k <= 0) && (min_p <= 0.0f) && (top_p < 1.0f) &&
-          isfinite(top64_mass[m]) && (top64_mass[m] >= top_p);
-      if (!(is_topk_cov || min_p_cov || top_p_cov)) {
-        if (tid == 0u) {
-          atomicExch(out_certified_flag, 0);
-        }
-      }
-    }
 
     if (s_req_rejected_flag != 0) {
       if (tid == 0u && row_invalid) {
@@ -3898,39 +5433,50 @@ __global__ __launch_bounds__(64, 8) void tp2_dist_stoch_finalize_mtp_kernel(
     }
 
     float p_draft_m = 0.0f;
-    int64_t row_sampled_m = -1ll;
+    int64_t row_sampled_m = 0ll;
 
-    if (is_pure_temp) {
+    if (row_invalid) {
+      // Degenerate row (all -inf / NaN / +inf / invalid metadata): deterministic
+      // rank-identical fallback to token 0 (p_draft = 0.0 -> never falsely accepts).
       if (tid == 0u) {
-        if (!row_invalid) {
-          const int64_t gid = gumbel_id[m];
-          if (has_drafts && k < num_drafts && draft_id >= 0ll) {
-            const float d_log = draft_logit[m];
-            const bool draft_finite = isfinite(d_log) && (d_log > -1e30f);
-            if (draft_finite) {
-              p_draft_m = expf(fminf(__fsub_rn(d_log, g_lse), 0.0f));
-            }
-            // P1-11: Accept a valid probability-one draft token directly even when
-            // excluding it from the residual leaves zero positive residual mass.
-            const bool draft_prob1 =
-                draft_finite &&
-                ((isfinite(p_draft_m) && p_draft_m >= 1.0f) || (gid == kInvalidTokenId));
-            if (draft_prob1) {
-              p_draft_m = 1.0f;
-              row_sampled_m = draft_id;
-            } else {
-              row_sampled_m = gid;
-              if (row_sampled_m == kInvalidTokenId) {
-                row_invalid = true;
-                row_sampled_m = -1ll;
-              }
-            }
+        p_draft_m = 0.0f;
+        row_sampled_m = 0ll;
+      }
+    } else if (use_tail) {
+      // Exact distributed tail result computed by tp2_dist_stoch_tail_ipc_kernel.
+      if (tid == 0u) {
+        p_draft_m = tail_p_draft[m];
+        row_sampled_m = tail_sampled[m];
+      }
+    } else if (is_pure_temp) {
+      if (tid == 0u) {
+        const int64_t gid = gumbel_id[m];
+        if (has_drafts && k < num_drafts && draft_id >= 0ll) {
+          const float d_log = draft_logit[m];
+          const bool draft_finite = isfinite(d_log) && (d_log > -1e30f);
+          if (draft_finite) {
+            p_draft_m = expf(fminf(__fsub_rn(d_log, g_lse), 0.0f));
+          }
+          // P1-11: Accept a valid probability-one draft token directly even when
+          // excluding it from the residual leaves zero positive residual mass.
+          const bool draft_prob1 =
+              draft_finite &&
+              ((isfinite(p_draft_m) && p_draft_m >= 1.0f) || (gid == kInvalidTokenId));
+          if (draft_prob1) {
+            p_draft_m = 1.0f;
+            row_sampled_m = draft_id;
           } else {
             row_sampled_m = gid;
             if (row_sampled_m == kInvalidTokenId) {
               row_invalid = true;
-              row_sampled_m = -1ll;
+              row_sampled_m = 0ll;
             }
+          }
+        } else {
+          row_sampled_m = gid;
+          if (row_sampled_m == kInvalidTokenId) {
+            row_invalid = true;
+            row_sampled_m = 0ll;
           }
         }
       }
@@ -4017,7 +5563,7 @@ __global__ __launch_bounds__(64, 8) void tp2_dist_stoch_finalize_mtp_kernel(
         if (draft_prob1) {
           row_sampled_m = draft_id;
         } else if (row_invalid) {
-          row_sampled_m = -1ll;
+          row_sampled_m = 0ll;
         } else {
           uint32_t pick_col = s_warp_u[0] + s_warp_u[1];
           uint32_t last_pos = 0u;
@@ -4031,7 +5577,7 @@ __global__ __launch_bounds__(64, 8) void tp2_dist_stoch_finalize_mtp_kernel(
           row_sampled_m = s_ids[pick_col];
           if (row_sampled_m == kInvalidTokenId) {
             row_invalid = true;
-            row_sampled_m = -1ll;
+            row_sampled_m = 0ll;
           }
         }
       }
@@ -4109,6 +5655,10 @@ struct SampleScratchView {
   int32_t* row_top_k;
   float* row_min_p;
   uint8_t* row_meta_invalid;
+  uint8_t* row_uncert;
+  int32_t* uncert_rows;
+  float* tail_p_draft;
+  int64_t* tail_sampled;
   int64_t* verify_draft_ids;
   int64_t* gumbel_seeds;
   float* u_accept;
@@ -4121,6 +5671,8 @@ struct SampleScratchView {
   int64_t* top64_ids;
   float* top64_mass;
   int32_t* certified_flag;
+  int32_t* uncert_count;
+  int32_t* tail_max_rounds;
 };
 
 static inline size_t compute_sample_scratch_bytes(int64_t M) {
@@ -4131,6 +5683,10 @@ static inline size_t compute_sample_scratch_bytes(int64_t M) {
   off += align_up_16(m * sizeof(int32_t));        // row_top_k
   off += align_up_16(m * sizeof(float));          // row_min_p
   off += align_up_16(m * sizeof(uint8_t));        // row_meta_invalid
+  off += align_up_16(m * sizeof(uint8_t));        // row_uncert
+  off += align_up_16(m * sizeof(int32_t));        // uncert_rows
+  off += align_up_16(m * sizeof(float));          // tail_p_draft
+  off += align_up_16(m * sizeof(int64_t));        // tail_sampled
   off += align_up_16(m * sizeof(int64_t));        // verify_draft_ids
   off += align_up_16(m * sizeof(int64_t));        // gumbel_seeds
   off += align_up_16(m * sizeof(float));          // u_accept
@@ -4143,6 +5699,8 @@ static inline size_t compute_sample_scratch_bytes(int64_t M) {
   off += align_up_16(m * 64u * sizeof(int64_t));  // top64_ids
   off += align_up_16(m * sizeof(float));          // top64_mass
   off += align_up_16(sizeof(int32_t));            // certified_flag
+  off += align_up_16(sizeof(int32_t));            // uncert_count
+  off += align_up_16(sizeof(int32_t));            // tail_max_rounds
   return off;
 }
 
@@ -4160,6 +5718,10 @@ static inline SampleScratchView make_sample_scratch_view(uint8_t* base, int64_t 
   v.row_top_k = reinterpret_cast<int32_t*>(alloc(m * sizeof(int32_t)));
   v.row_min_p = reinterpret_cast<float*>(alloc(m * sizeof(float)));
   v.row_meta_invalid = reinterpret_cast<uint8_t*>(alloc(m * sizeof(uint8_t)));
+  v.row_uncert = reinterpret_cast<uint8_t*>(alloc(m * sizeof(uint8_t)));
+  v.uncert_rows = reinterpret_cast<int32_t*>(alloc(m * sizeof(int32_t)));
+  v.tail_p_draft = reinterpret_cast<float*>(alloc(m * sizeof(float)));
+  v.tail_sampled = reinterpret_cast<int64_t*>(alloc(m * sizeof(int64_t)));
   v.verify_draft_ids = reinterpret_cast<int64_t*>(alloc(m * sizeof(int64_t)));
   v.gumbel_seeds = reinterpret_cast<int64_t*>(alloc(m * sizeof(int64_t)));
   v.u_accept = reinterpret_cast<float*>(alloc(m * sizeof(float)));
@@ -4172,6 +5734,8 @@ static inline SampleScratchView make_sample_scratch_view(uint8_t* base, int64_t 
   v.top64_ids = reinterpret_cast<int64_t*>(alloc(m * 64u * sizeof(int64_t)));
   v.top64_mass = reinterpret_cast<float*>(alloc(m * sizeof(float)));
   v.certified_flag = reinterpret_cast<int32_t*>(alloc(sizeof(int32_t)));
+  v.uncert_count = reinterpret_cast<int32_t*>(alloc(sizeof(int32_t)));
+  v.tail_max_rounds = reinterpret_cast<int32_t*>(alloc(sizeof(int32_t)));
   return v;
 }
 
@@ -4498,8 +6062,7 @@ class PcieTp2Workspace {
       TORCH_CHECK(false, "cudaIpcGetMemHandle failed: ", cudaGetErrorString(err));
     }
 
-    // Allocate raw cudaMalloc scratch for fused dist_stochastic_mtp_sample (M <= 256)
-    // plus a 4-byte pinned host flag for the optional non-CPU-certified D2H check.
+    // Allocate raw cudaMalloc scratch for fused dist_stochastic_mtp_sample (M <= 256).
     // Raw cudaMalloc (never CuMemAllocator) keeps this 100% Level-2 sleep & CUDA-graph safe.
     sample_scratch_bytes_ = compute_sample_scratch_bytes(kMaxSampleScratchM);
     void* scratch_raw = nullptr;
@@ -4510,18 +6073,6 @@ class PcieTp2Workspace {
       TORCH_CHECK(false, "cudaMalloc sample_scratch failed: ", cudaGetErrorString(err));
     }
     sample_scratch_ = static_cast<uint8_t*>(scratch_raw);
-
-    void* hflag_raw = nullptr;
-    err = cudaMallocHost(&hflag_raw, sizeof(int32_t));
-    if (err != cudaSuccess) {
-      cudaFree(sample_scratch_);
-      sample_scratch_ = nullptr;
-      cudaFree(local_slab_);
-      local_slab_ = nullptr;
-      TORCH_CHECK(false, "cudaMallocHost certified_flag failed: ", cudaGetErrorString(err));
-    }
-    h_certified_flag_ = static_cast<int32_t*>(hflag_raw);
-    *h_certified_flag_ = 1;
   }
 
   ~PcieTp2Workspace() {
@@ -4614,6 +6165,7 @@ class PcieTp2Workspace {
   int64_t slot_bytes() const { return static_cast<int64_t>(slot_bytes_); }
   int64_t total_slab_bytes() const { return static_cast<int64_t>(total_slab_bytes_); }
   bool is_connected() const { return local_slab_ != nullptr && peer_slab_ != nullptr; }
+  bool has_zero_fallback_top_p() const { return true; }
   int64_t local_slab_ptr() const { return reinterpret_cast<int64_t>(local_slab_); }
   int64_t peer_slab_ptr() const { return reinterpret_cast<int64_t>(peer_slab_); }
 
@@ -5085,6 +6637,179 @@ class PcieTp2Workspace {
     return out_full;
   }
 
+  // ---- Collective 2b-ii: TP=2 Fast PCIe IPC int32 Row AllGather ----
+  //   Rank 0 supplies local_rows [n0, K], Rank 1 supplies local_rows [n1, K],
+  //   both receive contiguous out_rows [n0 + n1, K] (K % 4 == 0, int32).
+  //   1-shot push+pull for small/decode (<= slot_bytes), 4-subslot chunk-pipelined
+  //   over the existing IPC slab for large/prefill (> slot_bytes, 0 extra VRAM).
+  torch::Tensor all_gather_i32(
+      const torch::Tensor& local_rows,
+      torch::Tensor& out_rows,
+      int64_t n0,
+      int64_t n1,
+      int blocks = 0,
+      int threads = 256,
+      bool enable_pdl = false) {
+    check_ready();
+    TORCH_CHECK(
+        local_rows.is_cuda() && out_rows.is_cuda(),
+        "all_gather_i32: local_rows and out_rows must be CUDA tensors");
+    TORCH_CHECK(
+        local_rows.get_device() == device_ && out_rows.get_device() == device_,
+        "all_gather_i32: local_rows and out_rows must live on workspace device ", device_);
+    TORCH_CHECK(
+        local_rows.scalar_type() == torch::kInt32 && out_rows.scalar_type() == torch::kInt32,
+        "all_gather_i32 requires int32 tensors");
+    TORCH_CHECK(
+        local_rows.is_contiguous() && out_rows.is_contiguous(),
+        "all_gather_i32 requires contiguous tensors");
+    TORCH_CHECK(
+        local_rows.dim() == 2 && out_rows.dim() == 2,
+        "all_gather_i32 requires 2D tensors [n_local, K] and [n0+n1, K]");
+    TORCH_CHECK(n0 >= 0 && n1 >= 0, "all_gather_i32: n0 and n1 must be non-negative");
+
+    const int64_t my_rows = (rank_ == 0) ? n0 : n1;
+    const int64_t peer_rows = (rank_ == 0) ? n1 : n0;
+    const int64_t K = out_rows.size(1);
+    TORCH_CHECK(
+        local_rows.size(0) == my_rows && local_rows.size(1) == K,
+        "all_gather_i32: local_rows shape mismatch: expected [", my_rows, ", ", K,
+        "], got [", local_rows.size(0), ", ", local_rows.size(1), "]");
+    TORCH_CHECK(
+        out_rows.size(0) == n0 + n1,
+        "all_gather_i32: out_rows.size(0) mismatch: expected ", n0 + n1,
+        ", got ", out_rows.size(0));
+    TORCH_CHECK(
+        (K % 4) == 0,
+        "all_gather_i32 requires K divisible by 4 (16-byte rows), got K=", K);
+
+    // Symmetric early return so both ranks skip together.
+    if ((n0 == 0 && n1 == 0) || K == 0) {
+      return out_rows;
+    }
+
+    const int64_t row_bytes = K * 4;
+    const int64_t row_packs = K / 4;
+    const int64_t own_out_row = (rank_ == 0) ? 0 : n0;
+    const int64_t peer_out_row = (rank_ == 0) ? n0 : 0;
+
+    TORCH_CHECK(
+        (reinterpret_cast<uintptr_t>(out_rows.data_ptr()) & 15u) == 0u,
+        "all_gather_i32: out_rows pointer must be 16-byte aligned");
+
+    bool skip_local_copy = false;
+    if (my_rows > 0) {
+      TORCH_CHECK(
+          (reinterpret_cast<uintptr_t>(local_rows.data_ptr()) & 15u) == 0u,
+          "all_gather_i32: local_rows pointer must be 16-byte aligned");
+      const uintptr_t inp_start = reinterpret_cast<uintptr_t>(local_rows.data_ptr());
+      const size_t inp_bytes = static_cast<size_t>(my_rows) * static_cast<size_t>(row_bytes);
+      const uintptr_t out_base = reinterpret_cast<uintptr_t>(out_rows.data_ptr());
+      const uintptr_t own_start =
+          out_base + static_cast<size_t>(own_out_row) * static_cast<size_t>(row_bytes);
+      const uintptr_t peer_start =
+          out_base + static_cast<size_t>(peer_out_row) * static_cast<size_t>(row_bytes);
+      const size_t peer_bytes = static_cast<size_t>(peer_rows) * static_cast<size_t>(row_bytes);
+      if (peer_bytes > 0) {
+        const bool overlaps_peer =
+            (inp_start < peer_start) ? ((peer_start - inp_start) < inp_bytes)
+                                     : ((inp_start - peer_start) < peer_bytes);
+        TORCH_CHECK(
+            !overlaps_peer,
+            "all_gather_i32: local_rows must not overlap peer slice of out_rows");
+      }
+      if (inp_start == own_start) {
+        skip_local_copy = true;
+      } else {
+        const bool overlaps_own =
+            (inp_start < own_start) ? ((own_start - inp_start) < inp_bytes)
+                                    : ((inp_start - own_start) < inp_bytes);
+        TORCH_CHECK(
+            !overlaps_own,
+            "all_gather_i32: local_rows partially overlaps own slice of out_rows");
+      }
+    }
+
+    threads = validate_threads(threads);
+    const int64_t max_rows = std::max(n0, n1);
+    const int64_t max_packs = max_rows * row_packs;
+    const int64_t max_bytes = max_rows * row_bytes;
+    TORCH_CHECK(max_packs <= 0x7fffffffll, "all_gather_i32 payload exceeds 32 GiB pack limit");
+
+    // Derive gdim, use_pipelined, num_chunks, lane_packs ONLY from symmetric max(n0, n1)
+    // so both ranks launch identical grids & epochs even when n0 != n1 or one side is 0!
+    const int gdim = choose_blocks(max_bytes, max_packs, blocks);
+    const int64_t slot_packs = static_cast<int64_t>(slot_stride_packs_);
+    const int64_t max_lane_packs_full = slot_packs / gdim;
+    TORCH_CHECK(max_lane_packs_full >= 1, "slot_bytes too small for blocks=", gdim);
+
+    const int64_t max_chunk_packs_full = max_lane_packs_full * gdim;
+    const int64_t half_packs = slot_packs / 2;
+    const int64_t max_lane_packs_half = half_packs / gdim;
+    const bool use_pipelined =
+        (max_packs > max_chunk_packs_full) && (max_lane_packs_half >= 1);
+
+    int num_chunks = 1;
+    uint32_t lane_packs = 0u;
+    if (use_pipelined) {
+      const int64_t max_chunk_packs = max_lane_packs_half * gdim;
+      const int64_t raw_chunks = (max_packs + max_chunk_packs - 1) / max_chunk_packs;
+      num_chunks = static_cast<int>(std::max<int64_t>(4, ((raw_chunks + 1) / 2) * 2));
+      const int64_t denom = static_cast<int64_t>(num_chunks) * gdim;
+      lane_packs = static_cast<uint32_t>((max_packs + denom - 1) / denom);
+    } else {
+      num_chunks = static_cast<int>(
+          (max_packs + max_chunk_packs_full - 1) / max_chunk_packs_full);
+      const int64_t denom = static_cast<int64_t>(num_chunks) * gdim;
+      lane_packs = static_cast<uint32_t>((max_packs + denom - 1) / denom);
+    }
+
+    const int64_t send_packs = my_rows * row_packs;
+    const int64_t recv_packs = peer_rows * row_packs;
+    const int64_t own_out_base = own_out_row * row_packs;
+    const int64_t peer_out_base = peer_out_row * row_packs;
+    TORCH_CHECK(
+        own_out_base <= 0x7fffffffll && peer_out_base <= 0x7fffffffll,
+        "all_gather_i32 pack offset exceeds uint32 range");
+
+    const c10::cuda::CUDAGuard device_guard(device_);
+    const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device_).stream();
+    uint4* out_u4 = reinterpret_cast<uint4*>(out_rows.data_ptr());
+    const uint4* inp_u4 =
+        (my_rows > 0) ? reinterpret_cast<const uint4*>(local_rows.data_ptr()) : out_u4;
+
+    if (use_pipelined) {
+      if (enable_pdl) {
+        launch_ag_i32<true, true>(
+            gdim, threads, stream, inp_u4, out_u4,
+            static_cast<uint32_t>(send_packs), static_cast<uint32_t>(recv_packs),
+            static_cast<uint32_t>(own_out_base), static_cast<uint32_t>(peer_out_base),
+            lane_packs, num_chunks, skip_local_copy);
+      } else {
+        launch_ag_i32<true, false>(
+            gdim, threads, stream, inp_u4, out_u4,
+            static_cast<uint32_t>(send_packs), static_cast<uint32_t>(recv_packs),
+            static_cast<uint32_t>(own_out_base), static_cast<uint32_t>(peer_out_base),
+            lane_packs, num_chunks, skip_local_copy);
+      }
+    } else {
+      if (enable_pdl) {
+        launch_ag_i32<false, true>(
+            gdim, threads, stream, inp_u4, out_u4,
+            static_cast<uint32_t>(send_packs), static_cast<uint32_t>(recv_packs),
+            static_cast<uint32_t>(own_out_base), static_cast<uint32_t>(peer_out_base),
+            lane_packs, num_chunks, skip_local_copy);
+      } else {
+        launch_ag_i32<false, false>(
+            gdim, threads, stream, inp_u4, out_u4,
+            static_cast<uint32_t>(send_packs), static_cast<uint32_t>(recv_packs),
+            static_cast<uint32_t>(own_out_base), static_cast<uint32_t>(peer_out_base),
+            lane_packs, num_chunks, skip_local_copy);
+      }
+    }
+    return out_rows;
+  }
+
   // ---- Collective 2c: 100%-Exact Distributed Top-64 + Gumbel-Max + LSE + Draft ----
   //   Supports native BF16 (128-bit uint4 = 8 BF16s/load, 0 FP32 cast/alloc) and FP32.
   void dist_stochastic_top64_exchange(
@@ -5212,13 +6937,11 @@ class PcieTp2Workspace {
         stream);
   }
 
-  // ---- Collective 2d: Fully Fused Zero-Python-Dispatch Stochastic + MTP Rejection ----
-  //   Replaces ~95 eager Python/PyTorch ops + 32 MiB FP32 alloc/cast with 3 logical
-  //   C++ kernel stages (+ optional 1-launch min_tokens mask):
-  //   - During CUDA graph capture/replay: 0 D2H syncs (requires all_cpu_certified == true;
-  //     runtime invalid rows safely write -1 without OOB).
-  //   - Outside CUDA graph capture (eager): always reads back the 4-byte certified_flag so
-  //     runtime invalid rows (NaN, all -inf, OOB metadata) fail closed and fall back to PyTorch.
+  // ---- Collective 2d: Zero-Fallback Zero-D2H-Sync Stochastic + MTP Rejection ----
+  //   Handles ALL valid (T > 0, top_p in (0, 1], top_k >= 0, min_p in [0, 1]) on GPU
+  //   with ZERO D2H syncs and ZERO full-vocab all-to-all fallback (100% CUDA-graph
+  //   capture & replay safe!). When all_unseeded == true, NEVER reads ss_seeds and
+  //   derives TP-identical rng_seed = (step_counter << 16) ^ req_idx on both ranks.
   bool dist_stochastic_mtp_sample(
       torch::Tensor& local_logits,
       const torch::Tensor& cu_num_logits,
@@ -5229,7 +6952,7 @@ class PcieTp2Workspace {
       const torch::Tensor& ss_top_p,
       const torch::Tensor& ss_top_k,
       const torch::Tensor& ss_min_p,
-      const torch::Tensor& ss_seeds,
+      const c10::optional<torch::Tensor>& ss_seeds,
       const c10::optional<torch::Tensor>& lbs_min_lens,
       const c10::optional<torch::Tensor>& lbs_num_stops,
       const c10::optional<torch::Tensor>& lbs_stop_ids,
@@ -5246,12 +6969,14 @@ class PcieTp2Workspace {
       bool all_cpu_certified,
       torch::Tensor& out_sampled_token_ids,
       torch::Tensor& out_num_sampled_raw,
-      bool enable_pdl = false) {
+      bool enable_pdl = false,
+      bool all_unseeded = false) {
     check_ready();
+    (void)all_cpu_certified;
     TORCH_CHECK(
         local_logits.is_cuda() && cu_num_logits.is_cuda() && expanded_idx.is_cuda() &&
             positions.is_cuda() && ss_temp.is_cuda() && ss_top_p.is_cuda() &&
-            ss_top_k.is_cuda() && ss_min_p.is_cuda() && ss_seeds.is_cuda() &&
+            ss_top_k.is_cuda() && ss_min_p.is_cuda() &&
             out_sampled_token_ids.is_cuda() && out_num_sampled_raw.is_cuda(),
         "All tensors for dist_stochastic_mtp_sample must be CUDA tensors");
     TORCH_CHECK(
@@ -5259,7 +6984,6 @@ class PcieTp2Workspace {
             expanded_idx.get_device() == device_ && positions.get_device() == device_ &&
             ss_temp.get_device() == device_ && ss_top_p.get_device() == device_ &&
             ss_top_k.get_device() == device_ && ss_min_p.get_device() == device_ &&
-            ss_seeds.get_device() == device_ &&
             out_sampled_token_ids.get_device() == device_ &&
             out_num_sampled_raw.get_device() == device_,
         "All tensors for dist_stochastic_mtp_sample must live on workspace device ", device_);
@@ -5274,7 +6998,7 @@ class PcieTp2Workspace {
         cu_num_logits.is_contiguous() && expanded_idx.is_contiguous() &&
             positions.is_contiguous() && ss_temp.is_contiguous() &&
             ss_top_p.is_contiguous() && ss_top_k.is_contiguous() &&
-            ss_min_p.is_contiguous() && ss_seeds.is_contiguous() &&
+            ss_min_p.is_contiguous() &&
             out_sampled_token_ids.is_contiguous() && out_num_sampled_raw.is_contiguous(),
         "All tensors for dist_stochastic_mtp_sample must be contiguous");
     TORCH_CHECK(
@@ -5291,8 +7015,7 @@ class PcieTp2Workspace {
     TORCH_CHECK(
         ss_temp.scalar_type() == torch::kFloat32 && ss_top_p.scalar_type() == torch::kFloat32 &&
             ss_top_k.scalar_type() == torch::kInt32 &&
-            ss_min_p.scalar_type() == torch::kFloat32 &&
-            (ss_seeds.scalar_type() == torch::kInt64 || ss_seeds.scalar_type() == torch::kInt32),
+            ss_min_p.scalar_type() == torch::kFloat32,
         "SamplingStates dtypes mismatch");
     TORCH_CHECK(
         out_sampled_token_ids.scalar_type() == torch::kInt32 ||
@@ -5302,6 +7025,23 @@ class PcieTp2Workspace {
         out_num_sampled_raw.scalar_type() == torch::kInt32 ||
             out_num_sampled_raw.scalar_type() == torch::kInt64,
         "out_num_sampled_raw must be int32 or int64");
+
+    const void* seeds_ptr = nullptr;
+    bool seeds_is_i64 = true;
+    int64_t state_len = ss_temp.numel();
+    if (!all_unseeded) {
+      TORCH_CHECK(ss_seeds.has_value(), "ss_seeds required when all_unseeded=False");
+      const torch::Tensor& sd = *ss_seeds;
+      TORCH_CHECK(
+          sd.is_cuda() && sd.get_device() == device_ && sd.is_contiguous(),
+          "ss_seeds must be a contiguous CUDA tensor on workspace device ", device_);
+      TORCH_CHECK(
+          sd.scalar_type() == torch::kInt64 || sd.scalar_type() == torch::kInt32,
+          "ss_seeds must be int64 or int32");
+      seeds_ptr = sd.data_ptr();
+      seeds_is_i64 = (sd.scalar_type() == torch::kInt64);
+      state_len = std::min<int64_t>(state_len, sd.numel());
+    }
 
     const int64_t M = local_logits.size(0);
     const int64_t v_local = local_logits.size(1);
@@ -5342,20 +7082,6 @@ class PcieTp2Workspace {
     const c10::cuda::CUDAGuard device_guard(device_);
     const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device_).stream();
 
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_status);
-    TORCH_CHECK(
-        cap_err == cudaSuccess,
-        "dist_stochastic_mtp_sample cudaStreamIsCapturing failed: ",
-        cudaGetErrorString(cap_err));
-    // Reject uncertified D2H-sync path during CUDA graph capture before launching IPC kernels.
-    if (!all_cpu_certified) {
-      TORCH_CHECK(
-          cap_status == cudaStreamCaptureStatusNone,
-          "dist_stochastic_mtp_sample uncertified D2H sync cannot run during CUDA graph capture");
-    }
-
-    int64_t state_len = std::min<int64_t>(ss_temp.numel(), ss_seeds.numel());
     if (!all_pure_temp) {
       state_len = std::min<int64_t>(
           state_len,
@@ -5395,7 +7121,6 @@ class PcieTp2Workspace {
     const bool cu_is_i64 = (cu_num_logits.scalar_type() == torch::kInt64);
     const bool exp_idx_is_i64 = (expanded_idx.scalar_type() == torch::kInt64);
     const bool pos_is_i64 = (positions.scalar_type() == torch::kInt64);
-    const bool seeds_is_i64 = (ss_seeds.scalar_type() == torch::kInt64);
     const bool out_tok_is_i64 = (out_sampled_token_ids.scalar_type() == torch::kInt64);
     const bool out_ns_is_i64 = (out_num_sampled_raw.scalar_type() == torch::kInt64);
 
@@ -5414,7 +7139,7 @@ class PcieTp2Workspace {
         ss_top_p.data_ptr<float>(),
         ss_top_k.data_ptr<int32_t>(),
         ss_min_p.data_ptr<float>(),
-        ss_seeds.data_ptr(),
+        seeds_ptr,
         seeds_is_i64,
         num_reqs,
         M,
@@ -5422,6 +7147,7 @@ class PcieTp2Workspace {
         step_counter,
         vocab_size,
         all_pure_temp,
+        all_unseeded,
         sc.row_temp,
         sc.row_top_p,
         sc.row_top_k,
@@ -5458,7 +7184,64 @@ class PcieTp2Workspace {
         enable_pdl,
         stream);
 
-    // Launch 3: Fused 64-thread top-64 certificate + filter + sequential MTP rejection.
+    // Launch 2b + 2c: Zero-fallback exact distributed tail top_p / min_p / top_k.
+    // Skipped completely when all_pure_temp == true; otherwise classifies on GPU and
+    // exits in ~1.5 us with 0 PCIe traffic when uncert_count == 0 (ZERO D2H syncs!).
+    if (!all_pure_temp) {
+      tp2_dist_stoch_classify_tail_kernel<<<1u, 256u, 0, stream>>>(
+          sc.row_top_p,
+          sc.row_top_k,
+          sc.row_min_p,
+          sc.row_meta_invalid,
+          sc.global_lse,
+          sc.global_max,
+          sc.top64_vals,
+          sc.top64_mass,
+          M,
+          sc.row_uncert,
+          sc.uncert_rows,
+          sc.uncert_count,
+          sc.tail_max_rounds);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+      const int max_tail_ctas_by_slot =
+          static_cast<int>(slot_bytes_ / kTailHistPayloadBytes);
+      TORCH_CHECK(
+          max_tail_ctas_by_slot >= 1,
+          "slot_bytes=", slot_bytes_, " too small for distributed tail histogram");
+      const int gdim_tail = static_cast<int>(std::min<int64_t>(
+          M, std::min<int64_t>(kMaxCTAs, max_tail_ctas_by_slot)));
+      const int64_t valid_cols =
+          std::max<int64_t>(0, std::min<int64_t>(v_local, vocab_end - vocab_start));
+
+      if (is_bf16) {
+        if (enable_pdl) {
+          launch_dist_stoch_tail<__nv_bfloat16, true>(
+              gdim_tail, stream, reinterpret_cast<const __nv_bfloat16*>(local_logits.data_ptr()),
+              sc, v_local, valid_cols, vocab_start, static_cast<float>(scale),
+              static_cast<float>(soft_cap));
+        } else {
+          launch_dist_stoch_tail<__nv_bfloat16, false>(
+              gdim_tail, stream, reinterpret_cast<const __nv_bfloat16*>(local_logits.data_ptr()),
+              sc, v_local, valid_cols, vocab_start, static_cast<float>(scale),
+              static_cast<float>(soft_cap));
+        }
+      } else {
+        if (enable_pdl) {
+          launch_dist_stoch_tail<float, true>(
+              gdim_tail, stream, local_logits.data_ptr<float>(),
+              sc, v_local, valid_cols, vocab_start, static_cast<float>(scale),
+              static_cast<float>(soft_cap));
+        } else {
+          launch_dist_stoch_tail<float, false>(
+              gdim_tail, stream, local_logits.data_ptr<float>(),
+              sc, v_local, valid_cols, vocab_start, static_cast<float>(scale),
+              static_cast<float>(soft_cap));
+        }
+      }
+    }
+
+    // Launch 3: Fused 64-thread top-64 / tail merge + sequential MTP rejection.
     tp2_dist_stoch_finalize_mtp_kernel<<<static_cast<unsigned int>(num_reqs), 64u, 0, stream>>>(
         cu_num_logits.data_ptr(),
         cu_is_i64,
@@ -5466,6 +7249,9 @@ class PcieTp2Workspace {
         sc.row_top_k,
         sc.row_min_p,
         sc.row_meta_invalid,
+        sc.row_uncert,
+        sc.tail_p_draft,
+        sc.tail_sampled,
         sc.verify_draft_ids,
         sc.u_accept,
         sc.u_sample,
@@ -5490,29 +7276,8 @@ class PcieTp2Workspace {
         sc.certified_flag);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-    // During CUDA graph capture, stream sync is forbidden; only all_cpu_certified reaches here.
-    if (cap_status != cudaStreamCaptureStatusNone) {
-      return true;
-    }
-
-    // Outside graph capture, ALWAYS read back certified_flag so runtime invalid rows
-    // (all -inf, NaN/+inf, OOB metadata) can NEVER be masked by all_cpu_certified.
-    cudaError_t err = cudaMemcpyAsync(
-        h_certified_flag_,
-        sc.certified_flag,
-        sizeof(int32_t),
-        cudaMemcpyDeviceToHost,
-        stream);
-    TORCH_CHECK(
-        err == cudaSuccess,
-        "dist_stochastic_mtp_sample D2H certified_flag copy failed: ",
-        cudaGetErrorString(err));
-    err = cudaStreamSynchronize(stream);
-    TORCH_CHECK(
-        err == cudaSuccess,
-        "dist_stochastic_mtp_sample stream sync failed: ",
-        cudaGetErrorString(err));
-    return (*h_certified_flag_ != 0);
+    // Zero D2H syncs: 100% asynchronous & CUDA-graph capture/replay safe!
+    return true;
   }
 
   // ---- Collective 3a: 1-CTA Fast Scalar Pair Exchange ----
@@ -5901,6 +7666,91 @@ class PcieTp2Workspace {
         static_cast<uint32_t>(rank_));
   }
 
+  template <bool kPipe, bool kPdl>
+  void launch_ag_i32(
+      int gdim,
+      int threads,
+      cudaStream_t stream,
+      const uint4* inp_u4,
+      uint4* out_u4,
+      uint32_t send_packs,
+      uint32_t recv_packs,
+      uint32_t own_out_base,
+      uint32_t peer_out_base,
+      uint32_t lane_packs,
+      int num_chunks,
+      bool skip_local_copy) {
+    launch_maybe_pdl(
+        tp2_all_gather_i32_u4_kernel<kPipe, kPdl>,
+        gdim,
+        threads,
+        stream,
+        kPdl,
+        inp_u4,
+        out_u4,
+        local_slot0(),
+        peer_slot0(),
+        local_flags(),
+        peer_flags(),
+        local_call_epoch(),
+        local_cta_done(),
+        slot_stride_packs_,
+        send_packs,
+        recv_packs,
+        own_out_base,
+        peer_out_base,
+        lane_packs,
+        num_chunks,
+        skip_local_copy);
+  }
+
+  template <typename LogitT, bool kPdl>
+  void launch_dist_stoch_tail(
+      int gdim,
+      cudaStream_t stream,
+      const LogitT* logits_ptr,
+      const SampleScratchView& sc,
+      int64_t v_local,
+      int64_t valid_cols,
+      int64_t vocab_start,
+      float scale,
+      float soft_cap) {
+    launch_maybe_pdl(
+        tp2_dist_stoch_tail_ipc_kernel<LogitT, kPdl>,
+        gdim,
+        256,
+        stream,
+        kPdl,
+        logits_ptr,
+        sc.row_temp,
+        sc.row_top_p,
+        sc.row_top_k,
+        sc.row_min_p,
+        sc.verify_draft_ids,
+        sc.gumbel_seeds,
+        sc.global_max,
+        sc.top64_ids,
+        sc.row_uncert,
+        sc.uncert_rows,
+        sc.uncert_count,
+        sc.tail_max_rounds,
+        local_slot0(),
+        peer_slot0(),
+        local_flags(),
+        peer_flags(),
+        local_call_epoch(),
+        local_cta_done(),
+        slot_stride_packs_,
+        v_local,
+        valid_cols,
+        vocab_start,
+        scale,
+        soft_cap,
+        static_cast<uint32_t>(rank_),
+        sc.tail_p_draft,
+        sc.tail_sampled);
+  }
+
   void launch_dist_top64_exchange_raw(
       const void* logits_ptr,
       bool is_bf16,
@@ -6041,8 +7891,7 @@ class PcieTp2Workspace {
   }
 
   void close_noexcept() {
-    if (local_slab_ == nullptr && peer_slab_ == nullptr && sample_scratch_ == nullptr &&
-        h_certified_flag_ == nullptr) {
+    if (local_slab_ == nullptr && peer_slab_ == nullptr && sample_scratch_ == nullptr) {
       return;
     }
     int prev_dev = -1;
@@ -6058,10 +7907,6 @@ class PcieTp2Workspace {
       cudaFree(sample_scratch_);
       sample_scratch_ = nullptr;
       sample_scratch_bytes_ = 0;
-    }
-    if (h_certified_flag_ != nullptr) {
-      cudaFreeHost(h_certified_flag_);
-      h_certified_flag_ = nullptr;
     }
     if (local_slab_ != nullptr) {
       cudaFree(local_slab_);
@@ -6115,7 +7960,6 @@ class PcieTp2Workspace {
   uint8_t* peer_slab_ = nullptr;
   uint8_t* sample_scratch_ = nullptr;
   size_t sample_scratch_bytes_ = 0;
-  int32_t* h_certified_flag_ = nullptr;
   cudaIpcMemHandle_t local_handle_{};
 };
 
@@ -6163,6 +8007,18 @@ static torch::Tensor tp2_all_to_all_vocab_shards(
     bool enable_pdl = false) {
   return ws.all_to_all_vocab_shards(
       logits_shard, send_n0, send_n1, out_full, blocks, threads, enable_pdl);
+}
+
+static torch::Tensor tp2_all_gather_i32(
+    PcieTp2Workspace& ws,
+    const torch::Tensor& local_rows,
+    torch::Tensor& out_rows,
+    int64_t n0,
+    int64_t n1,
+    int blocks = 0,
+    int threads = 256,
+    bool enable_pdl = false) {
+  return ws.all_gather_i32(local_rows, out_rows, n0, n1, blocks, threads, enable_pdl);
 }
 
 static void tp2_dist_stochastic_top64_exchange(
@@ -6213,7 +8069,7 @@ static bool tp2_dist_stochastic_mtp_sample(
     const torch::Tensor& ss_top_p,
     const torch::Tensor& ss_top_k,
     const torch::Tensor& ss_min_p,
-    const torch::Tensor& ss_seeds,
+    const c10::optional<torch::Tensor>& ss_seeds,
     const c10::optional<torch::Tensor>& lbs_min_lens,
     const c10::optional<torch::Tensor>& lbs_num_stops,
     const c10::optional<torch::Tensor>& lbs_stop_ids,
@@ -6230,7 +8086,8 @@ static bool tp2_dist_stochastic_mtp_sample(
     bool all_cpu_certified,
     torch::Tensor& out_sampled_token_ids,
     torch::Tensor& out_num_sampled_raw,
-    bool enable_pdl = false) {
+    bool enable_pdl = false,
+    bool all_unseeded = false) {
   return ws.dist_stochastic_mtp_sample(
       local_logits,
       cu_num_logits,
@@ -6258,7 +8115,8 @@ static bool tp2_dist_stochastic_mtp_sample(
       all_cpu_certified,
       out_sampled_token_ids,
       out_num_sampled_raw,
-      enable_pdl);
+      enable_pdl,
+      all_unseeded);
 }
 
 static void tp2_exchange_pairs_f32_i64(
@@ -6291,6 +8149,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       &flan_pcie_tp2::enable_peer_access,
       "Idempotently enable CUDA P2P access from current device to peer_device",
       py::arg("peer_device"));
+
+  m.def(
+      "has_zero_fallback_top_p",
+      []() { return true; },
+      "Returns True when zero-fallback exact distributed top_p/min_p/top_k is compiled in");
 
   m.def(
       "resolve_ar_blocks",
@@ -6344,6 +8207,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_property_readonly("slot_bytes", &flan_pcie_tp2::PcieTp2Workspace::slot_bytes)
       .def_property_readonly("total_slab_bytes", &flan_pcie_tp2::PcieTp2Workspace::total_slab_bytes)
       .def_property_readonly("is_connected", &flan_pcie_tp2::PcieTp2Workspace::is_connected)
+      .def("has_zero_fallback_top_p", &flan_pcie_tp2::PcieTp2Workspace::has_zero_fallback_top_p)
       .def_property_readonly("local_slab_ptr", &flan_pcie_tp2::PcieTp2Workspace::local_slab_ptr)
       .def_property_readonly("peer_slab_ptr", &flan_pcie_tp2::PcieTp2Workspace::peer_slab_ptr)
       .def(
@@ -6388,6 +8252,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("send_n0"),
           py::arg("send_n1"),
           py::arg("out_full"),
+          py::arg("blocks") = 0,
+          py::arg("threads") = 256,
+          py::arg("enable_pdl") = false)
+      .def(
+          "all_gather_i32",
+          &flan_pcie_tp2::PcieTp2Workspace::all_gather_i32,
+          py::arg("local_rows"),
+          py::arg("out_rows"),
+          py::arg("n0"),
+          py::arg("n1"),
           py::arg("blocks") = 0,
           py::arg("threads") = 256,
           py::arg("enable_pdl") = false)
@@ -6439,7 +8313,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("all_cpu_certified"),
           py::arg("out_sampled_token_ids"),
           py::arg("out_num_sampled_raw"),
-          py::arg("enable_pdl") = false)
+          py::arg("enable_pdl") = false,
+          py::arg("all_unseeded") = false)
       .def(
           "exchange_pairs_f32_i64",
           &flan_pcie_tp2::PcieTp2Workspace::exchange_pairs_f32_i64,
@@ -6519,6 +8394,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("threads") = 256,
       py::arg("enable_pdl") = false);
   m.def(
+      "tp2_all_gather_i32",
+      &flan_pcie_tp2::tp2_all_gather_i32,
+      py::arg("ws"),
+      py::arg("local_rows"),
+      py::arg("out_rows"),
+      py::arg("n0"),
+      py::arg("n1"),
+      py::arg("blocks") = 0,
+      py::arg("threads") = 256,
+      py::arg("enable_pdl") = false);
+  m.def(
       "tp2_dist_stochastic_top64_exchange",
       &flan_pcie_tp2::tp2_dist_stochastic_top64_exchange,
       py::arg("ws"),
@@ -6568,7 +8454,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("all_cpu_certified"),
       py::arg("out_sampled_token_ids"),
       py::arg("out_num_sampled_raw"),
-      py::arg("enable_pdl") = false);
+      py::arg("enable_pdl") = false,
+      py::arg("all_unseeded") = false);
   m.def(
       "tp2_exchange_pairs_f32_i64",
       &flan_pcie_tp2::tp2_exchange_pairs_f32_i64,

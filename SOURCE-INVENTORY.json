@@ -38,6 +38,10 @@
       "spdx": "Apache-2.0"
     },
     {
+      "path": "docker/csrc/gdp_prefill_sm120.cu",
+      "spdx": "MIT"
+    },
+    {
       "path": "docker/csrc/mxfp8_smallm_sm120.cu",
       "spdx": "Apache-2.0"
     },
@@ -87,6 +91,10 @@
     },
     {
       "path": "docker/patches/patch-waveb7.py",
+      "spdx": "MIT"
+    },
+    {
+      "path": "docker/patches/patch-waveb8.py",
       "spdx": "MIT"
     }
   ],

@@ -348,10 +348,87 @@ for p in touched:
 PY
 RUN rm -rf /tmp/b_* /tmp/docker-src
 
-RUN python3 -c "import importlib.metadata as m, torch, vllm; import vllm.models.mistral.mistral_large5.nvidia.flan_ml5_1m as ml5; print('vllm', m.version('vllm'), 'torch', torch.__version__, 'cuda', torch.version.cuda, 'ml5', ml5.__file__)"
+# ---------------------------------------------------------------------------
+# Stage 5 (r14-waveb8): Wave B8 — zero-fallback zero-D2H-sync bit-exact
+# 256-bin distributed radix top_p/min_p/top_k sampler with TP-identical
+# all_unseeded PRNG & any_explicit_seed() fix, transpose-free SM120 MXFP8
+# W8A16 TC, TP=2 query-sharded sparse indexer via 4-subslot pipelined PCIe
+# IPC all_gather_i32, MTP draft steps 1-2 top-k reuse, fused SM120 GDP
+# prefill expand+gates+L2norm + odd-row chunk_fwd_o + eager gate_out skip,
+# and rebalanced Green-112/128 SM split.
+# ---------------------------------------------------------------------------
+FROM r13-waveb7 AS r14-waveb8
+
+ENV DO_NOT_TRACK=1 \
+    VLLM_NO_USAGE_STATS=1 \
+    VLLM_DO_NOT_TRACK=1 \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    FLAN_ML5_MOE_OVERLAP_GREEN_SM_COUNT=128 \
+    FLAN_ML5_PREFILL_GREEN_SM_COUNT=112 \
+    FLAN_ML5_TARGET_DIST_STOCHASTIC_SYNC_MIN_REQS=1 \
+    FLAN_ML5_INDEXER_TP2_SHARD=1 \
+    FLAN_ML5_INDEXER_TP2_SHARD_PREFILL_MIN_TOKENS=64 \
+    FLAN_ML5_INDEXER_TP2_SHARD_DECODE_MIN_TOKENS=16 \
+    FLAN_ML5_MTP_REUSE_DRAFT_TOPK=0 \
+    FLAN_ML5_GDP_PREFILL_FUSED=1 \
+    FLAN_ML5_GDP_PREFILL_ODD_O=1
+
+COPY SHA256SUMS /tmp/docker-src/SHA256SUMS
+COPY csrc/mxfp8_smallm_sm120.cu \
+     csrc/pcie_tp2_bulk_ar.cu \
+     csrc/gdp_prefill_sm120.cu /tmp/docker-src/csrc/
+COPY patches/patch-waveb8.py /tmp/docker-src/patches/patch-waveb8.py
+RUN cd /tmp/docker-src && grep -E ' (csrc/(mxfp8_smallm_sm120|pcie_tp2_bulk_ar|gdp_prefill_sm120)\.cu|patches/patch-waveb8\.py)$' SHA256SUMS | sha256sum -c -
+
+RUN python3 - <<'PY'
+import os, re, shutil, sys, sysconfig, tempfile
+from torch.utils.cpp_extension import load
+os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"
+dst = os.path.join(sysconfig.get_paths()["purelib"], "vllm/models/mistral/mistral_large5/nvidia")
+spill_re = re.compile(r"(\d+)\s+bytes\s+stack\s+frame,\s+(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads")
+specs = [
+    ("_flan_mxfp8_smallm_C", "/tmp/docker-src/csrc/mxfp8_smallm_sm120.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_pcie_tp2_bulk_C", "/tmp/docker-src/csrc/pcie_tp2_bulk_ar.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_gdp_prefill_C", "/tmp/docker-src/csrc/gdp_prefill_sm120.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+]
+for name, src, flags in specs:
+    bdir = f"/tmp/b_{name}"
+    os.makedirs(bdir, exist_ok=True)
+    orig_out, orig_err = os.dup(1), os.dup(2)
+    with tempfile.NamedTemporaryFile(mode="w+", delete=False) as tf:
+        log_path = tf.name
+    try:
+        log_fd = os.open(log_path, os.O_WRONLY | os.O_TRUNC)
+        os.dup2(log_fd, 1); os.dup2(log_fd, 2); os.close(log_fd)
+        load(name=name, sources=[src], extra_cflags=["-O3", "-std=c++20"], extra_cuda_cflags=flags, build_directory=bdir, verbose=True)
+    finally:
+        sys.stdout.flush(); sys.stderr.flush()
+        os.dup2(orig_out, 1); os.dup2(orig_err, 2); os.close(orig_out); os.close(orig_err)
+        build_log = open(log_path, "r", errors="replace").read()
+        os.unlink(log_path)
+    matches = spill_re.findall(build_log)
+    bad = [(i, int(a), int(b), int(c)) for i, (a, b, c) in enumerate(matches) if int(a) or int(b) or int(c)]
+    if not matches or bad:
+        raise RuntimeError(f"{name} ptxas spill check failed: matches={len(matches)} bad={bad}")
+    shutil.copy2(os.path.join(bdir, f"{name}.so"), os.path.join(dst, f"{name}.so"))
+PY
+RUN python3 - <<'PY'
+import importlib.util, py_compile, sysconfig
+from pathlib import Path
+vllm_root = Path(sysconfig.get_paths()["purelib"]) / "vllm"
+spec = importlib.util.spec_from_file_location("patch_waveb8", "/tmp/docker-src/patches/patch-waveb8.py")
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+touched = mod.patch_all(vllm_root)
+mod.patch_all(vllm_root)
+for p in touched:
+    py_compile.compile(str(p), doraise=True)
+PY
+RUN rm -rf /tmp/b_* /tmp/docker-src
+
+RUN python3 -c "import importlib.metadata as m, torch, vllm; import vllm.models.mistral.mistral_large5.nvidia.flan_ml5_1m as ml5; from vllm.models.mistral.mistral_large5.nvidia import _flan_gdp_prefill_C, _flan_mxfp8_smallm_C, _flan_pcie_tp2_bulk_C; print('vllm', m.version('vllm'), 'torch', torch.__version__, 'cuda', torch.version.cuda, 'ml5', ml5.__file__)"
 
 LABEL org.opencontainers.image.title="nemochonk-vllm" \
-      org.opencontainers.image.version="r13-waveb7" \
+      org.opencontainers.image.version="r14-waveb8" \
       org.opencontainers.image.source="$RECIPE_SOURCE" \
       org.opencontainers.image.revision="$RECIPE_REVISION" \
       org.opencontainers.image.base.digest="sha256:962500dbd74500dcedbb3fa25ade51912e33fe06794fb2dc58b2432acf5ae344"

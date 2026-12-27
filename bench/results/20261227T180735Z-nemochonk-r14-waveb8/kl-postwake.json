@@ -1,0 +1,261 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r14-waveb8-postwake",
+  "candidate_image_digest": "sha256:cfd6de2ed795ba23de0eee98e76509bc1e77dad1a74a838ef3037e6c5cb33afd",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.018583056813081922,
+  "p95_kl": 0.08275207278100465,
+  "max_kl": 0.4393610333265317,
+  "top1_agreement": 0.9543239951278928,
+  "top5_agreement": 0.8879415347137515,
+  "high_conf_positions": 923,
+  "high_conf_flips": 0,
+  "high_conf_flip_rate": 0.0,
+  "reference_ppl": 2.4118774057548165,
+  "candidate_ppl": 2.3938825570150786,
+  "delta_ppl_pct": -0.7460930102335055,
+  "mean_abs_delta_logprob": 0.10179197221109088,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.010748037182583737,
+      "top1_agreement": 0.9698681732580038,
+      "high_conf_positions": 394,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.019658070129936714,
+      "top1_agreement": 0.959079283887468,
+      "high_conf_positions": 208,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.031050014574910852,
+      "top1_agreement": 0.9028213166144201,
+      "high_conf_positions": 86,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.017992297937473173,
+      "top1_agreement": 0.970074812967581,
+      "high_conf_positions": 235,
+      "high_conf_flips": 0
+    }
+  ],
+  "worst": [
+    {
+      "item": "structured-json",
+      "category": "structured",
+      "position": 208,
+      "kl": 0.4393610333265317,
+      "token": "}\n",
+      "context": "path\": \"/status\", \"auth\": false}\n  ]\n",
+      "reference_top": [
+        {
+          "token": "}\n",
+          "prob": 0.463
+        },
+        {
+          "token": "}\n\n",
+          "prob": 0.446
+        },
+        {
+          "token": "}",
+          "prob": 0.082
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "}\n",
+          "prob": 0.755
+        },
+        {
+          "token": "}",
+          "prob": 0.141
+        },
+        {
+          "token": "}\n\n",
+          "prob": 0.09
+        }
+      ]
+    },
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 180,
+      "kl": 0.42230481014762866,
+      "token": "_re",
+      "context": " = available - quantity\n        return True\n\n    def to",
+      "reference_top": [
+        {
+          "token": "_re",
+          "prob": 0.398
+        },
+        {
+          "token": "_r",
+          "prob": 0.304
+        },
+        {
+          "token": "_order",
+          "prob": 0.055
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "_re",
+          "prob": 0.786
+        },
+        {
+          "token": "_r",
+          "prob": 0.115
+        },
+        {
+          "token": "_order",
+          "prob": 0.036
+        }
+      ]
+    },
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 179,
+      "kl": 0.3575798152796213,
+      "token": " to",
+      "context": "] = available - quantity\n        return True\n\n    def",
+      "reference_top": [
+        {
+          "token": " needs",
+          "prob": 0.525
+        },
+        {
+          "token": " set",
+          "prob": 0.106
+        },
+        {
+          "token": " low",
+          "prob": 0.08
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " needs",
+          "prob": 0.632
+        },
+        {
+          "token": " re",
+          "prob": 0.085
+        },
+        {
+          "token": " rest",
+          "prob": 0.069
+        }
+      ]
+    },
+    {
+      "item": "prose-explain",
+      "category": "prose",
+      "position": 121,
+      "kl": 0.3505564224438014,
+      "token": " ranges",
+      "context": " the largest range; when they sit at right angles, the",
+      "reference_top": [
+        {
+          "token": " smaller",
+          "prob": 0.231
+        },
+        {
+          "token": " range",
+          "prob": 0.17
+        },
+        {
+          "token": " ne",
+          "prob": 0.084
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " range",
+          "prob": 0.441
+        },
+        {
+          "token": " smaller",
+          "prob": 0.086
+        },
+        {
+          "token": " t",
+          "prob": 0.071
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 27,
+      "kl": 0.34163247966486915,
+      "token": " Ana",
+      "context": " pet: a cat, a dog or a parrot.",
+      "reference_top": [
+        {
+          "token": " Each",
+          "prob": 0.465
+        },
+        {
+          "token": " The",
+          "prob": 0.135
+        },
+        {
+          "token": " Ben",
+          "prob": 0.083
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ana",
+          "prob": 0.179
+        },
+        {
+          "token": " The",
+          "prob": 0.179
+        },
+        {
+          "token": " Each",
+          "prob": 0.136
+        }
+      ]
+    }
+  ],
+  "thresholds": {
+    "max_kl": 0.025
+  }
+}

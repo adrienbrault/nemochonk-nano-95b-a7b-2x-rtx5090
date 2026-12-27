@@ -6,21 +6,22 @@
 
 ## Prebuilt image (GHCR)
 
-The qualified `r13-waveb7` image is published to GHCR under both `:2026-12-27-r13-waveb7` and `:latest` ([publish record](../bench/results/20261227T160105Z-nemochonk-r13-waveb7/publish.json)):
+The qualified `r14-waveb8` image is published to GHCR under both `:2026-12-27-r14-waveb8` and `:latest` ([publish record](../bench/results/20261227T180735Z-nemochonk-r14-waveb8/publish.json)):
 
 ```sh
-docker pull ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:3ee59c302c5a2e21cd4fed6a5ff8c4a5c220ea5d3d7cc1f4b5aa424cf233c6d6
+docker pull ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:cfd6de2ed795ba23de0eee98e76509bc1e77dad1a74a838ef3037e6c5cb33afd
 ```
 
 ## Build from source
 
 ```sh
-docker build --target r13-waveb7 -t nemochonk-vllm:r13-waveb7 docker/
+docker build --target r14-waveb8 -t nemochonk-vllm:r14-waveb8 docker/
 ```
 
-To build earlier rollback targets (`r12-waveb6`, `r11-waveb5`, or the pre-Wave-B `r2-fitq2` baseline):
+To build earlier rollback targets (`r13-waveb7`, `r12-waveb6`, `r11-waveb5`, or the pre-Wave-B `r2-fitq2` baseline):
 
 ```sh
+docker build --target r13-waveb7 -t nemochonk-vllm:r13-waveb7 docker/
 docker build --target r12-waveb6 -t nemochonk-vllm:r12-waveb6 docker/
 docker build --target r11-waveb5 -t nemochonk-vllm:r11-waveb5 docker/
 docker build --target r2-fitq2 -t nemochonk-vllm:r2-fitq2 docker/
@@ -38,8 +39,9 @@ docker build --target r2-fitq2 -t nemochonk-vllm:r2-fitq2 docker/
 | `r7-waveb4` | Adds opt-in MXFP8 `lm_head` probe (`patch-mxfp8-lmhead.py`, disabled by default) and Wave B4 runtime patches (`patch-waveb4.py`: high-priority MoE overlap stream, greedy target local-argmax, TP2 PCIe bulk IPC wiring, GDP zero-copy) |
 | `r11-waveb5` | Compiles all four `sm_120a` `-std=c++20` extensions (`fitq2_ml5_moe_v3.cu`, `mxfp8_smallm_sm120.cu`, `pcie_tp2_bulk_ar.cu`, `bf16_router_topk_sm120.cu`), reapplies hardened `patch-sleep-l2.py` and `patch-waveb5.py` (BF16 router+topk, local-shard grammar bitmask, Green Context 144, prefill MoE overlap, fused C++ distributed stochastic MTP sampler, post-wake Pixtral vision fix) |
 | `r12-waveb6` | Recompiles upgraded `_flan_mxfp8_smallm_C` (36 kernels, 0 spills: `kSafeScale` certification, 2-warp `M=1` GEMV, XOR-swizzled `BM=32/64`, 8 MiB stream/capture-disjoint Split-K pool) and `_flan_pcie_tp2_bulk_C` (41 kernels, 0 spills: 4-subslot pipelined bit-exact BF16 TP=2 PCIe AR), and applies `patch-waveb6.py` (SM120 PTX `cvt.rn.f16x2.e2m1x2` NVFP4 KV dequant, single-pass bit-packed unique-row BF16 Sparse-MQA prefill gather past 32K, MTP L40 atomic cache-only prefill, fail-closed L2 wake scale certification) |
-| `r13-waveb7` | Final served stage: builds new SM120 extensions `_flan_fp8_mqa_4h_C` (persistent work-balanced 4-head FP8 MQA sparse indexer) and `_flan_topk_per_row_C` (hybrid Split-K/streaming per-row sparse top-k w/ persistent raw `cudaMalloc` Split-K workspace & self-resetting `arrived[]`), recompiles upgraded `_flan_mxfp8_smallm_C` (`N>=256` guard), `_flan_pcie_tp2_bulk_C` (coalesced 256-word grammar bitmask), and `_flan_fitq2_prefill_tc_C` (`ptxas` `cutlass` rename), all `0/0/0` spills, and applies `patch-waveb7.py` (eager prefill Green-144, GDN `MAX_GEMV_BATCH=4`, MTP HBM embed reuse, NVFP4 `min_subchunk=512`, 4H MQA + SM120 top-k dispatch) |
+| `r13-waveb7` | Builds SM120 extensions `_flan_fp8_mqa_4h_C` (persistent work-balanced 4-head FP8 MQA sparse indexer) and `_flan_topk_per_row_C` (hybrid Split-K/streaming per-row sparse top-k w/ persistent raw `cudaMalloc` Split-K workspace & self-resetting `arrived[]`), recompiles upgraded `_flan_mxfp8_smallm_C` (`N>=256` guard), `_flan_pcie_tp2_bulk_C` (coalesced 256-word grammar bitmask), and `_flan_fitq2_prefill_tc_C` (`ptxas` `cutlass` rename), all `0/0/0` spills, and applies `patch-waveb7.py` (eager prefill Green-144, GDN `MAX_GEMV_BATCH=4`, MTP HBM embed reuse, NVFP4 `min_subchunk=512`, 4H MQA + SM120 top-k dispatch) |
+| `r14-waveb8` | Final served stage: adds SM120 extension `_flan_gdp_prefill_C` (fused Householder-2 expand + `compute_log_decay` + `sigmoid(beta)` + Q/K L2-norm without `--use_fast_math`), recompiles upgraded `_flan_mxfp8_smallm_C` (transpose-free W8A16 TC weight path, 0 `SHFL`/`PRMT`, 4× fewer SMEM loads via 0-bank-conflict `LDS.128`, halved scale loads) and `_flan_pcie_tp2_bulk_C` (TP-identical `all_unseeded` PRNG, zero-fallback zero-D2H-sync bit-exact 256-bin distributed radix `top_p`/`min_p`/`top_k` + MTP rejection sampler, and 1-shot/4-subslot pipelined `all_gather_i32`), all `0/0/0` spills, and applies `patch-waveb8.py` (`any_explicit_seed()` fix, TP=2 query-sharded sparse indexer, MTP draft steps 1–2 top-k reuse, fused GDP prefill + odd-row `chunk_fwd_o` + eager `gate_out` skip, rebalanced Green-112/128) |
 
 ## Files kept byte-identical to measured builds
 
-`docker/flan_ml5_1m.py`, `docker/csrc/*.cu`, and `docker/patches/*.py` are kept byte for byte as compiled into the measured `r13-waveb7` image (`sha256:3ee59c302c5a2e21cd4fed6a5ff8c4a5c220ea5d3d7cc1f4b5aa424cf233c6d6`) and verified against `docker/SHA256SUMS`. Every `FLAN_ML5_*` environment switch baked into those measured overlays is documented in [docs/CONFIGURATION.md](../docs/CONFIGURATION.md).
+`docker/flan_ml5_1m.py`, `docker/csrc/*.cu`, and `docker/patches/*.py` are kept byte for byte as compiled into the measured `r14-waveb8` image (`sha256:cfd6de2ed795ba23de0eee98e76509bc1e77dad1a74a838ef3037e6c5cb33afd`) and verified against `docker/SHA256SUMS`. Every `FLAN_ML5_*` environment switch baked into those measured overlays is documented in [docs/CONFIGURATION.md](../docs/CONFIGURATION.md).

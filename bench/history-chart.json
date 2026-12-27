@@ -38,6 +38,12 @@
       "source": "20261227T160105Z-nemochonk-r13-waveb7/qualify.json",
       "sha256": "sha256:b119e347d7e38cc13a410639615ce4bff8b072e351a4ff7b1a997ba881271bf4",
       "kl_nats": 0.0184
+    },
+    {
+      "label": "r14-waveb8",
+      "source": "20261227T180735Z-nemochonk-r14-waveb8/qualify.json",
+      "sha256": "sha256:17379a32516dedb360f1b7eea4740ec4dbc9ef3ab7cabdfcd6b8b3cd685ad936",
+      "kl_nats": 0.0180
     }
   ]
 }
