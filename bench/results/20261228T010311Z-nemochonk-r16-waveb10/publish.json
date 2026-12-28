@@ -1,0 +1,47 @@
+{
+  "schema": "sonde-llm/publish/v1",
+  "image_id": "sha256:da9a21ebf965518fda62bead1456216bebb5e6be1f67d05d775c32bd9ce6a45c",
+  "tags": [
+    "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090:2026-12-28-r16-waveb10",
+    "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090:latest"
+  ],
+  "repo_digest": "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:da9a21ebf965518fda62bead1456216bebb5e6be1f67d05d775c32bd9ce6a45c",
+  "pushed": true,
+  "manifest": {
+    "schema": "sonde-llm/manifest/v1",
+    "image_digest": "sha256:da9a21ebf965518fda62bead1456216bebb5e6be1f67d05d775c32bd9ce6a45c",
+    "checkpoint": {
+      "revision": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+    },
+    "flags": {
+      "source": "launcher",
+      "args": {
+        "async_scheduling": "true",
+        "compilation_config": "{\"cudagraph_capture_sizes\":[1,2,4,8,16,32,64]}",
+        "config_format": "mistral",
+        "disable_custom_all_reduce": "true",
+        "enable_auto_tool_choice": "true",
+        "enable_batch_sharded_sampling": "true",
+        "enable_chunked_prefill": "true",
+        "enable_prefix_caching": "true",
+        "enable_prompt_tokens_details": "true",
+        "enable_sleep_mode": "true",
+        "kernel_config": "{\"sparse_indexer_topk_backend\":\"per_row\"}",
+        "kv_cache_memory_bytes": "6800000000",
+        "limit_mm_per_prompt": "{\"image\":256}",
+        "load_format": "mistral",
+        "max_model_len": "1048576",
+        "max_num_batched_tokens": "3072",
+        "max_num_seqs": "16",
+        "no_enable_extensible_kv_cache": "true",
+        "reasoning_parser": "mistral",
+        "served_model_name": "nemochonk-nano-95b-a7b",
+        "speculative_config": "{\"method\":\"mtp\",\"num_speculative_tokens\":3}",
+        "tensor_parallel_size": "2",
+        "tokenizer_mode": "mistral",
+        "tool_call_parser": "mistral"
+      }
+    },
+    "sha256": "sha256:5c5075162347053af1fa12322ad3f7a2cd865b4085d071f7f27221c1de42cfaa"
+  }
+}
