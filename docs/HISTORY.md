@@ -1,0 +1,123 @@
+# Serving history
+
+Release-by-release changelog and full qualification history for Mistral 5 NemoChonk-Nano-95B-A7B on two NVIDIA RTX 5090 cards, newest first.
+
+All overlay builds sit on top of `vllm/vllm-openai` nightly (`f8d35134`, `sha256:962500dbd74500dcedbb3fa25ade51912e33fe06794fb2dc58b2432acf5ae344`) and `mistral/Mistral5-NemoChonk-Preview` (`16916ca8d`). See [Docker build stages](../docker/README.md), [Configuration](CONFIGURATION.md), and [Benchmarks and receipts](../bench/README.md).
+
+## Full qualification table
+
+All eight qualification receipts under [bench/results](../bench/results), newest first. `r2-fitq2` ran up to `c8`, `r10` through `r12` qualified at `T=0`, and `r13-waveb7` onward qualified under `sonde-llm`'s non-greedy default (`T=1.0, top_p=0.95`) with a `4K→1M` prefill ramp.
+
+| Measured (UTC) | Release | Floor c1 (tok/s) | Floor c4 (tok/s) | Floor c8 (tok/s) | Floor c16 (tok/s) | TTFT p50<br>c1 / c16 (s) | Prefill | KV pool | KL (nats) | Receipt |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 2026-12-27 21:39 | **r15-waveb9** | 433.3 (414.3) | 1,098.0 (282.1) | 1,549.0 (196.6) | 2,057.1 (129.4) | 0.31 / 1.17 | 14.3k | 1.76M | 0.0181 | [Qualify][qualify-r15] (`e04d3627`) |
+| 2026-12-27 18:07 | **r14-waveb8** | 423.1 (421.3) | 962.5 (240.7) | 1,422.5 (182.8) | 1,919.5 (115.3) | 0.33 / 0.78 | 12.7k | 1.76M | 0.0180 | [Qualify][qualify-r14] (`17379a32`) |
+| 2026-12-27 16:01 | **r13-waveb7** | 423.3 (421.2) | 998.4 (255.1) | 1,389.6 (171.3) | 1,859.6 (112.9) | 0.34 / 0.86 | 11.2k | 1.76M | 0.0184 | [Qualify][qualify-r13] (`b119e347`) |
+| *Workload changed between rows above and below (`floor_deep`, `generator`, `prefill.depths`, `temperature`, `top_p`): not comparable* | | | | | | | | | | |
+| 2026-12-27 12:23 | **r12-waveb6** | 483.0 (496.3) | 1,203.9 (318.7) | 1,659.0 (210.6) | 2,141.0 (136.7) | 0.34 / 0.63 | 9.33k | 1.76M | 0.0173 | [Qualify][qualify-r12] (`235619ac`) |
+| 2026-12-27 05:11 | **r11-waveb5** | 466.8 (479.0) | 1,152.4 (284.0) | 1,571.6 (210.4) | 2,187.8 (137.7) | 0.34 / 0.66 | 8.79k | 1.76M | 0.0182 | [Qualify][qualify-r11] (`8a274d4a`) |
+| 2026-12-27 04:17 | **r10-waveb5-perrow** | 446.5 (439.3) | 1,162.9 (300.2) | 1,507.6 (192.1) | 2,114.4 (129.1) | 0.34 / 0.71 | 8.85k | 1.76M | 0.0182 | [Qualify][qualify-r10-perrow] (`a98893e3`) |
+| 2026-12-27 03:58 | **r10-waveb5** | 467.2 (513.9) | 1,168.9 (306.4) | 1,495.3 (192.2) | 2,087.9 (132.3) | 0.34 / 0.51 | 8.95k | 1.76M | 0.0175 | [Qualify][qualify-r10] (`8ecb2131`) |
+| *Workload changed between rows above and below (`ceiling.concurrency`, `floor.concurrency`, `floor_long.concurrency`): not comparable* | | | | | | | | | | |
+| 2026-12-26 22:36 | **r2-fitq2** | 240.0 (243.6) | 512.4 (134.7) | 727.2 (93.7) | — | 0.52 / — | 5.44k | 1.87M | 0.0149 | [Qualify][qualify-r2] (`466a7a1b`) |
+
+Floor columns report aggregate decode with per-stream p50 in parentheses; Prefill is the mean appended prefill rate across ramp steps. Chart inputs live in [bench/history-chart.json](../bench/history-chart.json); see [Benchmarks and receipts](../bench/README.md#regenerating-charts) to regenerate the history charts.
+
+## Wave-by-wave changelog
+
+### r15-waveb9 (2026-12-27, served)
+
+`sha256:4f6c42e8f9578ccb504c2a81056f232a85094fa5a268653b6d3bb3e6b9ffb1bc` · [Boot audit][boot-r15] · [Qualify][qualify-r15] · [Gate][gate-r15] · [Waivers][waiver-r15] · [Publish][publish-r15] · [KL cold][kl-r15] · [KL post-wake][kl-r15-wake] · [Numerics c1/c16][num-r15-c1] · [Numerics post-wake][num-r15-wake]
+
+- Wave B9+ audited: adds 100% bit-exact lossless SM120 BF12+CSR target `lm_head` (`_flan_bf12_csr_lm_head_C`, `-191.2 MiB`/GPU, `1.35–1.41×` faster vs cuBLAS, pointer-preserving Level 2 wake proven under `26 GiB`/GPU `0xAB` VRAM overwrite), zero-SM Copy-Engine PCIe DMA + lossless BF12-wire AllReduce (`32.4 GB/s` effective over Gen5 x8 PCIe, auto-blocks `26/48/64`, bulk min `49,152`), native SM120 NVFP4 Sparse-MQA CUDA (`_flan_sparse_mqa_nvfp4_C`, eliminates Triton prefill compaction and all 21 DtoH syncs), 3-CTA/SM 3-stage `cp.async` 4-tile prefetch + 16-CTA parallel-routing FITQ 2.0 prefill TC (`_flan_fitq2_prefill_tc_C`), MXFP8 `M<=4` reg-direct streaming GEMV (`_flan_mxfp8_smallm_C`), delta-hist tail sampler (`_flan_pcie_tp2_bulk_C`), and rebalanced `chunk=3072` / Green Context `96/128` (9 SM120 CUDA extensions, `0/0/0` register spills).
+- Sweeps every decode concurrency and prefill depth over `r14-waveb8` (`T=1.0, top_p=0.95`): `floor@c1` `433.3` (`4.65 ms`, `-6.2%`), `floor@c4` `+14.1%` (`1,098.0`, p50 `282.1`), `floor@c8` `+8.9%` (`1,549.0`), `floor@c16` `+7.2%` (`2,057.1`, p50 `129.4`, step `13.90 ms` `-10.1%`), `floor-deep@c1` `+8.3%` (`332.0`), `floor-long@c16` `+5.2%` (`1,900.5`, `14.83 ms` `-8.7%`), `ceiling@c16` `+8.5%` (`2,627.6`, p50 `162.8`, `13.70 ms`), and appended prefill `64K` `16,569` (`+16.4%`), `128K` `17,011` (`+18.8%`), `256K` `16,500` (`+18.1%`), `512K` `14,727` (`+15.9%`, TTFT `20.7 s → 17.9 s`), and 1M (`1,030K`) `11,857` (`+14.0%`, TTFT `48.5 s → 42.5 s`, `6.04 ms` step).
+- Cuts Level 2 wake time to `9.1 s` (`0.25 s` sleep), holds `0.0181` cold KL (`code 0.0093`, `max 0.3240`, `0/923` high-confidence flips) and `0.0182` post-wake KL (`code 0.0092`), passes `83/84` strict gate checks (`live/prefix-append` and `N12` `live/sampling-sanity` both pass with zero waivers; only `live/chat-reverse` waived), and retains `1,342 / 1,344 MiB` minimum free VRAM per GPU during the 1M deep prefill.
+
+### r14-waveb8 (2026-12-27)
+
+`sha256:cfd6de2ed795ba23de0eee98e76509bc1e77dad1a74a838ef3037e6c5cb33afd` · [Boot audit][boot-r14] · [Qualify][qualify-r14] · [Gate][gate-r14] · [Waivers][waiver-r14] · [Publish][publish-r14] · [KL cold][kl-r14] · [KL post-wake][kl-r14-wake] · [Numerics c1/c16][num-r14-c1] · [Numerics post-wake][num-r14-wake]
+
+- Fixes `any_explicit_seed()` detection in batch-sharded stochastic sampling and adds TP-identical `all_unseeded` PRNG plus zero-fallback zero-D2H-sync bit-exact 256-bin distributed radix `top_p`/`min_p`/`top_k` and MTP rejection (`_flan_pcie_tp2_bulk_C`), eliminating full-vocab `all_to_all` and stock grammar/rejection on non-greedy `T=1.0, top_p=0.95` decode.
+- Upgrades `_flan_mxfp8_smallm_C` with transpose-free W8A16 TC weight loading (`0` `SHFL`/`PRMT`, 4× fewer SMEM loads via 0-bank-conflict `LDS.128`, halved scales), adds TP=2 query-sharded sparse indexer and top-k over 1-shot/4-subslot pipelined `all_gather_i32` (`39.6–49.9 GB/s` bidirectional), enables MTP draft steps 1–2 top-k reuse, adds fused SM120 GDP prefill (`_flan_gdp_prefill_C`) plus skip-even-row `chunk_fwd_kernel_o_odd` and eager `gate_out` skip, and rebalances Green Context SM splits (`128` decode / `112` eager prefill; all 7 SM120 extensions `0/0/0` spills).
+- Sweeps all nine prefill ramp points over `r13-waveb7` (`32K` `+8.8%` to `13,984`, `128K` `+12.2%` to `14,321`, `256K` `+15.0%` to `13,975`, `512K` `+18.8%` to `12,711`, and 1M `+35.9%` `7,652 → 10,398 tok/s`, TTFT `65.7 s → 48.5 s`, 1M step `6.38 ms`) while lifting `ceiling@c1` `+24.6%` (`481.8`), `ceiling@c16` `+5.3%` (`2,421`, step `14.51 ms`), and `floor@c16` `+3.2%` (`1,919`, TTFT `-10.1%`), improving KL to `0.0180` (`code 0.0094`) and minimum free VRAM to `1,364 MiB`/GPU.
+
+### r13-waveb7 (2026-12-27)
+
+`sha256:3ee59c302c5a2e21cd4fed6a5ff8c4a5c220ea5d3d7cc1f4b5aa424cf233c6d6` · [Boot audit][boot-r13] · [Qualify][qualify-r13] · [Gate][gate-r13] · [Waivers][waiver-r13] · [Publish][publish-r13] · [KL cold][kl-r13] · [KL post-wake][kl-r13-wake]
+
+- Adds persistent work-balanced SM120 4-head FP8 MQA sparse indexer (`_flan_fp8_mqa_4h_C`), hybrid Split-K/streaming per-row sparse top-k (`_flan_topk_per_row_C`, persistent raw `cudaMalloc` Split-K workspace plus self-resetting `arrived[]` safe inside 24-SM GreenCtx CUDA graphs and Level 2 sleep), `N>=256` guard on small-M MXFP8 TC, `ptxas`-tuned `cutlass` FITQ 2.0 grouped prefill TC, coalesced 256-word local-shard grammar bitmask, Green Context `144` on eager prefill, GDN `MAX_GEMV_BATCH=4`, MTP HBM embed reuse, and NVFP4 prefill gather `min_subchunk=512` (all 6 SM120 extensions `0/0/0` spills).
+- Lifts deep-context prefill across the board over `r12-waveb6`: `64K` `+11.4%` (`11,468 → 12,776`), `128K` `+21.1%` (`10,543 → 12,764`), `256K` `+41.1%` (`8,607 → 12,148`), `512K` `+59.5%` (`6,708 → 10,701 tok/s`, TTFT `37.3 s → 24.5 s`), and qualifies the full 1M ramp (`7,652 tok/s`, `65.7 s` TTFT, `6.78 ms` decode step, `1,222 MiB`/GPU minimum free VRAM).
+- First release qualified under `sonde-llm`'s non-greedy default (`T=1.0, top_p=0.95`); a greedy `T=0` spot-check confirmed pure engine gains (`floor@c4` `+3.9%` to `1,251 tok/s`, `ceiling@c1` `+17.5%` to `456 tok/s`).
+
+### r12-waveb6 (2026-12-27)
+
+`sha256:9d083820f7349e0d94344f2d283d23f35798c08e3b38134187ddf444de4bec44` · [Qualify][qualify-r12] · [Gate][gate-r12] · [KL][kl-r12]
+
+- Adds MXFP8 W8A16 `kSafeScale` certification (fail-closed on Level 2 wake), dedicated 2-warp `M=1` GEMV, XOR-swizzled `BM=32/64` tiles, `8 MiB` stream/capture-disjoint Split-K pool, 4-subslot chunk-pipelined bit-exact BF16 TP=2 PCIe all-reduce (`M>=48`), SM120 PTX `cvt.rn.f16x2.e2m1x2` NVFP4 KV dequant, single-pass `214 KiB` bit-packed unique-row BF16 Sparse-MQA prefill gather past 32K, and atomic MTP L40 cache-only prefill.
+- Lifts `floor@c1` `+3.5%` (`466.8 → 483.0`), `floor@c4` `+4.5%` (`1,152.4 → 1,203.9`), `floor@c8` `+5.6%` (`1,571.6 → 1,659.0`), `ceiling@c16` `+7.7%` (`2,634.9 → 2,838.1 tok/s`, step `-4.5%`), and all five prefill ramp points (`32K` `+4.1%` to `13,337`, `128K` `+5.4%` to `10,543`, `512K` `+9.2%` to `6,708 tok/s`, TTFT `-3.0 s`) while improving KL to `0.0173` and raising minimum free VRAM to `1,254 MiB`.
+
+### r11-waveb5 (2026-12-27)
+
+[Qualify][qualify-r11] · [Gate][gate-r11] · [KL][kl-r11]
+
+- Adds local-shard grammar bitmasking, resolves CUDA kernel edge-case bounds across all four `sm_120a` extensions (88/88 kernels, 0 spills), and hardens Level 2 sleep/wake pointer-fingerprint checks.
+- Raises `floor@c8` `+4.2%` (`1,507.6 → 1,571.6`), `floor@c16` `+3.5%` (`2,114.4 → 2,187.8`), `ceiling@c1` `+19.3%` (`379.7 → 452.9`), and `ceiling@c16` `+6.2%` (`2,480.2 → 2,634.9 tok/s`) over `r10-waveb5-perrow` at `1.76M` KV and `0.0182` KL.
+
+### r10-waveb5-perrow (2026-12-27)
+
+[Qualify][qualify-r10-perrow] · [KL][kl-r10-perrow]
+
+- Switches `sparse_indexer_topk_backend` from persistent to `per_row`: lifts `ceiling@c16` `+12.9%` (`2,196.9 → 2,480.2 tok/s`), `floor-long@c16` `+2.4%` (`1,950.6 → 1,997.4`), and `floor@c16` `+1.3%` (`2,087.9 → 2,114.4 tok/s`) at `0.0182` KL.
+
+### r10-waveb5 (2026-12-27)
+
+[Qualify][qualify-r10] · [KL][kl-r10]
+
+- Consolidates Wave B1–B5 kernels and runtime patches (SM120 FITQ 2.0 v3, small-M MXFP8 TC, BF16 router+topk, TP=2 PCIe bulk IPC plus fused distributed sampler, Green Context `144`, prefill overlap, and Level 2 sleep/wake).
+- Doubles single-stream and concurrent decode over `r2-fitq2` (`floor@c1` `+94.6%` `240.0 → 467.2`, `floor@c4` `+128.1%` `512.4 → 1,168.9`, `floor@c8` `+105.6%` `727.2 → 1,495.3 tok/s`) and adds 16-stream qualification (`floor@c16` `2,087.9`, `prefill@32k` `+95.5%` `6,596 → 12,899`, `prefill@500k` `+41.7%` `4,329 → 6,136 tok/s`).
+
+### r2-fitq2 and day0 base (2026-12-26)
+
+[Qualify][qualify-r2] · [KL base][kl-r2] · [KL MXFP8 head probe][kl-mxfp8-head]
+
+- **`r2-fitq2`**: first qualified FITQ 2.0 3.15 bpw + BreadChonk v3 + MTP=3 + Vision build (`floor@c1` `240.0`, `floor@c4` `512.4`, `floor@c8` `727.2 tok/s`, `prefill@32k` `6,596`, `prefill@500k` `4,329 tok/s`, `1.87M` KV, `0.0149` base KL without BreadChonk v3).
+- **`day0` base**: pinned `vllm/vllm-openai` nightly (`f8d35134`) + `mistral/Mistral5-NemoChonk-Preview` (`16916ca8d`) with online MXFP8 trunk/vision, CPU UVA `embed_tokens`, and 288-byte NVFP4 sparse-MQA KV cache.
+
+[boot-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/boot-audit.json
+[qualify-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/qualify.json
+[gate-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/gate.json
+[waiver-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/qualify.waivers.json
+[publish-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/publish.json
+[kl-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/kl.json
+[kl-r15-wake]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/kl-postwake.json
+[num-r15-c1]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/numerics-c1-vs-calibrated-c16.json
+[num-r15-wake]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/numerics-postwake-vs-cold.json
+[boot-r14]: ../bench/results/20261227T180735Z-nemochonk-r14-waveb8/boot-audit.json
+[qualify-r14]: ../bench/results/20261227T180735Z-nemochonk-r14-waveb8/qualify.json
+[gate-r14]: ../bench/results/20261227T180735Z-nemochonk-r14-waveb8/gate.json
+[waiver-r14]: ../bench/results/20261227T180735Z-nemochonk-r14-waveb8/qualify.waivers.json
+[publish-r14]: ../bench/results/20261227T180735Z-nemochonk-r14-waveb8/publish.json
+[kl-r14]: ../bench/results/20261227T180735Z-nemochonk-r14-waveb8/kl.json
+[kl-r14-wake]: ../bench/results/20261227T180735Z-nemochonk-r14-waveb8/kl-postwake.json
+[num-r14-c1]: ../bench/results/20261227T180735Z-nemochonk-r14-waveb8/numerics-c1-vs-calibrated-c16.json
+[num-r14-wake]: ../bench/results/20261227T180735Z-nemochonk-r14-waveb8/numerics-postwake-vs-cold.json
+[boot-r13]: ../bench/results/20261227T160105Z-nemochonk-r13-waveb7/boot-audit.json
+[qualify-r13]: ../bench/results/20261227T160105Z-nemochonk-r13-waveb7/qualify.json
+[gate-r13]: ../bench/results/20261227T160105Z-nemochonk-r13-waveb7/gate.json
+[waiver-r13]: ../bench/results/20261227T160105Z-nemochonk-r13-waveb7/qualify.waivers.json
+[publish-r13]: ../bench/results/20261227T160105Z-nemochonk-r13-waveb7/publish.json
+[kl-r13]: ../bench/results/20261227T160105Z-nemochonk-r13-waveb7/kl.json
+[kl-r13-wake]: ../bench/results/20261227T160105Z-nemochonk-r13-waveb7/kl-postwake.json
+[qualify-r12]: ../bench/results/20261227T122357Z-nemochonk-r12-waveb6/qualify.json
+[gate-r12]: ../bench/results/20261227T122357Z-nemochonk-r12-waveb6/gate.json
+[kl-r12]: ../bench/results/20261227T122357Z-nemochonk-r12-waveb6/kl.json
+[qualify-r11]: ../bench/results/20261227T051122Z-nemochonk-r11-waveb5/qualify.json
+[gate-r11]: ../bench/results/20261227T051122Z-nemochonk-r11-waveb5/gate.json
+[kl-r11]: ../bench/results/20261227T051122Z-nemochonk-r11-waveb5/kl.json
+[qualify-r10-perrow]: ../bench/results/20261227T041702Z-nemochonk-r10-waveb5-perrow/qualify.json
+[kl-r10-perrow]: ../bench/results/20261227T041702Z-nemochonk-r10-waveb5-perrow/kl.json
+[qualify-r10]: ../bench/results/20261227T035806Z-nemochonk-r10-waveb5/qualify.json
+[kl-r10]: ../bench/results/20261227T035806Z-nemochonk-r10-waveb5/kl.json
+[qualify-r2]: ../bench/results/20261226T223643Z-nemochonk-r2-fitq2/qualify.json
+[kl-r2]: ../bench/results/20261226T223643Z-nemochonk-r2-fitq2/kl.json
+[kl-mxfp8-head]: ../bench/results/20261227-nemochonk-kl-probes/kl-mxfp8-lmhead-vs-mxfp4.json
