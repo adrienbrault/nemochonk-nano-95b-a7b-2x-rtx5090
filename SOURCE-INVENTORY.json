@@ -112,6 +112,10 @@
     {
       "path": "docker/patches/patch-waveb10.py",
       "spdx": "MIT"
+    },
+    {
+      "path": "docker/patches/patch-waveb11.py",
+      "spdx": "MIT"
     }
   ],
   "credits": [
@@ -154,19 +158,13 @@
       "author": "Henry Zhu (@maknee)",
       "repo": "https://maknee.github.io/blog/2025/Maybe-Consider-Putting-Cutlass-In-Your-CUDA-Kernels/",
       "kind": "inspired",
-      "what": "ptxas cutlass kernel-name SASS scheduling pass on SM120 FITQ 2.0 prefill TC kernels (-2.0% to -2.3% across M=128..2048)"
+      "what": "ptxas cutlass kernel-name SASS scheduling pass on SM120 FITQ 2.0 prefill TC and 4-CTA/SM v3 decode TC kernels"
     },
     {
       "author": "NVIDIA Hyperflare & local-inference-lab (b12x)",
       "repo": "https://github.com/NVIDIA/hyperflare-inference",
       "kind": "inspired",
       "what": "Lossless BF12+CSR exponent-table lm_head compression (-191 MiB/GPU, 1.35-1.41x faster) and zero-SM Copy-Engine PCIe DMA + BF12-wire AllReduce (32.4 GB/s effective)"
-    },
-    {
-      "author": "Henry Zhu (@maknee)",
-      "repo": "https://maknee.github.io/blog/2025/Maybe-Consider-Putting-Cutlass-In-Your-CUDA-Kernels/",
-      "kind": "inspired",
-      "what": "ptxas cutlass kernel-name SASS scheduling pass on SM120 FITQ 2.0 prefill TC and 4-CTA/SM v3 decode TC kernels"
     }
   ]
 }

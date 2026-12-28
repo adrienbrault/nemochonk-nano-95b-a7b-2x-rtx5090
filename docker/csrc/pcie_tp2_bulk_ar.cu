@@ -2885,7 +2885,336 @@ __global__ __launch_bounds__(512, 2) void tp2_all_gather_i32_u4_kernel(
 }
 
 // ============================================================================
-// Kernel 5: 100%-Exact Distributed Top-64 Nucleus + Gumbel-Max + LSE + Draft
+// Kernel 3c (Wave B11): Bit-Packed 3x21-bit in uint64_t TP=2 int32 Row AllGather
+//   Maps idx in [-1, (1<<21)-2] -> v = uint32(idx + 1) in [0, (1<<21)-1].
+//   Packs 3 contiguous warp tiles (96 uint4 = 384 int32 = 1536 B) into
+//   2 contiguous warp tiles (64 uint4 = 1024 B) = exact -33.33% PCIe wire bytes!
+//   Zero shared memory, zero warp shuffles, 100% coalesced 128-bit load/store.
+// ============================================================================
+
+__device__ __forceinline__ uint64_t ag_pack3x21(uint32_t x0, uint32_t x1, uint32_t x2) {
+  const uint64_t a = static_cast<uint64_t>((x0 + 1u) & 0x1FFFFFu);
+  const uint64_t b = static_cast<uint64_t>((x1 + 1u) & 0x1FFFFFu);
+  const uint64_t c = static_cast<uint64_t>((x2 + 1u) & 0x1FFFFFu);
+  return a | (b << 21) | (c << 42);
+}
+
+__device__ __forceinline__ void ag_unpack3x21(
+    uint64_t w, uint32_t& x0, uint32_t& x1, uint32_t& x2) {
+  x0 = static_cast<uint32_t>(w & 0x1FFFFFu) - 1u;
+  x1 = static_cast<uint32_t>((w >> 21) & 0x1FFFFFu) - 1u;
+  x2 = static_cast<uint32_t>((w >> 42) & 0x1FFFFFu) - 1u;
+}
+
+__device__ __forceinline__ void ag_pack_3u4_to_2u4_21b(
+    uint4 a, uint4 b, uint4 c, uint4& w0, uint4& w1) {
+  const uint64_t u0 = ag_pack3x21(a.x, a.y, a.z);
+  const uint64_t u1 = ag_pack3x21(a.w, b.x, b.y);
+  const uint64_t u2 = ag_pack3x21(b.z, b.w, c.x);
+  const uint64_t u3 = ag_pack3x21(c.y, c.z, c.w);
+  w0 = make_uint4(
+      static_cast<uint32_t>(u0),
+      static_cast<uint32_t>(u0 >> 32),
+      static_cast<uint32_t>(u1),
+      static_cast<uint32_t>(u1 >> 32));
+  w1 = make_uint4(
+      static_cast<uint32_t>(u2),
+      static_cast<uint32_t>(u2 >> 32),
+      static_cast<uint32_t>(u3),
+      static_cast<uint32_t>(u3 >> 32));
+}
+
+__device__ __forceinline__ void ag_unpack_2u4_to_3u4_21b(
+    uint4 w0, uint4 w1, uint4& a, uint4& b, uint4& c) {
+  const uint64_t u0 = static_cast<uint64_t>(w0.x) | (static_cast<uint64_t>(w0.y) << 32);
+  const uint64_t u1 = static_cast<uint64_t>(w0.z) | (static_cast<uint64_t>(w0.w) << 32);
+  const uint64_t u2 = static_cast<uint64_t>(w1.x) | (static_cast<uint64_t>(w1.y) << 32);
+  const uint64_t u3 = static_cast<uint64_t>(w1.z) | (static_cast<uint64_t>(w1.w) << 32);
+  ag_unpack3x21(u0, a.x, a.y, a.z);
+  ag_unpack3x21(u1, a.w, b.x, b.y);
+  ag_unpack3x21(u2, b.z, b.w, c.x);
+  ag_unpack3x21(u3, c.y, c.z, c.w);
+}
+
+__device__ __forceinline__ void ag_i32_packed_push_wblock(
+    const uint4* inp,
+    uint4* out_own,
+    uint4* p_dst,
+    uint32_t raw_base,
+    uint32_t wire_base,
+    uint32_t send_packs,
+    bool do_local_copy,
+    uint32_t lane) {
+  if (raw_base >= send_packs) return;
+  const uint32_t p0 = raw_base + lane;
+  const uint32_t p1 = raw_base + 32u + lane;
+  const uint32_t p2 = raw_base + 64u + lane;
+  uint4 a, b, c;
+  if (raw_base + 96u <= send_packs) {
+    a = inp[p0];
+    b = inp[p1];
+    c = inp[p2];
+    if (do_local_copy) {
+      out_own[p0] = a;
+      out_own[p1] = b;
+      out_own[p2] = c;
+    }
+  } else {
+    a = make_uint4(0u, 0u, 0u, 0u);
+    b = make_uint4(0u, 0u, 0u, 0u);
+    c = make_uint4(0u, 0u, 0u, 0u);
+    if (p0 < send_packs) {
+      a = inp[p0];
+      if (do_local_copy) out_own[p0] = a;
+    }
+    if (p1 < send_packs) {
+      b = inp[p1];
+      if (do_local_copy) out_own[p1] = b;
+    }
+    if (p2 < send_packs) {
+      c = inp[p2];
+      if (do_local_copy) out_own[p2] = c;
+    }
+  }
+  uint4 w0, w1;
+  ag_pack_3u4_to_2u4_21b(a, b, c, w0, w1);
+  st_wt_u4(p_dst + wire_base + lane, w0);
+  st_wt_u4(p_dst + wire_base + 32u + lane, w1);
+}
+
+__device__ __forceinline__ void ag_i32_packed_unpack_wblock(
+    uint4* out_peer,
+    const uint4* l_src,
+    uint32_t raw_base,
+    uint32_t wire_base,
+    uint32_t recv_packs,
+    uint32_t lane) {
+  if (raw_base >= recv_packs) return;
+  const uint4 w0 = ld_cv_u4(l_src + wire_base + lane);
+  const uint4 w1 = ld_cv_u4(l_src + wire_base + 32u + lane);
+  uint4 a, b, c;
+  ag_unpack_2u4_to_3u4_21b(w0, w1, a, b, c);
+  const uint32_t p0 = raw_base + lane;
+  const uint32_t p1 = raw_base + 32u + lane;
+  const uint32_t p2 = raw_base + 64u + lane;
+  if (raw_base + 96u <= recv_packs) {
+    out_peer[p0] = a;
+    out_peer[p1] = b;
+    out_peer[p2] = c;
+  } else {
+    if (p0 < recv_packs) out_peer[p0] = a;
+    if (p1 < recv_packs) out_peer[p1] = b;
+    if (p2 < recv_packs) out_peer[p2] = c;
+  }
+}
+
+template <bool kPipelined, bool kUsePdl>
+__global__ __launch_bounds__(512, 2) void tp2_all_gather_i32_packed_u4_kernel(
+    const uint4* inp,
+    uint4* out,
+    uint4* __restrict__ local_buf,
+    uint4* __restrict__ peer_buf,
+    uint8_t* __restrict__ local_flags,
+    uint8_t* __restrict__ peer_flags,
+    uint64_t* __restrict__ call_epoch_ptr,
+    uint32_t* __restrict__ cta_done_ptr,
+    uint32_t slot_stride_packs,
+    uint32_t send_packs,
+    uint32_t recv_packs,
+    uint32_t own_out_base,
+    uint32_t peer_out_base,
+    uint32_t lane_wblocks,
+    int num_chunks,
+    bool skip_local_copy) {
+  const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t bdim = static_cast<uint32_t>(blockDim.x);
+  const uint32_t gdim = static_cast<uint32_t>(gridDim.x);
+  const uint32_t lane = tid & 31u;
+  const uint32_t warp_id = tid >> 5;
+  const uint32_t num_warps = bdim >> 5;
+
+  uint64_t* const local_flag = flag_ptr_for_cta(local_flags, static_cast<int>(bid));
+  uint64_t* const peer_flag = flag_ptr_for_cta(peer_flags, static_cast<int>(bid));
+
+  const uint32_t chunk_wblocks = gdim * lane_wblocks;
+  const uint32_t lane_wb_base = bid * lane_wblocks;
+  const uint32_t lane_wire_base = lane_wb_base * 64u;
+  const uint32_t stride2 = bdim * 2u;
+
+#if __CUDA_ARCH__ >= 900
+  if constexpr (kUsePdl) {
+    asm volatile("griddepcontrol.wait;");
+  }
+#endif
+
+  __shared__ uint64_t s_base_epoch;
+  if (tid == 0u) {
+    s_base_epoch = ld_cg_u64(call_epoch_ptr);
+  }
+  __syncthreads();
+  const uint64_t base_epoch = s_base_epoch;
+
+  uint4* const out_own = out + static_cast<size_t>(own_out_base);
+  uint4* const out_peer = out + static_cast<size_t>(peer_out_base);
+  uint64_t epoch_advance = static_cast<uint64_t>(num_chunks);
+
+  if constexpr (!kPipelined) {
+    for (int c = 0; c < num_chunks; ++c) {
+      const uint64_t e = base_epoch + 1ull + static_cast<uint64_t>(c);
+      const size_t slot_off =
+          (e & 1ull) ? static_cast<size_t>(slot_stride_packs) : static_cast<size_t>(0);
+      uint4* const p_dst = peer_buf + slot_off + lane_wire_base;
+      const uint4* const l_src = local_buf + slot_off + lane_wire_base;
+      const uint32_t wb_start = static_cast<uint32_t>(c) * chunk_wblocks + lane_wb_base;
+
+      // Phase 1: Pack & push local indices over PCIe immediately (33.3% fewer wire bytes).
+      for (uint32_t wb = warp_id; wb < lane_wblocks; wb += num_warps) {
+        ag_i32_packed_push_wblock(
+            inp, out_own, p_dst,
+            (wb_start + wb) * 96u, wb * 64u, send_packs, false, lane);
+      }
+
+      __syncthreads();
+      if (tid == 0u) {
+        st_rel_sys_u64(peer_flag, e);
+      }
+
+      // Phase 2: Overlapped local HBM copy while packed payload flies over PCIe.
+      if (!skip_local_copy) {
+        ag_i32_copy_local_chunk(
+            inp, out_own, wb_start * 96u, lane_wblocks * 96u, send_packs, tid, bdim, stride2);
+      }
+
+      if (tid == 0u) {
+        while (ld_acq_sys_u64(local_flag) < e) {
+        }
+      }
+      __syncthreads();
+
+      // Phase 3: Unpack peer 3x21b payload into out_rows[peer_slice].
+      for (uint32_t wb = warp_id; wb < lane_wblocks; wb += num_warps) {
+        ag_i32_packed_unpack_wblock(
+            out_peer, l_src, (wb_start + wb) * 96u, wb * 64u, recv_packs, lane);
+      }
+    }
+  } else {
+    // 4-subslot pipelined path (num_chunks = 2k >= 4): identical epoch/half-slab
+    // contract as tp2_all_gather_i32_u4_kernel<true, ...>.
+    const uint32_t half_slot_packs = slot_stride_packs >> 1;
+    const uint32_t base_half = static_cast<uint32_t>((base_epoch + 1ull) & 1ull);
+    auto subslot_off = [&](int chunk_idx) -> size_t {
+      const uint32_t cu = static_cast<uint32_t>(chunk_idx);
+      const uint32_t half_sel = base_half ^ ((cu >> 1) & 1u);
+      const uint32_t sub_sel = cu & 1u;
+      return static_cast<size_t>(half_sel) * static_cast<size_t>(slot_stride_packs) +
+             static_cast<size_t>(sub_sel) * static_cast<size_t>(half_slot_packs);
+    };
+
+    const bool do_local = !skip_local_copy;
+
+    // Prologue: push sub-chunks 0 and 1 back-to-back into free half H0.
+    {
+      uint4* const p_dst0 = peer_buf + subslot_off(0) + lane_wire_base;
+      for (uint32_t wb = warp_id; wb < lane_wblocks; wb += num_warps) {
+        ag_i32_packed_push_wblock(
+            inp, out_own, p_dst0, (lane_wb_base + wb) * 96u, wb * 64u, send_packs, do_local, lane);
+      }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+      st_rel_sys_u64(peer_flag, base_epoch + 1ull);
+    }
+
+    {
+      uint4* const p_dst1 = peer_buf + subslot_off(1) + lane_wire_base;
+      const uint32_t wb1 = chunk_wblocks + lane_wb_base;
+      for (uint32_t wb = warp_id; wb < lane_wblocks; wb += num_warps) {
+        ag_i32_packed_push_wblock(
+            inp, out_own, p_dst1, (wb1 + wb) * 96u, wb * 64u, send_packs, do_local, lane);
+      }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+      st_rel_sys_u64(peer_flag, base_epoch + 2ull);
+      while (ld_acq_sys_u64(local_flag) < base_epoch + 1ull) {
+      }
+    }
+    __syncthreads();
+
+    // Steady-state pipelined loop: overlap Push(c + 2) with Unpack(c).
+    for (int c = 0; c < num_chunks - 2; ++c) {
+      const int next = c + 2;
+      uint4* const p_dst_next = peer_buf + subslot_off(next) + lane_wire_base;
+      const uint4* const l_src_cur = local_buf + subslot_off(c) + lane_wire_base;
+      const uint32_t wb_next = static_cast<uint32_t>(next) * chunk_wblocks + lane_wb_base;
+      const uint32_t wb_cur = static_cast<uint32_t>(c) * chunk_wblocks + lane_wb_base;
+
+      for (uint32_t wb = warp_id; wb < lane_wblocks; wb += num_warps) {
+        ag_i32_packed_push_wblock(
+            inp, out_own, p_dst_next, (wb_next + wb) * 96u, wb * 64u, send_packs, do_local, lane);
+        ag_i32_packed_unpack_wblock(
+            out_peer, l_src_cur, (wb_cur + wb) * 96u, wb * 64u, recv_packs, lane);
+      }
+      __syncthreads();
+      if (tid == 0u) {
+        st_rel_sys_u64(peer_flag, base_epoch + 1ull + static_cast<uint64_t>(next));
+        const uint64_t wait_e = base_epoch + 1ull + static_cast<uint64_t>(c + 1);
+        while (ld_acq_sys_u64(local_flag) < wait_e) {
+        }
+      }
+      __syncthreads();
+    }
+
+    // Epilogue: unpack final two sub-chunks.
+    const int c_penult = num_chunks - 2;
+    {
+      const uint4* const l_src_p = local_buf + subslot_off(c_penult) + lane_wire_base;
+      const uint32_t wb_p = static_cast<uint32_t>(c_penult) * chunk_wblocks + lane_wb_base;
+      for (uint32_t wb = warp_id; wb < lane_wblocks; wb += num_warps) {
+        ag_i32_packed_unpack_wblock(
+            out_peer, l_src_p, (wb_p + wb) * 96u, wb * 64u, recv_packs, lane);
+      }
+    }
+
+    if (tid == 0u) {
+      const uint64_t wait_last = base_epoch + static_cast<uint64_t>(num_chunks);
+      while (ld_acq_sys_u64(local_flag) < wait_last) {
+      }
+    }
+    __syncthreads();
+
+    const int c_last = num_chunks - 1;
+    {
+      const uint4* const l_src_l = local_buf + subslot_off(c_last) + lane_wire_base;
+      const uint32_t wb_l = static_cast<uint32_t>(c_last) * chunk_wblocks + lane_wb_base;
+      for (uint32_t wb = warp_id; wb < lane_wblocks; wb += num_warps) {
+        ag_i32_packed_unpack_wblock(
+            out_peer, l_src_l, (wb_l + wb) * 96u, wb * 64u, recv_packs, lane);
+      }
+    }
+
+    epoch_advance = static_cast<uint64_t>(num_chunks) +
+                    static_cast<uint64_t>((num_chunks >> 1) & 1);
+  }
+
+  __syncthreads();
+  if (tid == 0u) {
+    const unsigned int prev = atomicAdd(cta_done_ptr, 1u);
+    if (prev == gdim - 1u) {
+      st_cg_u32(cta_done_ptr, 0u);
+      st_cg_u64(call_epoch_ptr, base_epoch + epoch_advance);
+      __threadfence();
+    }
+  }
+
+#if __CUDA_ARCH__ >= 900
+  if constexpr (kUsePdl) {
+    __syncthreads();
+    asm volatile("griddepcontrol.launch_dependents;");
+  }
+#endif
+}
 //   Stage 1: grid=(M, S), block=256, <= 8.5 KiB SMEM, 0 spills.
 //            Pass 1 computes exact online (max, sumexp), draft_logit,
 //            Philox-4x32-10 Gumbel-max, and 2048-bin top-11-bit ordered-float
@@ -8662,12 +8991,15 @@ __global__ __launch_bounds__(256, 2) void tp2_ar_wide_norm_sm_general_kernel(
 #endif
 }
 
-// ---- Kernel C1: Fused Prefill CE-DMA BF12 Unpack + WideNorm Fast Path ----
-// For H % 256 == 0, H <= 4096, NUM_STREAMS in {3, 4}, blockDim.x = H / 8 (384 for H = 3072).
-// Fast path (no outliers in row): 0 SMEM traffic, 0 staging VRAM, pure registers!
+// ---- Kernel C1: Fused Prefill CE-DMA (BF12 or Raw BF16) Unpack + WideNorm Fast Path ----
+// For H % 256 == 0, H <= 3072 (BF16 S=3, __launch_bounds__(384, 2) -> 2 CTAs/SM across 170 SMs)
+// or H <= 4096 (FP32 S=4, __launch_bounds__(512, 1)), blockDim.x = H / 8 (384 for H = 3072).
+// Fast path (no outliers in chunk): 0 SMEM traffic, 0 extra barriers, coalesced 32-bit emax load!
 // Outlier row path: patches matching outliers in 6 KiB SMEM s_peer_u16[H] -> 100% bit-exact!
-template <bool kStreamsBf16, bool kRead2, bool kAnyQuant, bool kWaitExit, int kNumStreams = 4>
-__global__ __launch_bounds__(512, 1) void dma2_bf12_unpack_wide_norm_fast_ack_kernel(
+template <bool kStreamsBf16, bool kRead2, bool kAnyQuant, bool kWaitExit, int kNumStreams = 4,
+          bool kBf12 = true>
+__global__ __launch_bounds__(kStreamsBf16 ? 384 : 512, kStreamsBf16 ? 2 : 1)
+void dma2_bf12_unpack_wide_norm_fast_ack_kernel(
     WideNormParams p,
     const uint8_t* __restrict__ peer_packed_base,
     uint32_t row_offset,
@@ -8689,13 +9021,15 @@ __global__ __launch_bounds__(512, 1) void dma2_bf12_unpack_wide_norm_fast_ack_ke
   const uint32_t gdim = static_cast<uint32_t>(gridDim.x);
   const uint32_t h_u4 = bdim;
   const uint32_t h_f4 = h_u4 * 2u;
-  const uint32_t sub_l = tid & 3u;
+  const uint32_t lane = tid & 31u;
+  const uint32_t sub_g = lane >> 2;
 
   __shared__ float s_w[4];
   __shared__ float s_r[4];
   __shared__ float s_f1[4];
   __shared__ float s_f2[4];
   __shared__ float s_reduce[34];
+  __shared__ uint32_t s_outlier_cnt;
 
   if (tid < 16u) {
     const uint32_t s = tid & 3u;
@@ -8712,13 +9046,21 @@ __global__ __launch_bounds__(512, 1) void dma2_bf12_unpack_wide_norm_fast_ack_ke
       }
     }
   }
+  if constexpr (kBf12) {
+    if (tid == 0u) {
+      const uint32_t raw_cnt =
+          ld_cv_u32(reinterpret_cast<const uint32_t*>(peer_packed_base));
+      s_outlier_cnt = (raw_cnt < outlier_cap) ? raw_cnt : outlier_cap;
+    }
+  }
   __syncthreads();
 
   const uint2* dense_sm_u2 = reinterpret_cast<const uint2*>(peer_packed_base + off_sm);
   const uint32_t* dense_nib_u32 = reinterpret_cast<const uint32_t*>(peer_packed_base + off_nib);
-  const uint8_t* emax_in = peer_packed_base + off_emax;
+  const uint32_t* emax_u32 = reinterpret_cast<const uint32_t*>(peer_packed_base + off_emax);
   const uint64_t* outliers_ptr =
       reinterpret_cast<const uint64_t*>(peer_packed_base + off_outliers);
+  const uint4* peer_raw_u4 = reinterpret_cast<const uint4*>(peer_packed_base);
   const uint4* upd_all = reinterpret_cast<const uint4*>(p.update);
   const size_t nst_h_vec =
       static_cast<size_t>(kNumStreams) * static_cast<size_t>(kStreamsBf16 ? h_u4 : h_f4);
@@ -8726,37 +9068,44 @@ __global__ __launch_bounds__(512, 1) void dma2_bf12_unpack_wide_norm_fast_ack_ke
   for (uint32_t lr = bid; lr < chunk_rows; lr += gdim) {
     const uint32_t gr = row_offset + lr;
     const uint32_t e_row_start = lr * p.H;
-    const uint32_t g = (e_row_start + tid * 8u) >> 5;
-    uint32_t emax = (sub_l == 0u) ? ld_cv_u8(emax_in + g) : 0u;
-    emax = __shfl_sync(0xFFFFFFFFu, emax, 0, 4);
-
     const size_t lane_idx = static_cast<size_t>(e_row_start >> 3) + tid;
-    const uint2 sm_in = ld_cv_u2(dense_sm_u2 + lane_idx);
-    const uint32_t nib_in = ld_cv_u32(dense_nib_u32 + lane_idx);
 
-    uint32_t ob0, ob1, ob2, ob3;
     uint4 peer_u;
-    peer_u.x = bf12_decode_pair(sm_in.x & 0xFFFFu, nib_in & 0xFFu, emax, ob0);
-    peer_u.y = bf12_decode_pair(sm_in.x >> 16, (nib_in >> 8) & 0xFFu, emax, ob1);
-    peer_u.z = bf12_decode_pair(sm_in.y & 0xFFFFu, (nib_in >> 16) & 0xFFu, emax, ob2);
-    peer_u.w = bf12_decode_pair(sm_in.y >> 16, nib_in >> 24, emax, ob3);
+    if constexpr (kBf12) {
+      // H % 256 == 0 -> warp covers 8 groups (8 contiguous bytes, 8B-aligned in emax_in).
+      // Lanes 0 & 1 issue two coalesced 32-bit loads instead of 8 scattered byte loads.
+      const uint32_t warp_g0_u32 = ((e_row_start + ((tid & ~31u) * 8u)) >> 5) >> 2;
+      const uint32_t raw_ew = (lane < 2u) ? ld_cv_u32(emax_u32 + warp_g0_u32 + lane) : 0u;
+      const uint32_t emax_w = __shfl_sync(0xFFFFFFFFu, raw_ew, static_cast<int>(sub_g >> 2));
+      const uint32_t emax = (emax_w >> ((sub_g & 3u) * 8u)) & 0xFFu;
 
-    if (__syncthreads_or((ob0 | ob1 | ob2 | ob3) != 0u)) {
-      reinterpret_cast<uint4*>(s_peer_u16)[tid] = peer_u;
-      __syncthreads();
-      const uint32_t raw_cnt =
-          ld_cv_u32(reinterpret_cast<const uint32_t*>(peer_packed_base));
-      const uint32_t cnt = (raw_cnt < outlier_cap) ? raw_cnt : outlier_cap;
-      const uint32_t e_row_end = e_row_start + p.H;
-      for (uint32_t k = tid; k < cnt; k += bdim) {
-        const uint64_t entry = ld_cv_u64(outliers_ptr + k);
-        const uint32_t eidx = static_cast<uint32_t>(entry >> 16);
-        if (eidx >= e_row_start && eidx < e_row_end) {
-          s_peer_u16[eidx - e_row_start] = static_cast<uint16_t>(entry & 0xFFFFu);
+      const uint2 sm_in = ld_cv_u2(dense_sm_u2 + lane_idx);
+      const uint32_t nib_in = ld_cv_u32(dense_nib_u32 + lane_idx);
+
+      uint32_t ob0, ob1, ob2, ob3;
+      peer_u.x = bf12_decode_pair(sm_in.x & 0xFFFFu, nib_in & 0xFFu, emax, ob0);
+      peer_u.y = bf12_decode_pair(sm_in.x >> 16, (nib_in >> 8) & 0xFFu, emax, ob1);
+      peer_u.z = bf12_decode_pair(sm_in.y & 0xFFFFu, (nib_in >> 16) & 0xFFu, emax, ob2);
+      peer_u.w = bf12_decode_pair(sm_in.y >> 16, nib_in >> 24, emax, ob3);
+
+      // Uniform chunk-level fast-skip: skips __syncthreads_or barrier on zero-outlier chunks!
+      if (s_outlier_cnt != 0u && __syncthreads_or((ob0 | ob1 | ob2 | ob3) != 0u)) {
+        reinterpret_cast<uint4*>(s_peer_u16)[tid] = peer_u;
+        __syncthreads();
+        const uint32_t cnt = s_outlier_cnt;
+        const uint32_t e_row_end = e_row_start + p.H;
+        for (uint32_t k = tid; k < cnt; k += bdim) {
+          const uint64_t entry = ld_cv_u64(outliers_ptr + k);
+          const uint32_t eidx = static_cast<uint32_t>(entry >> 16);
+          if (eidx >= e_row_start && eidx < e_row_end) {
+            s_peer_u16[eidx - e_row_start] = static_cast<uint16_t>(entry & 0xFFFFu);
+          }
         }
+        __syncthreads();
+        peer_u = reinterpret_cast<const uint4*>(s_peer_u16)[tid];
       }
-      __syncthreads();
-      peer_u = reinterpret_cast<const uint4*>(s_peer_u16)[tid];
+    } else {
+      peer_u = ld_cv_u4(peer_raw_u4 + lane_idx);
     }
 
     const size_t row_pack_off = static_cast<size_t>(gr) * h_u4;
@@ -8836,8 +9185,8 @@ __global__ __launch_bounds__(512, 1) void dma2_bf12_unpack_wide_norm_fast_ack_ke
   }
 }
 
-// ---- Kernel C2: Fused Prefill CE-DMA BF12 Unpack + WideNorm General Path (H%32==0, S<=8) ----
-template <bool kStreamsBf16, bool kWaitExit>
+// ---- Kernel C2: Fused Prefill CE-DMA (BF12 or Raw BF16) Unpack + WideNorm General Path ----
+template <bool kStreamsBf16, bool kWaitExit, bool kBf12 = true>
 __global__ __launch_bounds__(256, 2) void dma2_bf12_unpack_wide_norm_general_ack_kernel(
     WideNormParams p,
     const uint8_t* __restrict__ peer_packed_base,
@@ -8875,6 +9224,7 @@ __global__ __launch_bounds__(256, 2) void dma2_bf12_unpack_wide_norm_general_ack
   __shared__ float s_f1[8];
   __shared__ float s_f2[8];
   __shared__ float s_reduce[17];
+  __shared__ uint32_t s_outlier_cnt;
 
   if (tid < nst) {
     s_w[tid] = __fmul_rn(wide_sigmoid_rn(p.write_logit[tid]), 2.0f);
@@ -8884,6 +9234,13 @@ __global__ __launch_bounds__(256, 2) void dma2_bf12_unpack_wide_norm_general_ack
       s_f2[tid] = wide_read_factor<kStreamsBf16>(p.read_logit2[tid]);
     }
   }
+  if constexpr (kBf12) {
+    if (tid == 0u) {
+      const uint32_t raw_cnt =
+          ld_cv_u32(reinterpret_cast<const uint32_t*>(peer_packed_base));
+      s_outlier_cnt = (raw_cnt < outlier_cap) ? raw_cnt : outlier_cap;
+    }
+  }
   __syncthreads();
 
   const uint2* dense_sm_u2 = reinterpret_cast<const uint2*>(peer_packed_base + off_sm);
@@ -8891,6 +9248,7 @@ __global__ __launch_bounds__(256, 2) void dma2_bf12_unpack_wide_norm_general_ack
   const uint8_t* emax_in = peer_packed_base + off_emax;
   const uint64_t* outliers_ptr =
       reinterpret_cast<const uint64_t*>(peer_packed_base + off_outliers);
+  const uint4* peer_raw_u4 = reinterpret_cast<const uint4*>(peer_packed_base);
   const uint4* upd_all = reinterpret_cast<const uint4*>(p.update);
   const size_t nst_h_vec =
       static_cast<size_t>(nst) * static_cast<size_t>(kStreamsBf16 ? h_u4 : h_f4);
@@ -8918,45 +9276,50 @@ __global__ __launch_bounds__(256, 2) void dma2_bf12_unpack_wide_norm_general_ack
       const uint32_t tile_e_start = e_row_start + base * 8u;
       const uint32_t tile_e_end = e_row_start + min(h_u4, base + bdim) * 8u;
 
-      uint32_t emax = 0u;
-      if (valid && sub_l == 0u) {
-        const uint32_t g = (e_row_start + c * 8u) >> 5;
-        emax = ld_cv_u8(emax_in + g);
-      }
-      emax = __shfl_sync(0xFFFFFFFFu, emax, 0, 4);
-
       uint4 peer_u{};
-      uint32_t any_out = 0u;
-      if (valid) {
-        const size_t lane_idx = static_cast<size_t>(e_row_start >> 3) + c;
-        const uint2 sm_in = ld_cv_u2(dense_sm_u2 + lane_idx);
-        const uint32_t nib_in = ld_cv_u32(dense_nib_u32 + lane_idx);
-        uint32_t ob0, ob1, ob2, ob3;
-        peer_u.x = bf12_decode_pair(sm_in.x & 0xFFFFu, nib_in & 0xFFu, emax, ob0);
-        peer_u.y = bf12_decode_pair(sm_in.x >> 16, (nib_in >> 8) & 0xFFu, emax, ob1);
-        peer_u.z = bf12_decode_pair(sm_in.y & 0xFFFFu, (nib_in >> 16) & 0xFFu, emax, ob2);
-        peer_u.w = bf12_decode_pair(sm_in.y >> 16, nib_in >> 24, emax, ob3);
-        any_out = ob0 | ob1 | ob2 | ob3;
-      }
-
-      if (__syncthreads_or(any_out != 0u)) {
-        if (valid) {
-          s_peer_u4[tid] = peer_u;
+      if constexpr (kBf12) {
+        uint32_t emax = 0u;
+        if (valid && sub_l == 0u) {
+          const uint32_t g = (e_row_start + c * 8u) >> 5;
+          emax = ld_cv_u8(emax_in + g);
         }
-        __syncthreads();
-        const uint32_t raw_cnt =
-            ld_cv_u32(reinterpret_cast<const uint32_t*>(peer_packed_base));
-        const uint32_t cnt = (raw_cnt < outlier_cap) ? raw_cnt : outlier_cap;
-        for (uint32_t k = tid; k < cnt; k += bdim) {
-          const uint64_t entry = ld_cv_u64(outliers_ptr + k);
-          const uint32_t eidx = static_cast<uint32_t>(entry >> 16);
-          if (eidx >= tile_e_start && eidx < tile_e_end) {
-            s_peer_u16[eidx - tile_e_start] = static_cast<uint16_t>(entry & 0xFFFFu);
+        emax = __shfl_sync(0xFFFFFFFFu, emax, 0, 4);
+
+        uint32_t any_out = 0u;
+        if (valid) {
+          const size_t lane_idx = static_cast<size_t>(e_row_start >> 3) + c;
+          const uint2 sm_in = ld_cv_u2(dense_sm_u2 + lane_idx);
+          const uint32_t nib_in = ld_cv_u32(dense_nib_u32 + lane_idx);
+          uint32_t ob0, ob1, ob2, ob3;
+          peer_u.x = bf12_decode_pair(sm_in.x & 0xFFFFu, nib_in & 0xFFu, emax, ob0);
+          peer_u.y = bf12_decode_pair(sm_in.x >> 16, (nib_in >> 8) & 0xFFu, emax, ob1);
+          peer_u.z = bf12_decode_pair(sm_in.y & 0xFFFFu, (nib_in >> 16) & 0xFFu, emax, ob2);
+          peer_u.w = bf12_decode_pair(sm_in.y >> 16, nib_in >> 24, emax, ob3);
+          any_out = ob0 | ob1 | ob2 | ob3;
+        }
+
+        if (s_outlier_cnt != 0u && __syncthreads_or(any_out != 0u)) {
+          if (valid) {
+            s_peer_u4[tid] = peer_u;
+          }
+          __syncthreads();
+          const uint32_t cnt = s_outlier_cnt;
+          for (uint32_t k = tid; k < cnt; k += bdim) {
+            const uint64_t entry = ld_cv_u64(outliers_ptr + k);
+            const uint32_t eidx = static_cast<uint32_t>(entry >> 16);
+            if (eidx >= tile_e_start && eidx < tile_e_end) {
+              s_peer_u16[eidx - tile_e_start] = static_cast<uint16_t>(entry & 0xFFFFu);
+            }
+          }
+          __syncthreads();
+          if (valid) {
+            peer_u = s_peer_u4[tid];
           }
         }
-        __syncthreads();
+      } else {
         if (valid) {
-          peer_u = s_peer_u4[tid];
+          const size_t lane_idx = static_cast<size_t>(e_row_start >> 3) + c;
+          peer_u = ld_cv_u4(peer_raw_u4 + lane_idx);
         }
       }
 
@@ -9077,6 +9440,320 @@ __global__ __launch_bounds__(256, 2) void dma2_bf12_unpack_wide_norm_general_ack
       }
     }
   }
+}
+
+// ============================================================================
+// Wave B11 Kernel D: Fused Decode Routed-MoE 1-Shot PCIe-IPC
+//   (FP32->BF16 or BF16) + AllReduce + RMSNorm -> BF16
+//   Replaces 3 launches (fp32_to_bf16_vec4 -> IPC push -> vllm::rms_norm)
+//   with ONE CUDA-graph-safe launch matching vllm::rms_norm bit-exact!
+// ============================================================================
+
+template <bool kInputFp32, bool kUsePdl>
+__global__ __launch_bounds__(512, 2) void tp2_ar_rmsnorm_1shot_fast_kernel(
+    const void* __restrict__ inp,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out,
+    uint4* __restrict__ local_buf,
+    uint4* __restrict__ peer_buf,
+    uint8_t* __restrict__ local_flags,
+    uint8_t* __restrict__ peer_flags,
+    uint64_t* __restrict__ call_epoch_ptr,
+    uint32_t* __restrict__ cta_done_ptr,
+    uint32_t slot_stride_packs,
+    uint32_t M,
+    uint32_t H,
+    float eps) {
+  const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t bdim = static_cast<uint32_t>(blockDim.x);  // == H / 8
+  const uint32_t gdim = static_cast<uint32_t>(gridDim.x);
+  const uint32_t h_u4 = bdim;
+  const uint32_t lane = tid & 31u;
+  const uint32_t warp_id = tid >> 5;
+  const uint32_t num_warps = bdim >> 5;
+
+  uint64_t* const local_flag = flag_ptr_for_cta(local_flags, static_cast<int>(bid));
+  uint64_t* const peer_flag = flag_ptr_for_cta(peer_flags, static_cast<int>(bid));
+
+  __shared__ float s_reduce[17];
+
+#if __CUDA_ARCH__ >= 900
+  if constexpr (kUsePdl) {
+    asm volatile("griddepcontrol.wait;");
+  }
+#endif
+
+  auto load_row_bf16_u4 = [&](uint32_t row, uint32_t col_u4) -> uint4 {
+    if constexpr (kInputFp32) {
+      const float4* f4 = reinterpret_cast<const float4*>(inp) +
+                         static_cast<size_t>(row) * static_cast<size_t>(h_u4 * 2u) +
+                         static_cast<size_t>(col_u4) * 2u;
+      const float4 a = f4[0];
+      const float4 b = f4[1];
+      return pack_f32x8_to_bf16_u4(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+    } else {
+      const uint4* u4 = reinterpret_cast<const uint4*>(inp) +
+                        static_cast<size_t>(row) * static_cast<size_t>(h_u4);
+      return u4[col_u4];
+    }
+  };
+
+  // Phase 1: Convert (if FP32) + immediate PCIe push + release CTA flag (0 pre-push barriers!).
+  const uint64_t e = ld_cg_u64(call_epoch_ptr) + 1ull;
+  const size_t slot_off =
+      (e & 1ull) ? static_cast<size_t>(slot_stride_packs) : static_cast<size_t>(0);
+
+  const size_t row0_off = static_cast<size_t>(bid) * static_cast<size_t>(h_u4);
+  const uint4 local_u0 = load_row_bf16_u4(bid, tid);
+  st_wt_u4(peer_buf + slot_off + row0_off + tid, local_u0);
+  for (uint32_t row = bid + gdim; row < M; row += gdim) {
+    const size_t r_off = static_cast<size_t>(row) * static_cast<size_t>(h_u4);
+    st_wt_u4(peer_buf + slot_off + r_off + tid, load_row_bf16_u4(row, tid));
+  }
+  __syncthreads();
+  if (tid == 0u) {
+    st_rel_sys_u64(peer_flag, e);
+  }
+
+  // Phase 2 (overlapped with PCIe flight): pre-load norm_weight on tid != 0 while tid == 0 polls!
+  uint4 w_u4{};
+  if (tid != 0u) {
+    w_u4 = reinterpret_cast<const uint4*>(weight)[tid];
+  }
+  if (tid == 0u) {
+    while (ld_acq_sys_u64(local_flag) < e) {
+    }
+    w_u4 = reinterpret_cast<const uint4*>(weight)[0];
+  }
+  __syncthreads();
+
+  float w0, w1, w2, w3, w4, w5, w6, w7;
+  unpack_bf16_u4_to_f32x8(w_u4, w0, w1, w2, w3, w4, w5, w6, w7);
+
+  // Phase 3: Exact IEEE BF16 sum + FP32 RMSNorm + parallel epoch retire.
+  uint4* const out_u4 = reinterpret_cast<uint4*>(out);
+  for (uint32_t row = bid; row < M; row += gdim) {
+    const size_t r_off = static_cast<size_t>(row) * static_cast<size_t>(h_u4);
+    const uint4 local_u = (row == bid) ? local_u0 : load_row_bf16_u4(row, tid);
+    const uint4 peer_u = ld_cv_u4(local_buf + slot_off + r_off + tid);
+    const uint4 red_u = add_bf16_u4(local_u, peer_u);
+
+    float x0, x1, x2, x3, x4, x5, x6, x7;
+    unpack_bf16_u4_to_f32x8(red_u, x0, x1, x2, x3, x4, x5, x6, x7);
+
+    float ss = __fadd_rn(
+        __fadd_rn(__fadd_rn(__fmul_rn(x0, x0), __fmul_rn(x1, x1)),
+                  __fadd_rn(__fmul_rn(x2, x2), __fmul_rn(x3, x3))),
+        __fadd_rn(__fadd_rn(__fmul_rn(x4, x4), __fmul_rn(x5, x5)),
+                  __fadd_rn(__fmul_rn(x6, x6), __fmul_rn(x7, x7))));
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      ss = __fadd_rn(ss, __shfl_xor_sync(0xFFFFFFFFu, ss, mask));
+    }
+    if (lane == 0u) {
+      s_reduce[warp_id] = ss;
+    }
+    __syncthreads();
+
+    if (warp_id == 0u) {
+      float v = (lane < num_warps) ? s_reduce[lane] : 0.0f;
+#pragma unroll
+      for (int mask = 8; mask > 0; mask >>= 1) {
+        v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, mask));
+      }
+      if (lane == 0u) {
+        s_reduce[16u] = rsqrtf(__fadd_rn(__fdiv_rn(v, static_cast<float>(H)), eps));
+      }
+    }
+    __syncthreads();
+
+    const bool is_last_row = (row + gdim >= M);
+    if (is_last_row && tid == 0u) {
+      const unsigned int prev = atomicAdd(cta_done_ptr, 1u);
+      if (prev == gdim - 1u) {
+        st_cg_u32(cta_done_ptr, 0u);
+        st_cg_u64(call_epoch_ptr, e);
+        __threadfence();
+      }
+    }
+
+    const float inv_rms = s_reduce[16u];
+    out_u4[r_off + tid] = pack_f32x8_to_bf16_u4(
+        __fmul_rn(__fmul_rn(x0, inv_rms), w0),
+        __fmul_rn(__fmul_rn(x1, inv_rms), w1),
+        __fmul_rn(__fmul_rn(x2, inv_rms), w2),
+        __fmul_rn(__fmul_rn(x3, inv_rms), w3),
+        __fmul_rn(__fmul_rn(x4, inv_rms), w4),
+        __fmul_rn(__fmul_rn(x5, inv_rms), w5),
+        __fmul_rn(__fmul_rn(x6, inv_rms), w6),
+        __fmul_rn(__fmul_rn(x7, inv_rms), w7));
+  }
+
+#if __CUDA_ARCH__ >= 900
+  if constexpr (kUsePdl) {
+    asm volatile("griddepcontrol.launch_dependents;");
+  }
+#endif
+}
+
+template <bool kInputFp32, bool kUsePdl>
+__global__ __launch_bounds__(256, 2) void tp2_ar_rmsnorm_general_kernel(
+    const void* __restrict__ inp,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out,
+    uint4* __restrict__ local_buf,
+    uint4* __restrict__ peer_buf,
+    uint8_t* __restrict__ local_flags,
+    uint8_t* __restrict__ peer_flags,
+    uint64_t* __restrict__ call_epoch_ptr,
+    uint32_t* __restrict__ cta_done_ptr,
+    uint32_t slot_stride_packs,
+    uint32_t row_offset,
+    uint32_t chunk_rows,
+    uint32_t H,
+    float eps) {
+  extern __shared__ uint4 s_red_u4[];
+  const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t bdim = static_cast<uint32_t>(blockDim.x);  // 256
+  const uint32_t gdim = static_cast<uint32_t>(gridDim.x);
+  const uint32_t h_u4 = H >> 3;
+  const uint32_t lane = tid & 31u;
+  const uint32_t warp_id = tid >> 5;
+  const uint32_t num_warps = bdim >> 5;
+
+  uint64_t* const local_flag = flag_ptr_for_cta(local_flags, static_cast<int>(bid));
+  uint64_t* const peer_flag = flag_ptr_for_cta(peer_flags, static_cast<int>(bid));
+
+  __shared__ uint64_t s_epoch;
+  __shared__ float s_reduce[17];
+
+#if __CUDA_ARCH__ >= 900
+  if constexpr (kUsePdl) {
+    asm volatile("griddepcontrol.wait;");
+  }
+#endif
+
+  if (tid == 0u) {
+    s_epoch = ld_cg_u64(call_epoch_ptr) + 1ull;
+  }
+  __syncthreads();
+
+  const uint64_t e = s_epoch;
+  const size_t slot_off =
+      (e & 1ull) ? static_cast<size_t>(slot_stride_packs) : static_cast<size_t>(0);
+
+  auto load_row_bf16_u4 = [&](uint32_t gr, uint32_t col_u4) -> uint4 {
+    if constexpr (kInputFp32) {
+      const float4* f4 = reinterpret_cast<const float4*>(inp) +
+                         static_cast<size_t>(gr) * static_cast<size_t>(h_u4 * 2u) +
+                         static_cast<size_t>(col_u4) * 2u;
+      const float4 a = f4[0];
+      const float4 b = f4[1];
+      return pack_f32x8_to_bf16_u4(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+    } else {
+      const uint4* u4 = reinterpret_cast<const uint4*>(inp) +
+                        static_cast<size_t>(gr) * static_cast<size_t>(h_u4);
+      return u4[col_u4];
+    }
+  };
+
+  // Phase 1: Push all rows owned by this CTA.
+  for (uint32_t lr = bid; lr < chunk_rows; lr += gdim) {
+    const uint32_t gr = row_offset + lr;
+    uint4* dst_row = peer_buf + slot_off + static_cast<size_t>(lr) * static_cast<size_t>(h_u4);
+    for (uint32_t c = tid; c < h_u4; c += bdim) {
+      st_wt_u4(dst_row + c, load_row_bf16_u4(gr, c));
+    }
+  }
+  __syncthreads();
+  if (tid == 0u) {
+    st_rel_sys_u64(peer_flag, e);
+    while (ld_acq_sys_u64(local_flag) < e) {
+    }
+  }
+  __syncthreads();
+
+  const uint4* const weight_u4 = reinterpret_cast<const uint4*>(weight);
+  uint4* const out_u4 = reinterpret_cast<uint4*>(out);
+
+  for (uint32_t lr = bid; lr < chunk_rows; lr += gdim) {
+    const uint32_t gr = row_offset + lr;
+    const uint4* peer_row =
+        local_buf + slot_off + static_cast<size_t>(lr) * static_cast<size_t>(h_u4);
+    uint4* out_row = out_u4 + static_cast<size_t>(gr) * static_cast<size_t>(h_u4);
+
+    float ss = 0.0f;
+    for (uint32_t c = tid; c < h_u4; c += bdim) {
+      const uint4 red_u = add_bf16_u4(load_row_bf16_u4(gr, c), ld_cv_u4(peer_row + c));
+      s_red_u4[c] = red_u;
+      float x0, x1, x2, x3, x4, x5, x6, x7;
+      unpack_bf16_u4_to_f32x8(red_u, x0, x1, x2, x3, x4, x5, x6, x7);
+      ss = __fadd_rn(
+          ss,
+          __fadd_rn(
+              __fadd_rn(__fadd_rn(__fmul_rn(x0, x0), __fmul_rn(x1, x1)),
+                        __fadd_rn(__fmul_rn(x2, x2), __fmul_rn(x3, x3))),
+              __fadd_rn(__fadd_rn(__fmul_rn(x4, x4), __fmul_rn(x5, x5)),
+                        __fadd_rn(__fmul_rn(x6, x6), __fmul_rn(x7, x7)))));
+    }
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      ss = __fadd_rn(ss, __shfl_xor_sync(0xFFFFFFFFu, ss, mask));
+    }
+    if (lane == 0u) {
+      s_reduce[warp_id] = ss;
+    }
+    __syncthreads();
+
+    if (warp_id == 0u) {
+      float v = (lane < num_warps) ? s_reduce[lane] : 0.0f;
+#pragma unroll
+      for (int mask = 8; mask > 0; mask >>= 1) {
+        v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, mask));
+      }
+      if (lane == 0u) {
+        s_reduce[16u] = rsqrtf(__fadd_rn(__fdiv_rn(v, static_cast<float>(H)), eps));
+      }
+    }
+    __syncthreads();
+
+    const float inv_rms = s_reduce[16u];
+    for (uint32_t c = tid; c < h_u4; c += bdim) {
+      float x0, x1, x2, x3, x4, x5, x6, x7;
+      float w0, w1, w2, w3, w4, w5, w6, w7;
+      unpack_bf16_u4_to_f32x8(s_red_u4[c], x0, x1, x2, x3, x4, x5, x6, x7);
+      unpack_bf16_u4_to_f32x8(weight_u4[c], w0, w1, w2, w3, w4, w5, w6, w7);
+      out_row[c] = pack_f32x8_to_bf16_u4(
+          __fmul_rn(__fmul_rn(x0, inv_rms), w0),
+          __fmul_rn(__fmul_rn(x1, inv_rms), w1),
+          __fmul_rn(__fmul_rn(x2, inv_rms), w2),
+          __fmul_rn(__fmul_rn(x3, inv_rms), w3),
+          __fmul_rn(__fmul_rn(x4, inv_rms), w4),
+          __fmul_rn(__fmul_rn(x5, inv_rms), w5),
+          __fmul_rn(__fmul_rn(x6, inv_rms), w6),
+          __fmul_rn(__fmul_rn(x7, inv_rms), w7));
+    }
+    __syncthreads();
+  }
+
+  __syncthreads();
+  if (tid == 0u) {
+    __threadfence();
+    const unsigned int prev = atomicAdd(cta_done_ptr, 1u);
+    if (prev == gdim - 1u) {
+      st_cg_u32(cta_done_ptr, 0u);
+      st_cg_u64(call_epoch_ptr, e);
+      __threadfence();
+    }
+  }
+#if __CUDA_ARCH__ >= 900
+  if constexpr (kUsePdl) {
+    __syncthreads();
+    asm volatile("griddepcontrol.launch_dependents;");
+  }
+#endif
 }
 
 // ============================================================================
@@ -9211,9 +9888,14 @@ static inline int choose_dma_sm_blocks(
     int64_t chunk_bytes, int64_t work_items, int user_blocks) {
   int64_t blocks = static_cast<int64_t>(user_blocks);
   if (blocks <= 0) {
-    blocks = (chunk_bytes <= 262144ll) ? 32ll : ((chunk_bytes <= 1048576ll) ? 64ll : 128ll);
+    const int64_t env_blk = parse_env_i64("FLAN_ML5_DMA_SM_BLOCKS", 0ll);
+    if (env_blk > 0ll && chunk_bytes > 1048576ll) {
+      blocks = env_blk;
+    } else {
+      blocks = (chunk_bytes <= 262144ll) ? 32ll : ((chunk_bytes <= 1048576ll) ? 64ll : 170ll);
+    }
   }
-  blocks = std::max<int64_t>(1ll, std::min<int64_t>(blocks, static_cast<int64_t>(kMaxCTAs)));
+  blocks = std::max<int64_t>(1ll, std::min<int64_t>(blocks, 512ll));
   if (work_items > 0ll && blocks > work_items) {
     blocks = work_items;
   }
@@ -9303,6 +9985,37 @@ static inline void launch_maybe_pdl(
     Args... args) {
   launch_maybe_pdl_smem(kernel, blocks, threads, 0u, stream, enable_pdl, args...);
 }
+
+// ============================================================================
+// Async Split Prefill CE-DMA Handle (Wave B11)
+//   Keeps input tensor alive across submit -> overlapped compute -> finish.
+// ============================================================================
+
+enum class AsyncDmaKind : int {
+  kNone = 0,
+  kBf16Ar = 1,
+  kWideNorm = 2,
+};
+
+struct AsyncDmaHandle {
+  uint64_t token = 0ull;
+  AsyncDmaKind kind = AsyncDmaKind::kNone;
+  bool use_bf12 = true;
+  bool aligned = true;
+  bool consumed = false;
+  int start_slot = 0;
+  int64_t num_chunks = 0;
+  int64_t prefetched_chunks = 0;
+  int64_t chunk_step = 0;  // elements (kBf16Ar) or rows (kWideNorm)
+  int64_t numel = 0;
+  int64_t M = 0;
+  int64_t H = 0;
+  int blocks = 0;
+  int threads = 256;
+  torch::Tensor inp_ref;
+
+  int kind_int() const { return static_cast<int>(kind); }
+};
 
 // ============================================================================
 // PcieTp2Workspace: Raw cudaMalloc IPC slab (Level-2 sleep/wake safe)
@@ -9405,6 +10118,23 @@ class PcieTp2Workspace {
       close_noexcept();
       TORCH_CHECK(
           false, "cudaEventCreateWithFlags(ev_pre_pack) failed: ", cudaGetErrorString(err));
+    }
+    for (int i = 0; i < 2; ++i) {
+      err = cudaEventCreateWithFlags(&ev_pack_done_[i], cudaEventDisableTiming);
+      if (err != cudaSuccess) {
+        close_noexcept();
+        TORCH_CHECK(
+            false, "cudaEventCreateWithFlags(ev_pack_done) failed: ", cudaGetErrorString(err));
+      }
+      err = cudaEventCreateWithFlags(&ev_pack_slot_free_[i], cudaEventDisableTiming);
+      if (err != cudaSuccess) {
+        close_noexcept();
+        TORCH_CHECK(
+            false,
+            "cudaEventCreateWithFlags(ev_pack_slot_free) failed: ",
+            cudaGetErrorString(err));
+      }
+      pack_slot_event_recorded_[i] = false;
     }
 
     // Local-only (non-IPC) double-buffered staging for BF12-Wire pack (capped at 24 MiB/slot;
@@ -9515,6 +10245,9 @@ class PcieTp2Workspace {
         sync_err == cudaSuccess,
         "reset_epoch post-clear cudaDeviceSynchronize failed: ", cudaGetErrorString(sync_err));
     host_dma_slot_ = 0;
+    async_in_flight_ = false;
+    pack_slot_event_recorded_[0] = false;
+    pack_slot_event_recorded_[1] = false;
   }
 
   int64_t bf12_overflow_count() const {
@@ -9564,6 +10297,7 @@ class PcieTp2Workspace {
   bool has_zero_fallback_top_p() const { return true; }
   int64_t local_slab_ptr() const { return reinterpret_cast<int64_t>(local_slab_); }
   int64_t peer_slab_ptr() const { return reinterpret_cast<int64_t>(peer_slab_); }
+  bool has_pending_async() const { return async_in_flight_; }
 
   // ---- Collective 1: BF16 Bidirectional Bulk AllReduce ----
   torch::Tensor all_reduce_bf16(
@@ -10350,6 +11084,281 @@ class PcieTp2Workspace {
     return out_rows;
   }
 
+  // ---- Collective 2b-iii (Wave B11): Bit-Packed 3x21b TP=2 int32 Row AllGather ----
+  //   Exact -33.3% PCIe wire bytes for indices in [-1, max_seqlen_k - 1] when
+  //   max_seqlen_k < (1 << 21) - 2 (2,097,150). Transparently falls back to raw 32-bit
+  //   all_gather_i32 when max_seqlen_k >= (1 << 21) - 2!
+  torch::Tensor all_gather_i32_packed(
+      const torch::Tensor& local_rows,
+      torch::Tensor& out_rows,
+      int64_t n0,
+      int64_t n1,
+      int64_t max_seqlen_k,
+      int blocks = 0,
+      int threads = 256,
+      bool enable_pdl = false) {
+    TORCH_CHECK(max_seqlen_k >= 0, "all_gather_i32_packed: max_seqlen_k must be >= 0, got ", max_seqlen_k);
+    if (max_seqlen_k >= ((1ll << 21) - 2ll)) {
+      return all_gather_i32(local_rows, out_rows, n0, n1, blocks, threads, enable_pdl);
+    }
+
+    check_ready();
+    TORCH_CHECK(
+        local_rows.is_cuda() && out_rows.is_cuda(),
+        "all_gather_i32_packed: local_rows and out_rows must be CUDA tensors");
+    TORCH_CHECK(
+        local_rows.get_device() == device_ && out_rows.get_device() == device_,
+        "all_gather_i32_packed: local_rows and out_rows must live on workspace device ", device_);
+    TORCH_CHECK(
+        local_rows.scalar_type() == torch::kInt32 && out_rows.scalar_type() == torch::kInt32,
+        "all_gather_i32_packed requires int32 tensors");
+    TORCH_CHECK(
+        local_rows.is_contiguous() && out_rows.is_contiguous(),
+        "all_gather_i32_packed requires contiguous tensors");
+    TORCH_CHECK(
+        local_rows.dim() == 2 && out_rows.dim() == 2,
+        "all_gather_i32_packed requires 2D tensors [n_local, K] and [n0+n1, K]");
+    TORCH_CHECK(n0 >= 0 && n1 >= 0, "all_gather_i32_packed: n0 and n1 must be non-negative");
+
+    const int64_t my_rows = (rank_ == 0) ? n0 : n1;
+    const int64_t peer_rows = (rank_ == 0) ? n1 : n0;
+    const int64_t K = out_rows.size(1);
+    TORCH_CHECK(
+        local_rows.size(0) == my_rows && local_rows.size(1) == K,
+        "all_gather_i32_packed: local_rows shape mismatch: expected [", my_rows, ", ", K,
+        "], got [", local_rows.size(0), ", ", local_rows.size(1), "]");
+    TORCH_CHECK(
+        out_rows.size(0) == n0 + n1,
+        "all_gather_i32_packed: out_rows.size(0) mismatch: expected ", n0 + n1,
+        ", got ", out_rows.size(0));
+    TORCH_CHECK(
+        (K % 4) == 0,
+        "all_gather_i32_packed requires K divisible by 4 (16-byte rows), got K=", K);
+
+    if ((n0 == 0 && n1 == 0) || K == 0) {
+      return out_rows;
+    }
+
+    const int64_t row_bytes = K * 4;
+    const int64_t row_packs = K / 4;
+    const int64_t own_out_row = (rank_ == 0) ? 0 : n0;
+    const int64_t peer_out_row = (rank_ == 0) ? n0 : 0;
+
+    TORCH_CHECK(
+        (reinterpret_cast<uintptr_t>(out_rows.data_ptr()) & 15u) == 0u,
+        "all_gather_i32_packed: out_rows pointer must be 16-byte aligned");
+
+    bool skip_local_copy = false;
+    if (my_rows > 0) {
+      TORCH_CHECK(
+          (reinterpret_cast<uintptr_t>(local_rows.data_ptr()) & 15u) == 0u,
+          "all_gather_i32_packed: local_rows pointer must be 16-byte aligned");
+      const uintptr_t inp_start = reinterpret_cast<uintptr_t>(local_rows.data_ptr());
+      const size_t inp_bytes = static_cast<size_t>(my_rows) * static_cast<size_t>(row_bytes);
+      const uintptr_t out_base = reinterpret_cast<uintptr_t>(out_rows.data_ptr());
+      const uintptr_t own_start =
+          out_base + static_cast<size_t>(own_out_row) * static_cast<size_t>(row_bytes);
+      const uintptr_t peer_start =
+          out_base + static_cast<size_t>(peer_out_row) * static_cast<size_t>(row_bytes);
+      const size_t peer_bytes = static_cast<size_t>(peer_rows) * static_cast<size_t>(row_bytes);
+      if (peer_bytes > 0) {
+        const bool overlaps_peer =
+            (inp_start < peer_start) ? ((peer_start - inp_start) < inp_bytes)
+                                     : ((inp_start - peer_start) < peer_bytes);
+        TORCH_CHECK(
+            !overlaps_peer,
+            "all_gather_i32_packed: local_rows must not overlap peer slice of out_rows");
+      }
+      if (inp_start == own_start) {
+        skip_local_copy = true;
+      } else {
+        const bool overlaps_own =
+            (inp_start < own_start) ? ((own_start - inp_start) < inp_bytes)
+                                    : ((inp_start - own_start) < inp_bytes);
+        TORCH_CHECK(
+            !overlaps_own,
+            "all_gather_i32_packed: local_rows partially overlaps own slice of out_rows");
+      }
+    }
+
+    threads = validate_threads(threads);
+    const int64_t max_rows = std::max(n0, n1);
+    const int64_t max_raw_packs = max_rows * row_packs;
+    const int64_t max_wblocks = (max_raw_packs + 95ll) / 96ll;
+    const int64_t max_wire_packs = max_wblocks * 64ll;
+    const int64_t max_wire_bytes = max_wire_packs * 16ll;
+    TORCH_CHECK(
+        max_raw_packs <= 0x7fffffffll && max_wire_packs <= 0x7fffffffll,
+        "all_gather_i32_packed payload exceeds uint32 pack limit");
+
+    // Derive gdim, use_pipelined, num_chunks, lane_wblocks ONLY from symmetric max(n0, n1).
+    const int64_t slot_packs = static_cast<int64_t>(slot_stride_packs_);
+    const int64_t max_ctas_by_slot = slot_packs / 64ll;
+    TORCH_CHECK(max_ctas_by_slot >= 1ll, "slot_bytes too small for all_gather_i32_packed");
+
+    int gdim = choose_blocks(max_wire_bytes, max_wblocks, blocks);
+    gdim = static_cast<int>(std::min<int64_t>(gdim, max_ctas_by_slot));
+    gdim = std::max(1, gdim);
+
+    const int64_t max_lane_wb_full = slot_packs / (static_cast<int64_t>(gdim) * 64ll);
+    TORCH_CHECK(max_lane_wb_full >= 1ll, "slot_bytes too small for blocks=", gdim);
+    const int64_t max_chunk_wb_full = max_lane_wb_full * gdim;
+
+    const int64_t half_packs = slot_packs / 2ll;
+    const int64_t max_lane_wb_half = half_packs / (static_cast<int64_t>(gdim) * 64ll);
+    const bool use_pipelined =
+        (max_wblocks > max_chunk_wb_full) && (max_lane_wb_half >= 1ll);
+
+    int num_chunks = 1;
+    uint32_t lane_wblocks = 0u;
+    if (use_pipelined) {
+      const int64_t max_chunk_wb = max_lane_wb_half * gdim;
+      const int64_t raw_chunks = (max_wblocks + max_chunk_wb - 1ll) / max_chunk_wb;
+      num_chunks = static_cast<int>(std::max<int64_t>(4ll, ((raw_chunks + 1ll) / 2ll) * 2ll));
+      const int64_t denom = static_cast<int64_t>(num_chunks) * gdim;
+      lane_wblocks = static_cast<uint32_t>((max_wblocks + denom - 1ll) / denom);
+    } else {
+      num_chunks = static_cast<int>(
+          (max_wblocks + max_chunk_wb_full - 1ll) / max_chunk_wb_full);
+      const int64_t denom = static_cast<int64_t>(num_chunks) * gdim;
+      lane_wblocks = static_cast<uint32_t>((max_wblocks + denom - 1ll) / denom);
+    }
+
+    const int64_t send_packs = my_rows * row_packs;
+    const int64_t recv_packs = peer_rows * row_packs;
+    const int64_t own_out_base = own_out_row * row_packs;
+    const int64_t peer_out_base = peer_out_row * row_packs;
+    TORCH_CHECK(
+        own_out_base <= 0x7fffffffll && peer_out_base <= 0x7fffffffll,
+        "all_gather_i32_packed pack offset exceeds uint32 range");
+
+    const c10::cuda::CUDAGuard device_guard(device_);
+    const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device_).stream();
+    uint4* out_u4 = reinterpret_cast<uint4*>(out_rows.data_ptr());
+    const uint4* inp_u4 =
+        (my_rows > 0) ? reinterpret_cast<const uint4*>(local_rows.data_ptr()) : out_u4;
+
+    if (use_pipelined) {
+      if (enable_pdl) {
+        launch_ag_i32_packed<true, true>(
+            gdim, threads, stream, inp_u4, out_u4,
+            static_cast<uint32_t>(send_packs), static_cast<uint32_t>(recv_packs),
+            static_cast<uint32_t>(own_out_base), static_cast<uint32_t>(peer_out_base),
+            lane_wblocks, num_chunks, skip_local_copy);
+      } else {
+        launch_ag_i32_packed<true, false>(
+            gdim, threads, stream, inp_u4, out_u4,
+            static_cast<uint32_t>(send_packs), static_cast<uint32_t>(recv_packs),
+            static_cast<uint32_t>(own_out_base), static_cast<uint32_t>(peer_out_base),
+            lane_wblocks, num_chunks, skip_local_copy);
+      }
+    } else {
+      if (enable_pdl) {
+        launch_ag_i32_packed<false, true>(
+            gdim, threads, stream, inp_u4, out_u4,
+            static_cast<uint32_t>(send_packs), static_cast<uint32_t>(recv_packs),
+            static_cast<uint32_t>(own_out_base), static_cast<uint32_t>(peer_out_base),
+            lane_wblocks, num_chunks, skip_local_copy);
+      } else {
+        launch_ag_i32_packed<false, false>(
+            gdim, threads, stream, inp_u4, out_u4,
+            static_cast<uint32_t>(send_packs), static_cast<uint32_t>(recv_packs),
+            static_cast<uint32_t>(own_out_base), static_cast<uint32_t>(peer_out_base),
+            lane_wblocks, num_chunks, skip_local_copy);
+      }
+    }
+    return out_rows;
+  }
+
+  // ---- Collective 1f (Wave B11): Fused Decode Routed-MoE (FP32->BF16 or BF16) + AR + RMSNorm ----
+  torch::Tensor ar_f32_to_bf16_rmsnorm(
+      const torch::Tensor& inp,
+      const torch::Tensor& norm_weight,
+      torch::Tensor& out,
+      double eps,
+      bool enable_pdl = true) {
+    check_ready();
+    TORCH_CHECK(
+        inp.is_cuda() && norm_weight.is_cuda() && out.is_cuda(),
+        "ar_f32_to_bf16_rmsnorm: inp, norm_weight, and out must be CUDA tensors");
+    TORCH_CHECK(
+        inp.get_device() == device_ && norm_weight.get_device() == device_ &&
+            out.get_device() == device_,
+        "ar_f32_to_bf16_rmsnorm: all tensors must live on workspace device ", device_);
+    const bool is_fp32 = (inp.scalar_type() == torch::kFloat32);
+    TORCH_CHECK(
+        is_fp32 || inp.scalar_type() == torch::kBFloat16,
+        "ar_f32_to_bf16_rmsnorm: inp must be float32 or bfloat16");
+    TORCH_CHECK(
+        norm_weight.scalar_type() == torch::kBFloat16 && out.scalar_type() == torch::kBFloat16,
+        "ar_f32_to_bf16_rmsnorm: norm_weight and out must be bfloat16");
+    TORCH_CHECK(
+        inp.is_contiguous() && norm_weight.is_contiguous() && out.is_contiguous(),
+        "ar_f32_to_bf16_rmsnorm: all tensors must be contiguous");
+    TORCH_CHECK(
+        inp.dim() >= 1 && out.dim() == inp.dim() && norm_weight.dim() == 1,
+        "ar_f32_to_bf16_rmsnorm: shape rank mismatch");
+    TORCH_CHECK(
+        inp.numel() == out.numel(),
+        "ar_f32_to_bf16_rmsnorm: inp and out must have identical numel");
+    const int64_t H = norm_weight.size(0);
+    TORCH_CHECK(
+        H > 0 && (H % 8ll) == 0ll && inp.size(-1) == H && out.size(-1) == H,
+        "ar_f32_to_bf16_rmsnorm: last dim must match norm_weight and be divisible by 8, got H=", H);
+    check_storage_overlap(
+        "ar_f32_to_bf16_rmsnorm", inp, out, /*allow_exact_inplace=*/!is_fp32);
+
+    const int64_t numel = inp.numel();
+    if (numel == 0) return out;
+    const int64_t M = numel / H;
+    TORCH_CHECK(M <= 0x7fffffffll && H <= 49152ll, "ar_f32_to_bf16_rmsnorm: M/H out of bounds");
+    TORCH_CHECK(
+        ((reinterpret_cast<uintptr_t>(inp.data_ptr()) |
+          reinterpret_cast<uintptr_t>(norm_weight.data_ptr()) |
+          reinterpret_cast<uintptr_t>(out.data_ptr())) & 15u) == 0u,
+        "ar_f32_to_bf16_rmsnorm: inp, norm_weight, and out must be 16-byte aligned");
+
+    const c10::cuda::CUDAGuard device_guard(device_);
+    const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device_).stream();
+    const void* inp_ptr = inp.data_ptr();
+    const __nv_bfloat16* w_ptr = reinterpret_cast<const __nv_bfloat16*>(norm_weight.data_ptr());
+    __nv_bfloat16* out_ptr = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+
+    const int64_t max_sm_rows = static_cast<int64_t>(slot_bytes_ / (static_cast<size_t>(H) * 2u));
+    TORCH_CHECK(max_sm_rows >= 1, "slot_bytes too small for H=", H);
+
+    const bool fast_shape = ((H % 256ll) == 0ll) && (H >= 256ll) && (H <= 4096ll);
+    if (fast_shape && M <= max_sm_rows) {
+      // For H=768 (1.5 KiB/row), M<=64 is <= 96 KiB total; allow up to 64 CTAs (or env cap)
+      // while avoiding PCIe write-credit cliff on wider H=3072 at M=17..40.
+      const int64_t default_cap = (H <= 1024ll)
+          ? 64ll
+          : ((M <= 16ll) ? M : ((M <= 40ll) ? 16ll : 64ll));
+      const int64_t env_cap = parse_env_i64("FLAN_ML5_AR_RMSNORM_MAX_CTAS", default_cap);
+      const int64_t cap =
+          std::max<int64_t>(1ll, std::min<int64_t>(env_cap, static_cast<int64_t>(kMaxCTAs)));
+      const int gdim = static_cast<int>(std::min<int64_t>(M, cap));
+      const int threads = static_cast<int>(H / 8ll);
+      launch_ar_rmsnorm_1shot_fast(
+          is_fp32, enable_pdl, gdim, threads, stream,
+          inp_ptr, w_ptr, out_ptr,
+          static_cast<uint32_t>(M), static_cast<uint32_t>(H), static_cast<float>(eps));
+      return out;
+    }
+
+    const size_t gen_smem = static_cast<size_t>(H) * sizeof(__nv_bfloat16);
+    for (int64_t roff = 0; roff < M; roff += max_sm_rows) {
+      const int64_t crows = std::min(max_sm_rows, M - roff);
+      const int gdim = static_cast<int>(std::min<int64_t>(crows, 128ll));
+      launch_ar_rmsnorm_general(
+          is_fp32, enable_pdl, gdim, 256, gen_smem, stream,
+          inp_ptr, w_ptr, out_ptr,
+          static_cast<uint32_t>(roff), static_cast<uint32_t>(crows),
+          static_cast<uint32_t>(H), static_cast<float>(eps));
+    }
+    return out;
+  }
+
   // ---- Collective 2c: 100%-Exact Distributed Top-64 + Gumbel-Max + LSE + Draft ----
   //   Supports native BF16 (128-bit uint4 = 8 BF16s/load, 0 FP32 cast/alloc) and FP32.
   void dist_stochastic_top64_exchange(
@@ -11083,6 +12092,10 @@ class PcieTp2Workspace {
     const int start_slot = host_dma_slot_;
     host_dma_slot_ ^= static_cast<int>(num_chunks & 1ll);
     const int warps_per_cta = threads >> 5;
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+         cap_st != cudaStreamCaptureStatusNone);
 
     auto issue_pack_and_dma = [&](int64_t c) {
       const int s = (start_slot + static_cast<int>(c)) & 1;
@@ -11142,6 +12155,11 @@ class PcieTp2Workspace {
           local_dma2_local_sent(s),
           reinterpret_cast<uint32_t*>(local_pack_slot(s)));
       C10_CUDA_KERNEL_LAUNCH_CHECK();
+      if (!is_capturing) {
+        err = cudaEventRecord(ev_pack_slot_free_[s], dma_stream_);
+        TORCH_CHECK(err == cudaSuccess, "cudaEventRecord(bf12 pack_slot_free) failed: ", cudaGetErrorString(err));
+        pack_slot_event_recorded_[s] = true;
+      }
     };
 
     auto issue_wait_and_unpack = [&](int64_t c) {
@@ -11453,18 +12471,25 @@ class PcieTp2Workspace {
       auto launch_unpack_wide = [&](uint32_t row_off, uint32_t crows,
                                     const Bf12ChunkLayout& lay, bool is_last,
                                     bool wait_exit, int slot) {
-        const int gdim = static_cast<int>(std::min<uint32_t>(crows, 128u));
-        if (fast_shape) {
+        const int64_t env_max_ctas =
+            parse_env_i64("FLAN_ML5_DMA_UNPACK_WIDE_MAX_CTAS", 256ll);
+        const uint32_t max_ctas = static_cast<uint32_t>(
+            std::max<int64_t>(1ll, std::min<int64_t>(env_max_ctas, 4096ll)));
+        const int gdim = static_cast<int>(std::min<uint32_t>(crows, max_ctas));
+        const bool fast_shape_dma = fast_shape && (!streams_bf16 || H <= 3072ll);
+        if (fast_shape_dma) {
           const int u_threads = static_cast<int>(H / 8ll);
           const size_t smem_bytes = static_cast<size_t>(H) * sizeof(uint16_t);
           launch_dma2_bf12_unpack_wide_fast(
-              streams_bf16, read2, any_quant, wait_exit, gdim, u_threads, smem_bytes, stream,
+              streams_bf16, read2, any_quant, wait_exit, /*use_bf12=*/true,
+              gdim, u_threads, smem_bytes, stream,
               params, local_slot_bytes_ptr(slot), row_off, crows, lay, is_last, slot);
         } else {
           const size_t smem_bytes =
               4096u + static_cast<size_t>(read2 ? 2u : 1u) * static_cast<size_t>(H) * 2u;
           launch_dma2_bf12_unpack_wide_general(
-              streams_bf16, wait_exit, gdim, 256, smem_bytes, stream,
+              streams_bf16, wait_exit, /*use_bf12=*/true,
+              gdim, 256, smem_bytes, stream,
               params, local_slot_bytes_ptr(slot), row_off, crows, lay, is_last, slot);
         }
       };
@@ -11584,6 +12609,9 @@ class PcieTp2Workspace {
             local_dma2_local_sent(s),
             reinterpret_cast<uint32_t*>(local_pack_slot(s)));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
+        err = cudaEventRecord(ev_pack_slot_free_[s], dma_stream_);
+        TORCH_CHECK(err == cudaSuccess, "cudaEventRecord(wide pack_slot_free) failed: ", cudaGetErrorString(err));
+        pack_slot_event_recorded_[s] = true;
       };
 
       auto issue_wait_and_unpack = [&](int64_t c) {
@@ -11646,6 +12674,548 @@ class PcieTp2Workspace {
           streams_bf16, enable_pdl, gdim, 256, gen_smem, stream,
           params, static_cast<uint32_t>(roff), static_cast<uint32_t>(crows), is_last);
     }
+  }
+
+  // ---- Collective 1g (Wave B11 Pair A): Async Split CE-DMA BF16/BF12 AllReduce ----
+  //   submit() packs (if use_bf12) & kicks off up to 2 chunks on dma_stream_ without
+  //   blocking the calling stream (supports submitting on side stream s158 and finishing
+  //   on main stream s19!). finish() waits, unpacks/reduces, and pipelines any remaining
+  //   chunks > 2 on the finish stream. 100% deadlock-free across 2 GPUs with arbitrary skew.
+  AsyncDmaHandle all_reduce_bf16_dma_submit(
+      const torch::Tensor& inp,
+      bool use_bf12 = true,
+      int blocks = 0,
+      int threads = 256) {
+    check_ready();
+    TORCH_CHECK(inp.is_cuda(), "all_reduce_bf16_dma_submit: inp must be a CUDA tensor");
+    TORCH_CHECK(
+        inp.get_device() == device_,
+        "all_reduce_bf16_dma_submit: inp must live on workspace device ", device_);
+    TORCH_CHECK(
+        inp.scalar_type() == torch::kBFloat16,
+        "all_reduce_bf16_dma_submit requires bfloat16 tensor");
+    TORCH_CHECK(inp.is_contiguous(), "all_reduce_bf16_dma_submit requires contiguous tensor");
+
+    AsyncDmaHandle h{};
+    h.kind = AsyncDmaKind::kBf16Ar;
+    h.use_bf12 = use_bf12;
+    h.numel = inp.numel();
+    h.blocks = blocks;
+    h.threads = validate_threads(threads);
+    if (h.numel == 0) {
+      return h;
+    }
+
+    const __nv_bfloat16* inp_ptr = reinterpret_cast<const __nv_bfloat16*>(inp.data_ptr());
+    h.aligned = ((reinterpret_cast<uintptr_t>(inp_ptr)) & 15u) == 0u;
+
+    int64_t max_chunk_elems = 0;
+    if (use_bf12) {
+      const size_t slot_cap = std::min(slot_bytes_, local_dma_pack_slot_bytes_);
+      const size_t pipe_cap =
+          (h.numel * 2ll >= 8ll * 1024ll * 1024ll)
+              ? std::min<size_t>(slot_cap, 6u * 1024u * 1024u)
+              : slot_cap;
+      max_chunk_elems = static_cast<int64_t>(max_bf12_chunk_elems(pipe_cap));
+      TORCH_CHECK(max_chunk_elems >= 256, "slot_bytes too small for async BF12 DMA");
+      if (h.numel <= max_chunk_elems) {
+        h.num_chunks = 1;
+        h.chunk_step = h.numel;
+      } else {
+        int64_t nc = (h.numel + max_chunk_elems - 1ll) / max_chunk_elems;
+        int64_t step = (((h.numel + nc - 1ll) / nc) + 255ll) & ~255ll;
+        step = std::min(step, max_chunk_elems);
+        h.chunk_step = step;
+        h.num_chunks = (h.numel + step - 1ll) / step;
+      }
+    } else {
+      max_chunk_elems = static_cast<int64_t>((slot_bytes_ / 2u) & ~static_cast<size_t>(7u));
+      TORCH_CHECK(max_chunk_elems >= 8, "slot_bytes too small for async raw-BF16 DMA");
+      if (h.numel <= max_chunk_elems) {
+        h.num_chunks = 1;
+        h.chunk_step = h.numel;
+      } else {
+        int64_t nc = (h.numel + max_chunk_elems - 1ll) / max_chunk_elems;
+        int64_t step = (((h.numel + nc - 1ll) / nc) + 7ll) & ~7ll;
+        step = std::min(step, max_chunk_elems);
+        h.chunk_step = step;
+        h.num_chunks = (h.numel + step - 1ll) / step;
+      }
+    }
+
+    h.start_slot = host_dma_slot_;
+    host_dma_slot_ ^= static_cast<int>(h.num_chunks & 1ll);
+    h.prefetched_chunks = std::min<int64_t>(h.num_chunks, 2ll);
+    h.inp_ref = inp;
+    h.token = ++next_async_token_;
+    async_in_flight_ = true;
+    async_token_ = h.token;
+
+    const c10::cuda::CUDAGuard device_guard(device_);
+    const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device_).stream();
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+         cap_st != cudaStreamCaptureStatusNone);
+
+    for (int64_t c = 0; c < h.prefetched_chunks; ++c) {
+      issue_async_dma_elems_chunk(
+          stream, inp_ptr, h.numel, h.chunk_step, h.start_slot, c,
+          h.num_chunks, h.use_bf12, h.aligned, h.blocks, h.threads, is_capturing);
+    }
+    return h;
+  }
+
+  torch::Tensor all_reduce_bf16_dma_finish(
+      AsyncDmaHandle& handle,
+      torch::Tensor& out) {
+    check_ready_for_async_finish();
+    TORCH_CHECK(!handle.consumed, "all_reduce_bf16_dma_finish: handle was already consumed");
+    TORCH_CHECK(
+        handle.kind == AsyncDmaKind::kBf16Ar,
+        "all_reduce_bf16_dma_finish: handle was not created by all_reduce_bf16_dma_submit");
+    TORCH_CHECK(out.is_cuda(), "all_reduce_bf16_dma_finish: out must be a CUDA tensor");
+    TORCH_CHECK(
+        out.get_device() == device_,
+        "all_reduce_bf16_dma_finish: out must live on workspace device ", device_);
+    TORCH_CHECK(
+        out.scalar_type() == torch::kBFloat16 && out.is_contiguous(),
+        "all_reduce_bf16_dma_finish requires contiguous bfloat16 out tensor");
+    TORCH_CHECK(
+        out.numel() == handle.numel,
+        "all_reduce_bf16_dma_finish: out numel mismatch: expected ", handle.numel,
+        ", got ", out.numel());
+
+    if (handle.num_chunks == 0) {
+      handle.consumed = true;
+      return out;
+    }
+
+    TORCH_CHECK(
+        async_in_flight_ && handle.token == async_token_,
+        "all_reduce_bf16_dma_finish: stale or mismatched async handle");
+    check_storage_overlap(
+        "all_reduce_bf16_dma_finish", handle.inp_ref, out, /*allow_exact_inplace=*/true);
+
+    const c10::cuda::CUDAGuard device_guard(device_);
+    const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device_).stream();
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+         cap_st != cudaStreamCaptureStatusNone);
+
+    const __nv_bfloat16* inp_ptr =
+        reinterpret_cast<const __nv_bfloat16*>(handle.inp_ref.data_ptr());
+    __nv_bfloat16* out_ptr = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+    const bool aligned =
+        handle.aligned && ((reinterpret_cast<uintptr_t>(out_ptr) & 15u) == 0u);
+    const int warps_per_cta = handle.threads >> 5;
+
+    for (int64_t c = 0; c < handle.num_chunks; ++c) {
+      const int s = (handle.start_slot + static_cast<int>(c)) & 1;
+      const int64_t off = c * handle.chunk_step;
+      const int64_t celems = std::min(handle.chunk_step, handle.numel - off);
+      const bool is_last = (c == handle.num_chunks - 1);
+
+      dma2_wait_arrived_and_sent_kernel<<<1, 1, 0, stream>>>(
+          local_dma2_rx_seq(s), local_dma2_arrived(s), local_dma2_local_sent(s));
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+      if (handle.use_bf12) {
+        const Bf12ChunkLayout lay = compute_bf12_layout(static_cast<uint32_t>(celems));
+        const int64_t work_ctas = std::max<int64_t>(
+            1ll,
+            (static_cast<int64_t>(lay.num_warp_tiles) + warps_per_cta - 1) / warps_per_cta);
+        const int gdim = choose_dma_sm_blocks(celems * 2ll, work_ctas, handle.blocks);
+        launch_dma2_bf12_unpack_reduce(
+            aligned, is_last, gdim, handle.threads, stream,
+            inp_ptr + off, local_slot_bytes_ptr(s), out_ptr + off, lay, s);
+      } else {
+        const uint32_t full_packs = static_cast<uint32_t>(celems / 8ll);
+        const int tail_elems =
+            static_cast<int>(celems - static_cast<int64_t>(full_packs) * 8ll);
+        const int gdim = choose_dma_sm_blocks(
+            celems * 2ll, std::max<int64_t>(1ll, (full_packs + 31u) / 32u), handle.blocks);
+        launch_dma2_bf16_reduce(
+            aligned, is_last, gdim, handle.threads, stream,
+            inp_ptr + off, local_slot_bf16(s), out_ptr + off, full_packs, tail_elems, s);
+      }
+
+      if (c + 2 < handle.num_chunks) {
+        issue_async_dma_elems_chunk(
+            stream, inp_ptr, handle.numel, handle.chunk_step, handle.start_slot, c + 2,
+            handle.num_chunks, handle.use_bf12, handle.aligned, handle.blocks,
+            handle.threads, is_capturing);
+      }
+    }
+
+    cudaError_t err = cudaEventRecord(ev_dma_to_compute_, dma_stream_);
+    TORCH_CHECK(err == cudaSuccess, "cudaEventRecord(async bf16 dma->compute) failed: ", cudaGetErrorString(err));
+    err = cudaStreamWaitEvent(stream, ev_dma_to_compute_, 0);
+    TORCH_CHECK(err == cudaSuccess, "cudaStreamWaitEvent(async bf16 dma->compute) failed: ", cudaGetErrorString(err));
+
+    handle.consumed = true;
+    handle.inp_ref = torch::Tensor();
+    async_in_flight_ = false;
+    return out;
+  }
+
+  // ---- Collective 1h (Wave B11 Pair B): Async Split Prefill Wide-Residual + RMSNorm CE-DMA ----
+  //   submit(update, use_bf12=True) packs & kicks off chunks 0..min(num_chunks,2)-1 onto
+  //   dma_stream_ and returns immediately so compute stream can overlap routed_norm +
+  //   routed_up_proj (~75+ us) while shared_output flies over PCIe!
+  AsyncDmaHandle all_reduce_wide_dma_submit(
+      const torch::Tensor& update,
+      bool use_bf12 = true) {
+    check_ready();
+    TORCH_CHECK(update.is_cuda(), "all_reduce_wide_dma_submit: update must be a CUDA tensor");
+    TORCH_CHECK(
+        update.get_device() == device_,
+        "all_reduce_wide_dma_submit: update must live on workspace device ", device_);
+    TORCH_CHECK(
+        update.scalar_type() == torch::kBFloat16 && update.is_contiguous() && update.dim() == 2,
+        "all_reduce_wide_dma_submit requires contiguous 2D bfloat16 [M, H] tensor");
+    const int64_t M = update.size(0);
+    const int64_t H = update.size(1);
+    TORCH_CHECK(H > 0 && (H % 32ll) == 0ll, "all_reduce_wide_dma_submit requires H > 0 and H % 32 == 0, got ", H);
+    TORCH_CHECK(
+        (reinterpret_cast<uintptr_t>(update.data_ptr()) & 15u) == 0u,
+        "all_reduce_wide_dma_submit requires 16-byte aligned update");
+    TORCH_CHECK(M <= 0x7fffffffll && H <= 0x7fffffffll, "M/H exceeds uint32 range");
+
+    AsyncDmaHandle h{};
+    h.kind = AsyncDmaKind::kWideNorm;
+    h.use_bf12 = use_bf12;
+    h.aligned = true;
+    h.M = M;
+    h.H = H;
+    h.numel = M * H;
+    h.blocks = 0;
+    h.threads = 256;
+    if (M == 0) {
+      return h;
+    }
+
+    int64_t max_rows = 0;
+    if (use_bf12) {
+      const size_t slot_cap = std::min(slot_bytes_, local_dma_pack_slot_bytes_);
+      const size_t pipe_cap =
+          (h.numel * 2ll >= 8ll * 1024ll * 1024ll)
+              ? std::min<size_t>(slot_cap, 6u * 1024u * 1024u)
+              : slot_cap;
+      const int64_t max_bf12_elems = static_cast<int64_t>(max_bf12_chunk_elems(pipe_cap));
+      max_rows = max_bf12_elems / H;
+    } else {
+      max_rows = static_cast<int64_t>(slot_bytes_ / (static_cast<size_t>(H) * 2u));
+    }
+    TORCH_CHECK(max_rows >= 1, "slot_bytes too small for H=", H);
+
+    if (M <= max_rows && M < 256) {
+      h.num_chunks = 1;
+      h.chunk_step = M;
+    } else {
+      int64_t nc = std::max<int64_t>(2ll, (M + max_rows - 1ll) / max_rows);
+      int64_t step = (M + nc - 1ll) / nc;
+      step = std::min(step, max_rows);
+      h.chunk_step = step;
+      h.num_chunks = (M + step - 1ll) / step;
+    }
+
+    h.start_slot = host_dma_slot_;
+    host_dma_slot_ ^= static_cast<int>(h.num_chunks & 1ll);
+    h.prefetched_chunks = std::min<int64_t>(h.num_chunks, 2ll);
+    h.inp_ref = update;
+    h.token = ++next_async_token_;
+    async_in_flight_ = true;
+    async_token_ = h.token;
+
+    const c10::cuda::CUDAGuard device_guard(device_);
+    const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device_).stream();
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+         cap_st != cudaStreamCaptureStatusNone);
+
+    const __nv_bfloat16* upd_ptr = reinterpret_cast<const __nv_bfloat16*>(update.data_ptr());
+    for (int64_t c = 0; c < h.prefetched_chunks; ++c) {
+      issue_async_dma_elems_chunk(
+          stream, upd_ptr, h.numel, h.chunk_step * H, h.start_slot, c,
+          h.num_chunks, h.use_bf12, /*aligned=*/true, /*blocks=*/0, /*threads=*/256,
+          is_capturing);
+    }
+    return h;
+  }
+
+  void all_reduce_wide_dma_finish(
+      AsyncDmaHandle& handle,
+      const torch::Tensor& streams,
+      const c10::optional<torch::Tensor>& extra_update,
+      const torch::Tensor& write_logit,
+      const torch::Tensor& retention_logit,
+      double max_forget,
+      const torch::Tensor& read_logit1,
+      const torch::Tensor& weight1,
+      double eps1,
+      bool store_normed1,
+      bool quantize1,
+      const c10::optional<torch::Tensor>& read_logit2,
+      const c10::optional<torch::Tensor>& weight2,
+      double eps2,
+      bool store_normed2,
+      bool quantize2,
+      torch::Tensor& new_streams,
+      const c10::optional<torch::Tensor>& out1,
+      const c10::optional<torch::Tensor>& q1,
+      const c10::optional<torch::Tensor>& scales1,
+      const c10::optional<torch::Tensor>& out2,
+      const c10::optional<torch::Tensor>& q2,
+      const c10::optional<torch::Tensor>& scales2) {
+    check_ready_for_async_finish();
+    TORCH_CHECK(!handle.consumed, "all_reduce_wide_dma_finish: handle was already consumed");
+    TORCH_CHECK(
+        handle.kind == AsyncDmaKind::kWideNorm,
+        "all_reduce_wide_dma_finish: handle was not created by all_reduce_wide_dma_submit");
+    if (handle.num_chunks == 0) {
+      handle.consumed = true;
+      return;
+    }
+    TORCH_CHECK(
+        async_in_flight_ && handle.token == async_token_,
+        "all_reduce_wide_dma_finish: stale or mismatched async handle");
+
+    const torch::Tensor& update = handle.inp_ref;
+    TORCH_CHECK(
+        streams.is_cuda() && write_logit.is_cuda() && retention_logit.is_cuda() &&
+            read_logit1.is_cuda() && weight1.is_cuda() && new_streams.is_cuda(),
+        "all_reduce_wide_dma_finish: core tensors must be on CUDA");
+    TORCH_CHECK(
+        streams.get_device() == device_ && write_logit.get_device() == device_ &&
+            retention_logit.get_device() == device_ && read_logit1.get_device() == device_ &&
+            weight1.get_device() == device_ && new_streams.get_device() == device_,
+        "all_reduce_wide_dma_finish: all tensors must live on workspace device ", device_);
+    const bool streams_bf16 = (streams.scalar_type() == torch::kBFloat16);
+    TORCH_CHECK(
+        (streams_bf16 || streams.scalar_type() == torch::kFloat32) &&
+            new_streams.scalar_type() == streams.scalar_type(),
+        "all_reduce_wide_dma_finish: streams and new_streams must both be bfloat16 or float32");
+    TORCH_CHECK(
+        write_logit.scalar_type() == torch::kFloat32 &&
+            retention_logit.scalar_type() == torch::kFloat32 &&
+            read_logit1.scalar_type() == torch::kFloat32,
+        "all_reduce_wide_dma_finish: logits must be float32");
+    TORCH_CHECK(
+        weight1.scalar_type() == torch::kBFloat16,
+        "all_reduce_wide_dma_finish: weight1 must be bfloat16");
+    TORCH_CHECK(
+        streams.dim() == 2 && new_streams.dim() == 2 && weight1.dim() == 1 &&
+            write_logit.dim() == 1 && retention_logit.dim() == 1 && read_logit1.dim() == 1,
+        "all_reduce_wide_dma_finish: unexpected tensor rank");
+
+    const int64_t M = handle.M;
+    const int64_t H = handle.H;
+    const int64_t width = streams.size(1);
+    TORCH_CHECK(streams.size(0) == M && weight1.size(0) == H, "M/H mismatch against submitted handle");
+    TORCH_CHECK(width > 0 && (width % H) == 0ll, "streams.size(1) must be a multiple of H");
+    const int64_t num_streams = width / H;
+    TORCH_CHECK(num_streams >= 1 && num_streams <= 8, "num_streams must be in [1, 8]");
+    const int64_t streams_vec_elems = streams_bf16 ? 8ll : 4ll;
+    TORCH_CHECK(
+        streams.stride(1) == 1 && (streams.stride(0) % streams_vec_elems) == 0ll &&
+            new_streams.size(0) == M && new_streams.size(1) == width && new_streams.is_contiguous(),
+        "streams / new_streams layout mismatch");
+    TORCH_CHECK(
+        write_logit.is_contiguous() && write_logit.size(0) == num_streams &&
+            retention_logit.is_contiguous() && retention_logit.size(0) == num_streams &&
+            read_logit1.is_contiguous() && read_logit1.size(0) == num_streams &&
+            weight1.is_contiguous(),
+        "logits and weight1 must be contiguous with matching sizes");
+
+    const bool has_extra = extra_update.has_value();
+    if (has_extra) {
+      const torch::Tensor& eu = *extra_update;
+      TORCH_CHECK(
+          eu.is_cuda() && eu.get_device() == device_ &&
+              eu.scalar_type() == torch::kBFloat16 && eu.dim() == 2 &&
+              eu.size(0) == M && eu.size(1) == H && eu.stride(1) == 1 &&
+              (eu.stride(0) % 8ll) == 0ll &&
+              (reinterpret_cast<uintptr_t>(eu.data_ptr()) & 15u) == 0u,
+          "extra_update layout/alignment mismatch");
+    }
+
+    const bool read2 = read_logit2.has_value();
+    const bool eff_store2 = read2 && store_normed2;
+    const bool eff_quant2 = read2 && quantize2;
+    if (read2) {
+      TORCH_CHECK(weight2.has_value(), "read_logit2 requires weight2");
+      const torch::Tensor& rl2 = *read_logit2;
+      const torch::Tensor& w2 = *weight2;
+      TORCH_CHECK(
+          rl2.is_cuda() && rl2.get_device() == device_ && rl2.scalar_type() == torch::kFloat32 &&
+              rl2.dim() == 1 && rl2.size(0) == num_streams && rl2.is_contiguous() &&
+              w2.is_cuda() && w2.get_device() == device_ && w2.scalar_type() == torch::kBFloat16 &&
+              w2.dim() == 1 && w2.size(0) == H && w2.is_contiguous() &&
+              (reinterpret_cast<uintptr_t>(w2.data_ptr()) & 15u) == 0u,
+          "read_logit2 / weight2 mismatch");
+    }
+
+    const bool any_quant = quantize1 || eff_quant2;
+    if (any_quant) {
+      TORCH_CHECK((H % 128ll) == 0ll, "MXFP8 quantization requires H % 128 == 0");
+    }
+
+    const int64_t expected_scales = ((M + 127ll) / 128ll) * 128ll * (H / 32ll);
+    auto validate_out = [&](const char* name, const c10::optional<torch::Tensor>& t, bool enabled)
+        -> std::pair<__nv_bfloat16*, size_t> {
+      if (!enabled) return {nullptr, 0u};
+      TORCH_CHECK(t.has_value(), name, " must be provided when store_normed is true");
+      const torch::Tensor& x = *t;
+      TORCH_CHECK(
+          x.is_cuda() && x.get_device() == device_ && x.scalar_type() == torch::kBFloat16 &&
+              x.dim() == 2 && x.size(0) == M && x.size(1) == H && x.stride(1) == 1 &&
+              (x.stride(0) % 8ll) == 0ll && (reinterpret_cast<uintptr_t>(x.data_ptr()) & 15u) == 0u,
+          name, " layout/alignment mismatch");
+      return {reinterpret_cast<__nv_bfloat16*>(x.data_ptr()),
+              static_cast<size_t>(x.stride(0) / 8ll)};
+    };
+    auto validate_quant = [&](const char* qname, const char* sname,
+                              const c10::optional<torch::Tensor>& qt,
+                              const c10::optional<torch::Tensor>& st,
+                              bool enabled) -> std::pair<uint8_t*, uint8_t*> {
+      if (!enabled) return {nullptr, nullptr};
+      TORCH_CHECK(qt.has_value() && st.has_value(), qname, " and ", sname, " required");
+      const torch::Tensor& qx = *qt;
+      const torch::Tensor& sx = *st;
+      TORCH_CHECK(
+          qx.is_cuda() && qx.get_device() == device_ && qx.scalar_type() == torch::kFloat8_e4m3fn &&
+              qx.dim() == 2 && qx.size(0) == M && qx.size(1) == H && qx.is_contiguous() &&
+              sx.is_cuda() && sx.get_device() == device_ && sx.scalar_type() == torch::kUInt8 &&
+              sx.is_contiguous() && sx.numel() == expected_scales &&
+              (reinterpret_cast<uintptr_t>(qx.data_ptr()) & 7u) == 0u &&
+              (reinterpret_cast<uintptr_t>(sx.data_ptr()) & 15u) == 0u,
+          qname, "/", sname, " layout/alignment mismatch");
+      return {reinterpret_cast<uint8_t*>(qx.data_ptr()),
+              reinterpret_cast<uint8_t*>(sx.data_ptr())};
+    };
+
+    auto [out1_ptr, out1_stride_u4] = validate_out("out1", out1, store_normed1);
+    auto [out2_ptr, out2_stride_u4] = validate_out("out2", out2, eff_store2);
+    auto [q1_ptr, sc1_ptr] = validate_quant("q1", "scales1", q1, scales1, quantize1);
+    auto [q2_ptr, sc2_ptr] = validate_quant("q2", "scales2", q2, scales2, eff_quant2);
+
+    check_storage_overlap("all_reduce_wide_dma_finish(streams,new_streams)", streams, new_streams, true);
+    check_storage_overlap("all_reduce_wide_dma_finish(update,new_streams)", update, new_streams, false);
+    if (store_normed1) {
+      check_storage_overlap("all_reduce_wide_dma_finish(update,out1)", update, *out1, false);
+    }
+    if (eff_store2) {
+      check_storage_overlap("all_reduce_wide_dma_finish(update,out2)", update, *out2, false);
+    }
+    TORCH_CHECK(
+        ((reinterpret_cast<uintptr_t>(streams.data_ptr()) |
+          reinterpret_cast<uintptr_t>(weight1.data_ptr()) |
+          reinterpret_cast<uintptr_t>(new_streams.data_ptr())) & 15u) == 0u,
+        "all_reduce_wide_dma_finish requires 16-byte aligned core pointers");
+
+    WideNormParams params{};
+    params.streams = streams.data_ptr();
+    params.update = reinterpret_cast<const __nv_bfloat16*>(update.data_ptr());
+    params.extra_update =
+        has_extra ? reinterpret_cast<const __nv_bfloat16*>(extra_update->data_ptr()) : nullptr;
+    params.write_logit = write_logit.data_ptr<float>();
+    params.retention_logit = retention_logit.data_ptr<float>();
+    params.read_logit1 = read_logit1.data_ptr<float>();
+    params.weight1 = reinterpret_cast<const __nv_bfloat16*>(weight1.data_ptr());
+    params.read_logit2 = read2 ? read_logit2->data_ptr<float>() : nullptr;
+    params.weight2 = read2 ? reinterpret_cast<const __nv_bfloat16*>(weight2->data_ptr()) : nullptr;
+    params.new_streams = new_streams.data_ptr();
+    params.out1 = out1_ptr;
+    params.q1 = q1_ptr;
+    params.scales1 = sc1_ptr;
+    params.out2 = out2_ptr;
+    params.q2 = q2_ptr;
+    params.scales2 = sc2_ptr;
+    params.streams_row_stride_vec = static_cast<size_t>(streams.stride(0) / streams_vec_elems);
+    params.extra_row_stride_u4 =
+        has_extra ? static_cast<size_t>(extra_update->stride(0) / 8ll) : 0u;
+    params.out1_row_stride_u4 = out1_stride_u4;
+    params.out2_row_stride_u4 = out2_stride_u4;
+    params.max_forget = static_cast<float>(max_forget);
+    params.eps1 = static_cast<float>(eps1);
+    params.eps2 = static_cast<float>(eps2);
+    params.M = static_cast<uint32_t>(M);
+    params.H = static_cast<uint32_t>(H);
+    params.num_streams = static_cast<uint32_t>(num_streams);
+    params.store_normed1 = store_normed1 ? 1u : 0u;
+    params.quantize1 = quantize1 ? 1u : 0u;
+    params.store_normed2 = eff_store2 ? 1u : 0u;
+    params.quantize2 = eff_quant2 ? 1u : 0u;
+
+    const c10::cuda::CUDAGuard device_guard(device_);
+    const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device_).stream();
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+         cap_st != cudaStreamCaptureStatusNone);
+
+    const bool fast_shape_dma =
+        ((streams_bf16 && num_streams == 3 && H <= 3072ll) ||
+         (!streams_bf16 && num_streams == 4 && H <= 4096ll)) &&
+        ((H % 256ll) == 0ll);
+    const int64_t env_max_ctas = parse_env_i64("FLAN_ML5_DMA_UNPACK_WIDE_MAX_CTAS", 256ll);
+    const uint32_t max_ctas = static_cast<uint32_t>(
+        std::max<int64_t>(1ll, std::min<int64_t>(env_max_ctas, 4096ll)));
+    const __nv_bfloat16* upd_ptr = params.update;
+
+    for (int64_t c = 0; c < handle.num_chunks; ++c) {
+      const int s = (handle.start_slot + static_cast<int>(c)) & 1;
+      const int64_t roff = c * handle.chunk_step;
+      const int64_t crows = std::min(handle.chunk_step, M - roff);
+      const uint32_t celems = static_cast<uint32_t>(crows * H);
+      const Bf12ChunkLayout lay =
+          handle.use_bf12 ? compute_bf12_layout(celems) : Bf12ChunkLayout{};
+      const bool is_last = (c == handle.num_chunks - 1);
+
+      dma2_wait_arrived_and_sent_kernel<<<1, 1, 0, stream>>>(
+          local_dma2_rx_seq(s), local_dma2_arrived(s), local_dma2_local_sent(s));
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+      const int gdim = static_cast<int>(std::min<uint32_t>(static_cast<uint32_t>(crows), max_ctas));
+      if (fast_shape_dma) {
+        const int u_threads = static_cast<int>(H / 8ll);
+        const size_t smem_bytes = handle.use_bf12 ? (static_cast<size_t>(H) * sizeof(uint16_t)) : 0u;
+        launch_dma2_bf12_unpack_wide_fast(
+            streams_bf16, read2, any_quant, is_last, handle.use_bf12,
+            gdim, u_threads, smem_bytes, stream,
+            params, local_slot_bytes_ptr(s),
+            static_cast<uint32_t>(roff), static_cast<uint32_t>(crows),
+            lay, is_last, s);
+      } else {
+        const size_t smem_bytes =
+            4096u + static_cast<size_t>(read2 ? 2u : 1u) * static_cast<size_t>(H) * 2u;
+        launch_dma2_bf12_unpack_wide_general(
+            streams_bf16, is_last, handle.use_bf12,
+            gdim, 256, smem_bytes, stream,
+            params, local_slot_bytes_ptr(s),
+            static_cast<uint32_t>(roff), static_cast<uint32_t>(crows),
+            lay, is_last, s);
+      }
+
+      if (c + 2 < handle.num_chunks) {
+        issue_async_dma_elems_chunk(
+            stream, upd_ptr, handle.numel, handle.chunk_step * H, handle.start_slot, c + 2,
+            handle.num_chunks, handle.use_bf12, /*aligned=*/true, /*blocks=*/0, /*threads=*/256,
+            is_capturing);
+      }
+    }
+
+    cudaError_t err = cudaEventRecord(ev_dma_to_compute_, dma_stream_);
+    TORCH_CHECK(err == cudaSuccess, "cudaEventRecord(async wide dma->compute) failed: ", cudaGetErrorString(err));
+    err = cudaStreamWaitEvent(stream, ev_dma_to_compute_, 0);
+    TORCH_CHECK(err == cudaSuccess, "cudaStreamWaitEvent(async wide dma->compute) failed: ", cudaGetErrorString(err));
+
+    handle.consumed = true;
+    handle.inp_ref = torch::Tensor();
+    async_in_flight_ = false;
   }
 
   // ---- Baseline 4a: cudaMemcpyPeerAsync + BF16 Add ----
@@ -12051,6 +13621,238 @@ class PcieTp2Workspace {
   }
 
   template <bool kPipe, bool kPdl>
+  void launch_ag_i32_packed(
+      int gdim,
+      int threads,
+      cudaStream_t stream,
+      const uint4* inp_u4,
+      uint4* out_u4,
+      uint32_t send_packs,
+      uint32_t recv_packs,
+      uint32_t own_out_base,
+      uint32_t peer_out_base,
+      uint32_t lane_wblocks,
+      int num_chunks,
+      bool skip_local_copy) {
+    launch_maybe_pdl(
+        tp2_all_gather_i32_packed_u4_kernel<kPipe, kPdl>,
+        gdim,
+        threads,
+        stream,
+        kPdl,
+        inp_u4,
+        out_u4,
+        local_slot0(),
+        peer_slot0(),
+        local_flags(),
+        peer_flags(),
+        local_call_epoch(),
+        local_cta_done(),
+        slot_stride_packs_,
+        send_packs,
+        recv_packs,
+        own_out_base,
+        peer_out_base,
+        lane_wblocks,
+        num_chunks,
+        skip_local_copy);
+  }
+
+  void launch_ar_rmsnorm_1shot_fast(
+      bool is_fp32,
+      bool enable_pdl,
+      int gdim,
+      int threads,
+      cudaStream_t stream,
+      const void* inp_ptr,
+      const __nv_bfloat16* w_ptr,
+      __nv_bfloat16* out_ptr,
+      uint32_t M,
+      uint32_t H,
+      float eps) {
+    auto run = [&](auto kfn, bool pdl) {
+      launch_maybe_pdl(
+          kfn, gdim, threads, stream, pdl,
+          inp_ptr, w_ptr, out_ptr,
+          local_slot0(), peer_slot0(), local_flags(), peer_flags(),
+          local_call_epoch(), local_cta_done(), slot_stride_packs_,
+          M, H, eps);
+    };
+    const int mode = (is_fp32 ? 2 : 0) | (enable_pdl ? 1 : 0);
+    switch (mode) {
+      case 0: run(tp2_ar_rmsnorm_1shot_fast_kernel<false, false>, false); break;
+      case 1: run(tp2_ar_rmsnorm_1shot_fast_kernel<false, true>, true); break;
+      case 2: run(tp2_ar_rmsnorm_1shot_fast_kernel<true, false>, false); break;
+      default: run(tp2_ar_rmsnorm_1shot_fast_kernel<true, true>, true); break;
+    }
+  }
+
+  void launch_ar_rmsnorm_general(
+      bool is_fp32,
+      bool enable_pdl,
+      int gdim,
+      int threads,
+      size_t smem_bytes,
+      cudaStream_t stream,
+      const void* inp_ptr,
+      const __nv_bfloat16* w_ptr,
+      __nv_bfloat16* out_ptr,
+      uint32_t row_offset,
+      uint32_t chunk_rows,
+      uint32_t H,
+      float eps) {
+    auto run = [&](auto kfn, bool pdl) {
+      launch_maybe_pdl_smem(
+          kfn, gdim, threads, smem_bytes, stream, pdl,
+          inp_ptr, w_ptr, out_ptr,
+          local_slot0(), peer_slot0(), local_flags(), peer_flags(),
+          local_call_epoch(), local_cta_done(), slot_stride_packs_,
+          row_offset, chunk_rows, H, eps);
+    };
+    const int mode = (is_fp32 ? 2 : 0) | (enable_pdl ? 1 : 0);
+    switch (mode) {
+      case 0: run(tp2_ar_rmsnorm_general_kernel<false, false>, false); break;
+      case 1: run(tp2_ar_rmsnorm_general_kernel<false, true>, true); break;
+      case 2: run(tp2_ar_rmsnorm_general_kernel<true, false>, false); break;
+      default: run(tp2_ar_rmsnorm_general_kernel<true, true>, true); break;
+    }
+  }
+
+  void issue_async_dma_elems_chunk(
+      cudaStream_t caller_stream,
+      const __nv_bfloat16* inp_ptr,
+      int64_t total_elems,
+      int64_t chunk_elem_step,
+      int start_slot,
+      int64_t c,
+      int64_t num_chunks,
+      bool use_bf12,
+      bool aligned,
+      int blocks,
+      int threads,
+      bool is_capturing) {
+    const int s = (start_slot + static_cast<int>(c)) & 1;
+    const int64_t off = c * chunk_elem_step;
+    const int64_t celems = std::min(chunk_elem_step, total_elems - off);
+    const int warps_per_cta = threads >> 5;
+
+    cudaError_t err = cudaSuccess;
+    if (c == 0) {
+      err = cudaEventRecord(ev_pre_pack_, caller_stream);
+      TORCH_CHECK(err == cudaSuccess, "cudaEventRecord(async pre_pack) failed: ", cudaGetErrorString(err));
+    }
+
+    size_t copy_bytes = static_cast<size_t>(celems) * 2u;
+    const void* src_ptr = inp_ptr + off;
+    uint32_t* reset_hdr = nullptr;
+
+    // 1-chunk BF12 fast path: run pack on highest-priority dma_stream_ directly after
+    // ev_pre_pack_ so cross-stream callers (e.g., side stream s158 submitting while main
+    // stream s19 immediately launches a 170-SM GEMM) never starve the BF12 pack kernel!
+    if (use_bf12 && num_chunks == 1) {
+      const Bf12ChunkLayout lay = compute_bf12_layout(static_cast<uint32_t>(celems));
+      const int64_t work_ctas = std::max<int64_t>(
+          1ll,
+          (static_cast<int64_t>(lay.num_warp_tiles) + warps_per_cta - 1) / warps_per_cta);
+      const int gdim = choose_dma_sm_blocks(celems * 2ll, work_ctas, blocks);
+      err = cudaStreamWaitEvent(dma_stream_, ev_pre_pack_, 0);
+      TORCH_CHECK(err == cudaSuccess, "cudaStreamWaitEvent(async 1ch pre_pack) failed: ", cudaGetErrorString(err));
+      launch_dma2_bf12_pack(aligned, gdim, threads, dma_stream_, inp_ptr + off, local_pack_slot(s), lay);
+      dma2_pre_copy_wait_kernel<true><<<1, 1, 0, dma_stream_>>>(
+          local_dma2_tx_seq(s),
+          local_dma2_consumed(s),
+          local_call_epoch(),
+          local_dma2_seen_sm_epoch(),
+          local_dma2_rendez_flag(),
+          peer_dma2_rendez_flag(),
+          local_dma2_rendez_epoch());
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      err = cudaMemcpyAsync(
+          peer_slot_bytes_ptr(s), local_pack_slot(s), lay.total_bytes,
+          cudaMemcpyDeviceToDevice, dma_stream_);
+      TORCH_CHECK(err == cudaSuccess, "async 1ch dma cudaMemcpyAsync failed: ", cudaGetErrorString(err));
+      dma2_post_copy_signal_kernel<<<1, 1, 0, dma_stream_>>>(
+          local_dma2_tx_seq(s),
+          peer_dma2_arrived(s),
+          local_dma2_local_sent(s),
+          reinterpret_cast<uint32_t*>(local_pack_slot(s)));
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      if (!is_capturing) {
+        err = cudaEventRecord(ev_pack_slot_free_[s], dma_stream_);
+        TORCH_CHECK(err == cudaSuccess, "cudaEventRecord(async 1ch pack_slot_free) failed: ", cudaGetErrorString(err));
+        pack_slot_event_recorded_[s] = true;
+      }
+      return;
+    }
+
+    if (use_bf12) {
+      if ((!is_capturing && pack_slot_event_recorded_[s]) || (is_capturing && c >= 2)) {
+        err = cudaStreamWaitEvent(caller_stream, ev_pack_slot_free_[s], 0);
+        TORCH_CHECK(err == cudaSuccess, "cudaStreamWaitEvent(async pack_slot_free) failed: ", cudaGetErrorString(err));
+      }
+      const Bf12ChunkLayout lay = compute_bf12_layout(static_cast<uint32_t>(celems));
+      const int64_t work_ctas = std::max<int64_t>(
+          1ll,
+          (static_cast<int64_t>(lay.num_warp_tiles) + warps_per_cta - 1) / warps_per_cta);
+      const int gdim = choose_dma_sm_blocks(celems * 2ll, work_ctas, blocks);
+      launch_dma2_bf12_pack(aligned, gdim, threads, caller_stream, inp_ptr + off, local_pack_slot(s), lay);
+      copy_bytes = lay.total_bytes;
+      src_ptr = local_pack_slot(s);
+      reset_hdr = reinterpret_cast<uint32_t*>(local_pack_slot(s));
+    }
+
+    const int ev_idx = static_cast<int>(c & 1ll);
+    err = cudaEventRecord(ev_pack_done_[ev_idx], caller_stream);
+    TORCH_CHECK(err == cudaSuccess, "cudaEventRecord(async pack_done) failed: ", cudaGetErrorString(err));
+
+    if (c == 0) {
+      err = cudaStreamWaitEvent(dma_stream_, ev_pre_pack_, 0);
+      TORCH_CHECK(err == cudaSuccess, "cudaStreamWaitEvent(async pre_pack) failed: ", cudaGetErrorString(err));
+      dma2_pre_copy_wait_kernel<true><<<1, 1, 0, dma_stream_>>>(
+          local_dma2_tx_seq(s),
+          local_dma2_consumed(s),
+          local_call_epoch(),
+          local_dma2_seen_sm_epoch(),
+          local_dma2_rendez_flag(),
+          peer_dma2_rendez_flag(),
+          local_dma2_rendez_epoch());
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else {
+      dma2_pre_copy_wait_kernel<false><<<1, 1, 0, dma_stream_>>>(
+          local_dma2_tx_seq(s),
+          local_dma2_consumed(s),
+          local_call_epoch(),
+          local_dma2_seen_sm_epoch(),
+          local_dma2_rendez_flag(),
+          peer_dma2_rendez_flag(),
+          local_dma2_rendez_epoch());
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    err = cudaStreamWaitEvent(dma_stream_, ev_pack_done_[ev_idx], 0);
+    TORCH_CHECK(err == cudaSuccess, "cudaStreamWaitEvent(async pack_done) failed: ", cudaGetErrorString(err));
+
+    err = cudaMemcpyAsync(
+        peer_slot_bytes_ptr(s), src_ptr, copy_bytes, cudaMemcpyDeviceToDevice, dma_stream_);
+    TORCH_CHECK(err == cudaSuccess, "async dma cudaMemcpyAsync failed: ", cudaGetErrorString(err));
+
+    dma2_post_copy_signal_kernel<<<1, 1, 0, dma_stream_>>>(
+        local_dma2_tx_seq(s),
+        peer_dma2_arrived(s),
+        local_dma2_local_sent(s),
+        reset_hdr);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    if (use_bf12 && (!is_capturing || num_chunks > 2)) {
+      err = cudaEventRecord(ev_pack_slot_free_[s], dma_stream_);
+      TORCH_CHECK(err == cudaSuccess, "cudaEventRecord(async pack_slot_free) failed: ", cudaGetErrorString(err));
+      if (!is_capturing) {
+        pack_slot_event_recorded_[s] = true;
+      }
+    }
+  }
+
+  template <bool kPipe, bool kPdl>
   void launch_ag_i32(
       int gdim,
       int threads,
@@ -12406,7 +14208,7 @@ class PcieTp2Workspace {
     }
   }
 
-  template <bool kStreamsBf16, int kS>
+  template <bool kStreamsBf16, int kS, bool kBf12>
   void launch_dma2_bf12_unpack_wide_fast_s(
       bool read2,
       bool any_quant,
@@ -12437,14 +14239,14 @@ class PcieTp2Workspace {
     };
     const int mode = (read2 ? 4 : 0) | (any_quant ? 2 : 0) | (wait_exit ? 1 : 0);
     switch (mode) {
-      case 0: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, false, false, false, kS>); break;
-      case 1: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, false, false, true, kS>); break;
-      case 2: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, false, true, false, kS>); break;
-      case 3: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, false, true, true, kS>); break;
-      case 4: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, true, false, false, kS>); break;
-      case 5: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, true, false, true, kS>); break;
-      case 6: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, true, true, false, kS>); break;
-      default: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, true, true, true, kS>); break;
+      case 0: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, false, false, false, kS, kBf12>); break;
+      case 1: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, false, false, true, kS, kBf12>); break;
+      case 2: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, false, true, false, kS, kBf12>); break;
+      case 3: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, false, true, true, kS, kBf12>); break;
+      case 4: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, true, false, false, kS, kBf12>); break;
+      case 5: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, true, false, true, kS, kBf12>); break;
+      case 6: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, true, true, false, kS, kBf12>); break;
+      default: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, true, true, true, kS, kBf12>); break;
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
@@ -12454,6 +14256,7 @@ class PcieTp2Workspace {
       bool read2,
       bool any_quant,
       bool wait_exit,
+      bool use_bf12,
       int gdim,
       int threads,
       size_t smem_bytes,
@@ -12466,19 +14269,32 @@ class PcieTp2Workspace {
       bool is_last_chunk,
       int slot) {
     if (streams_bf16) {
-      launch_dma2_bf12_unpack_wide_fast_s<true, 3>(
-          read2, any_quant, wait_exit, gdim, threads, smem_bytes, stream,
-          p, peer_packed_base, row_offset, chunk_rows, lay, is_last_chunk, slot);
+      if (use_bf12) {
+        launch_dma2_bf12_unpack_wide_fast_s<true, 3, true>(
+            read2, any_quant, wait_exit, gdim, threads, smem_bytes, stream,
+            p, peer_packed_base, row_offset, chunk_rows, lay, is_last_chunk, slot);
+      } else {
+        launch_dma2_bf12_unpack_wide_fast_s<true, 3, false>(
+            read2, any_quant, wait_exit, gdim, threads, smem_bytes, stream,
+            p, peer_packed_base, row_offset, chunk_rows, lay, is_last_chunk, slot);
+      }
     } else {
-      launch_dma2_bf12_unpack_wide_fast_s<false, 4>(
-          read2, any_quant, wait_exit, gdim, threads, smem_bytes, stream,
-          p, peer_packed_base, row_offset, chunk_rows, lay, is_last_chunk, slot);
+      if (use_bf12) {
+        launch_dma2_bf12_unpack_wide_fast_s<false, 4, true>(
+            read2, any_quant, wait_exit, gdim, threads, smem_bytes, stream,
+            p, peer_packed_base, row_offset, chunk_rows, lay, is_last_chunk, slot);
+      } else {
+        launch_dma2_bf12_unpack_wide_fast_s<false, 4, false>(
+            read2, any_quant, wait_exit, gdim, threads, smem_bytes, stream,
+            p, peer_packed_base, row_offset, chunk_rows, lay, is_last_chunk, slot);
+      }
     }
   }
 
   void launch_dma2_bf12_unpack_wide_general(
       bool streams_bf16,
       bool wait_exit,
+      bool use_bf12,
       int gdim,
       int threads,
       size_t smem_bytes,
@@ -12503,12 +14319,16 @@ class PcieTp2Workspace {
           is_last_chunk, local_dma2_rx_seq(slot), local_dma2_cta_done(),
           peer_dma2_consumed(slot), local_dma2_consumed(slot));
     };
-    const int mode = (streams_bf16 ? 2 : 0) | (wait_exit ? 1 : 0);
+    const int mode = (use_bf12 ? 4 : 0) | (streams_bf16 ? 2 : 0) | (wait_exit ? 1 : 0);
     switch (mode) {
-      case 0: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<false, false>); break;
-      case 1: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<false, true>); break;
-      case 2: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<true, false>); break;
-      default: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<true, true>); break;
+      case 0: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<false, false, false>); break;
+      case 1: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<false, true, false>); break;
+      case 2: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<true, false, false>); break;
+      case 3: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<true, true, false>); break;
+      case 4: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<false, false, true>); break;
+      case 5: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<false, true, true>); break;
+      case 6: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<true, false, true>); break;
+      default: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<true, true, true>); break;
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
@@ -12551,13 +14371,23 @@ class PcieTp2Workspace {
   void check_ready() const {
     TORCH_CHECK(local_slab_ != nullptr, "PcieTp2Workspace has been closed");
     TORCH_CHECK(peer_slab_ != nullptr, "Peer IPC handle not opened yet");
+    TORCH_CHECK(
+        !async_in_flight_,
+        "Cannot invoke another collective while an async DMA handle is in flight; call *_finish first");
+  }
+
+  void check_ready_for_async_finish() const {
+    TORCH_CHECK(local_slab_ != nullptr, "PcieTp2Workspace has been closed");
+    TORCH_CHECK(peer_slab_ != nullptr, "Peer IPC handle not opened yet");
   }
 
   void close_noexcept() {
     if (local_slab_ == nullptr && peer_slab_ == nullptr && sample_scratch_ == nullptr &&
         local_dma_pack_buf_ == nullptr && dma_stream_ == nullptr &&
         ev_compute_to_dma_ == nullptr && ev_dma_to_compute_ == nullptr &&
-        ev_pre_pack_ == nullptr) {
+        ev_pre_pack_ == nullptr && ev_pack_done_[0] == nullptr &&
+        ev_pack_done_[1] == nullptr && ev_pack_slot_free_[0] == nullptr &&
+        ev_pack_slot_free_[1] == nullptr) {
       return;
     }
     int prev_dev = -1;
@@ -12565,6 +14395,18 @@ class PcieTp2Workspace {
     if (device_ >= 0 && prev_dev != device_) cudaSetDevice(device_);
     // Quiesce in-flight kernels on this device before releasing peer/local IPC memory.
     (void)cudaDeviceSynchronize();
+    for (int i = 0; i < 2; ++i) {
+      if (ev_pack_slot_free_[i] != nullptr) {
+        cudaEventDestroy(ev_pack_slot_free_[i]);
+        ev_pack_slot_free_[i] = nullptr;
+      }
+      if (ev_pack_done_[i] != nullptr) {
+        cudaEventDestroy(ev_pack_done_[i]);
+        ev_pack_done_[i] = nullptr;
+      }
+      pack_slot_event_recorded_[i] = false;
+    }
+    async_in_flight_ = false;
     if (ev_pre_pack_ != nullptr) {
       cudaEventDestroy(ev_pre_pack_);
       ev_pre_pack_ = nullptr;
@@ -12711,6 +14553,12 @@ class PcieTp2Workspace {
   cudaEvent_t ev_compute_to_dma_ = nullptr;
   cudaEvent_t ev_dma_to_compute_ = nullptr;
   cudaEvent_t ev_pre_pack_ = nullptr;
+  cudaEvent_t ev_pack_done_[2] = {nullptr, nullptr};
+  cudaEvent_t ev_pack_slot_free_[2] = {nullptr, nullptr};
+  bool pack_slot_event_recorded_[2] = {false, false};
+  bool async_in_flight_ = false;
+  uint64_t async_token_ = 0ull;
+  uint64_t next_async_token_ = 0ull;
   int host_dma_slot_ = 0;
   cudaIpcMemHandle_t local_handle_{};
 };
@@ -12832,6 +14680,85 @@ static torch::Tensor tp2_all_gather_i32(
     int threads = 256,
     bool enable_pdl = false) {
   return ws.all_gather_i32(local_rows, out_rows, n0, n1, blocks, threads, enable_pdl);
+}
+
+static torch::Tensor tp2_all_gather_i32_packed(
+    PcieTp2Workspace& ws,
+    const torch::Tensor& local_rows,
+    torch::Tensor& out_rows,
+    int64_t n0,
+    int64_t n1,
+    int64_t max_seqlen_k,
+    int blocks = 0,
+    int threads = 256,
+    bool enable_pdl = false) {
+  return ws.all_gather_i32_packed(
+      local_rows, out_rows, n0, n1, max_seqlen_k, blocks, threads, enable_pdl);
+}
+
+static torch::Tensor tp2_ar_f32_to_bf16_rmsnorm(
+    PcieTp2Workspace& ws,
+    const torch::Tensor& inp,
+    const torch::Tensor& norm_weight,
+    torch::Tensor& out,
+    double eps,
+    bool enable_pdl = true) {
+  return ws.ar_f32_to_bf16_rmsnorm(inp, norm_weight, out, eps, enable_pdl);
+}
+
+static AsyncDmaHandle tp2_all_reduce_bf16_dma_submit(
+    PcieTp2Workspace& ws,
+    const torch::Tensor& inp,
+    bool use_bf12 = true,
+    int blocks = 0,
+    int threads = 256) {
+  return ws.all_reduce_bf16_dma_submit(inp, use_bf12, blocks, threads);
+}
+
+static torch::Tensor tp2_all_reduce_bf16_dma_finish(
+    PcieTp2Workspace& ws,
+    AsyncDmaHandle& handle,
+    torch::Tensor& out) {
+  return ws.all_reduce_bf16_dma_finish(handle, out);
+}
+
+static AsyncDmaHandle tp2_all_reduce_wide_dma_submit(
+    PcieTp2Workspace& ws,
+    const torch::Tensor& update,
+    bool use_bf12 = true) {
+  return ws.all_reduce_wide_dma_submit(update, use_bf12);
+}
+
+static void tp2_all_reduce_wide_dma_finish(
+    PcieTp2Workspace& ws,
+    AsyncDmaHandle& handle,
+    const torch::Tensor& streams,
+    const c10::optional<torch::Tensor>& extra_update,
+    const torch::Tensor& write_logit,
+    const torch::Tensor& retention_logit,
+    double max_forget,
+    const torch::Tensor& read_logit1,
+    const torch::Tensor& weight1,
+    double eps1,
+    bool store_normed1,
+    bool quantize1,
+    const c10::optional<torch::Tensor>& read_logit2,
+    const c10::optional<torch::Tensor>& weight2,
+    double eps2,
+    bool store_normed2,
+    bool quantize2,
+    torch::Tensor& new_streams,
+    const c10::optional<torch::Tensor>& out1,
+    const c10::optional<torch::Tensor>& q1,
+    const c10::optional<torch::Tensor>& scales1,
+    const c10::optional<torch::Tensor>& out2,
+    const c10::optional<torch::Tensor>& q2,
+    const c10::optional<torch::Tensor>& scales2) {
+  ws.all_reduce_wide_dma_finish(
+      handle, streams, extra_update, write_logit, retention_logit, max_forget,
+      read_logit1, weight1, eps1, store_normed1, quantize1,
+      read_logit2, weight2, eps2, store_normed2, quantize2,
+      new_streams, out1, q1, scales1, out2, q2, scales2);
 }
 
 static void tp2_dist_stochastic_top64_exchange(
@@ -13004,6 +14931,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("word_offset"),
       py::arg("effective_local_vocab"));
 
+  py::class_<flan_pcie_tp2::AsyncDmaHandle>(m, "AsyncDmaHandle")
+      .def_property_readonly("kind", &flan_pcie_tp2::AsyncDmaHandle::kind_int)
+      .def_readonly("use_bf12", &flan_pcie_tp2::AsyncDmaHandle::use_bf12)
+      .def_readonly("num_chunks", &flan_pcie_tp2::AsyncDmaHandle::num_chunks)
+      .def_readonly("prefetched_chunks", &flan_pcie_tp2::AsyncDmaHandle::prefetched_chunks)
+      .def_readonly("consumed", &flan_pcie_tp2::AsyncDmaHandle::consumed);
+
   py::class_<flan_pcie_tp2::PcieTp2Workspace>(m, "PcieTp2Workspace")
       .def(
           py::init<int, int, int64_t>(),
@@ -13027,6 +14961,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("has_zero_fallback_top_p", &flan_pcie_tp2::PcieTp2Workspace::has_zero_fallback_top_p)
       .def_property_readonly("local_slab_ptr", &flan_pcie_tp2::PcieTp2Workspace::local_slab_ptr)
       .def_property_readonly("peer_slab_ptr", &flan_pcie_tp2::PcieTp2Workspace::peer_slab_ptr)
+      .def("has_pending_async", &flan_pcie_tp2::PcieTp2Workspace::has_pending_async)
       .def(
           "all_reduce_bf16",
           &flan_pcie_tp2::PcieTp2Workspace::all_reduce_bf16,
@@ -13057,6 +14992,73 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("out"),
           py::arg("blocks") = 0,
           py::arg("threads") = 256)
+      .def(
+          "all_reduce_bf16_dma_submit",
+          &flan_pcie_tp2::PcieTp2Workspace::all_reduce_bf16_dma_submit,
+          py::arg("inp"),
+          py::arg("use_bf12") = true,
+          py::arg("blocks") = 0,
+          py::arg("threads") = 256)
+      .def(
+          "all_reduce_bf16_dma_finish",
+          &flan_pcie_tp2::PcieTp2Workspace::all_reduce_bf16_dma_finish,
+          py::arg("handle"),
+          py::arg("out"))
+      .def(
+          "all_reduce_wide_dma_submit",
+          &flan_pcie_tp2::PcieTp2Workspace::all_reduce_wide_dma_submit,
+          py::arg("update"),
+          py::arg("use_bf12") = true)
+      .def(
+          "all_reduce_wide_dma_finish",
+          &flan_pcie_tp2::PcieTp2Workspace::all_reduce_wide_dma_finish,
+          py::arg("handle"),
+          py::arg("streams"),
+          py::arg("extra_update"),
+          py::arg("write_logit"),
+          py::arg("retention_logit"),
+          py::arg("max_forget"),
+          py::arg("read_logit1"),
+          py::arg("weight1"),
+          py::arg("eps1"),
+          py::arg("store_normed1"),
+          py::arg("quantize1"),
+          py::arg("read_logit2"),
+          py::arg("weight2"),
+          py::arg("eps2"),
+          py::arg("store_normed2"),
+          py::arg("quantize2"),
+          py::arg("new_streams"),
+          py::arg("out1"),
+          py::arg("q1"),
+          py::arg("scales1"),
+          py::arg("out2"),
+          py::arg("q2"),
+          py::arg("scales2"))
+      .def(
+          "ar_f32_to_bf16_rmsnorm",
+          &flan_pcie_tp2::PcieTp2Workspace::ar_f32_to_bf16_rmsnorm,
+          py::arg("inp"),
+          py::arg("norm_weight"),
+          py::arg("out"),
+          py::arg("eps"),
+          py::arg("enable_pdl") = true)
+      .def(
+          "tp2_ar_f32_to_bf16_rmsnorm",
+          &flan_pcie_tp2::PcieTp2Workspace::ar_f32_to_bf16_rmsnorm,
+          py::arg("inp"),
+          py::arg("norm_weight"),
+          py::arg("out"),
+          py::arg("eps"),
+          py::arg("enable_pdl") = true)
+      .def(
+          "tp2_ar_routed_f32_bf16_rmsnorm",
+          &flan_pcie_tp2::PcieTp2Workspace::ar_f32_to_bf16_rmsnorm,
+          py::arg("inp"),
+          py::arg("norm_weight"),
+          py::arg("out"),
+          py::arg("eps"),
+          py::arg("enable_pdl") = true)
       .def(
           "all_reduce_wide_write_read_rms_norm",
           &flan_pcie_tp2::PcieTp2Workspace::all_reduce_wide_write_read_rms_norm,
@@ -13128,6 +15130,28 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("out_rows"),
           py::arg("n0"),
           py::arg("n1"),
+          py::arg("blocks") = 0,
+          py::arg("threads") = 256,
+          py::arg("enable_pdl") = false)
+      .def(
+          "all_gather_i32_packed",
+          &flan_pcie_tp2::PcieTp2Workspace::all_gather_i32_packed,
+          py::arg("local_rows"),
+          py::arg("out_rows"),
+          py::arg("n0"),
+          py::arg("n1"),
+          py::arg("max_seqlen_k"),
+          py::arg("blocks") = 0,
+          py::arg("threads") = 256,
+          py::arg("enable_pdl") = false)
+      .def(
+          "tp2_all_gather_i32_packed",
+          &flan_pcie_tp2::PcieTp2Workspace::all_gather_i32_packed,
+          py::arg("local_rows"),
+          py::arg("out_rows"),
+          py::arg("n0"),
+          py::arg("n1"),
+          py::arg("max_seqlen_k"),
           py::arg("blocks") = 0,
           py::arg("threads") = 256,
           py::arg("enable_pdl") = false)
@@ -13324,6 +15348,83 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("blocks") = 0,
       py::arg("threads") = 256,
       py::arg("enable_pdl") = false);
+  m.def(
+      "tp2_all_gather_i32_packed",
+      &flan_pcie_tp2::tp2_all_gather_i32_packed,
+      py::arg("ws"),
+      py::arg("local_rows"),
+      py::arg("out_rows"),
+      py::arg("n0"),
+      py::arg("n1"),
+      py::arg("max_seqlen_k"),
+      py::arg("blocks") = 0,
+      py::arg("threads") = 256,
+      py::arg("enable_pdl") = false);
+  m.def(
+      "tp2_ar_f32_to_bf16_rmsnorm",
+      &flan_pcie_tp2::tp2_ar_f32_to_bf16_rmsnorm,
+      py::arg("ws"),
+      py::arg("inp"),
+      py::arg("norm_weight"),
+      py::arg("out"),
+      py::arg("eps"),
+      py::arg("enable_pdl") = true);
+  m.def(
+      "tp2_ar_routed_f32_bf16_rmsnorm",
+      &flan_pcie_tp2::tp2_ar_f32_to_bf16_rmsnorm,
+      py::arg("ws"),
+      py::arg("inp"),
+      py::arg("norm_weight"),
+      py::arg("out"),
+      py::arg("eps"),
+      py::arg("enable_pdl") = true);
+  m.def(
+      "tp2_all_reduce_bf16_dma_submit",
+      &flan_pcie_tp2::tp2_all_reduce_bf16_dma_submit,
+      py::arg("ws"),
+      py::arg("inp"),
+      py::arg("use_bf12") = true,
+      py::arg("blocks") = 0,
+      py::arg("threads") = 256);
+  m.def(
+      "tp2_all_reduce_bf16_dma_finish",
+      &flan_pcie_tp2::tp2_all_reduce_bf16_dma_finish,
+      py::arg("ws"),
+      py::arg("handle"),
+      py::arg("out"));
+  m.def(
+      "tp2_all_reduce_wide_dma_submit",
+      &flan_pcie_tp2::tp2_all_reduce_wide_dma_submit,
+      py::arg("ws"),
+      py::arg("update"),
+      py::arg("use_bf12") = true);
+  m.def(
+      "tp2_all_reduce_wide_dma_finish",
+      &flan_pcie_tp2::tp2_all_reduce_wide_dma_finish,
+      py::arg("ws"),
+      py::arg("handle"),
+      py::arg("streams"),
+      py::arg("extra_update"),
+      py::arg("write_logit"),
+      py::arg("retention_logit"),
+      py::arg("max_forget"),
+      py::arg("read_logit1"),
+      py::arg("weight1"),
+      py::arg("eps1"),
+      py::arg("store_normed1"),
+      py::arg("quantize1"),
+      py::arg("read_logit2"),
+      py::arg("weight2"),
+      py::arg("eps2"),
+      py::arg("store_normed2"),
+      py::arg("quantize2"),
+      py::arg("new_streams"),
+      py::arg("out1"),
+      py::arg("q1"),
+      py::arg("scales1"),
+      py::arg("out2"),
+      py::arg("q2"),
+      py::arg("scales2"));
   m.def(
       "tp2_dist_stochastic_top64_exchange",
       &flan_pcie_tp2::tp2_dist_stochastic_top64_exchange,

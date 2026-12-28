@@ -632,3 +632,99 @@ LABEL org.opencontainers.image.title="nemochonk-vllm" \
       org.opencontainers.image.source="$RECIPE_SOURCE" \
       org.opencontainers.image.revision="$RECIPE_REVISION" \
       org.opencontainers.image.base.digest="sha256:962500dbd74500dcedbb3fa25ade51912e33fe06794fb2dc58b2432acf5ae344"
+
+# ---------------------------------------------------------------------------
+# Stage 8 (r17-waveb11, served release): Wave B11 — FlashInfer CUTLASS
+# mm_mxfp8 per-device autotuner across all 209 prefill GEMMs (including
+# QuantizedActivation calls, cached per rank, -27.0 ms/chunk), generalized
+# SM120 256-bit v8.b32 MXFP8 W8A16 decode for BM=16/32/64 & 170-SM grid
+# saturation (zero Split-K on served shapes), async cross-sublayer prefill
+# CE-DMA Pair A (routed MoE overlapped with shared experts) & Pair B
+# (shared_output overlapped with routed norm+up_proj), uncapped 2-CTA/SM
+# dma2_bf12_unpack (1,550 GB/s), 3x21-bit packed tp2_all_gather_i32 (-33%
+# wire), fused decode routed-MoE AR+RMSNorm (0 ULP bit-exact), zero-alloc
+# K-parallel 3-stage indexer overflow fixup/merge + 1-wave 128T slab_prune
+# + L2-capped wave-snapped schedule, single-launch fused BF16 router+topk
+# (M<=8 & M=33..64), and rebalanced CUDA Green Contexts (144 decode / 128
+# prefill SMs).
+# ---------------------------------------------------------------------------
+FROM r16-waveb10 AS r17-waveb11
+
+ARG RECIPE_SOURCE=unset
+ARG RECIPE_REVISION=unset
+
+ENV DO_NOT_TRACK=1 \
+    VLLM_NO_USAGE_STATS=1 \
+    VLLM_DO_NOT_TRACK=1 \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    FLAN_ML5_MXFP8_AUTOTUNE=1 \
+    FLAN_ML5_PCIE_PACKED_AG=1 \
+    FLAN_ML5_PCIE_FUSED_ROUTED_AR_NORM=1 \
+    FLAN_ML5_PCIE_ASYNC_PREFILL_DMA=1 \
+    FLAN_ML5_DMA_UNPACK_WIDE_MAX_CTAS=256 \
+    FLAN_ML5_MOE_OVERLAP_GREEN_SM_COUNT=144 \
+    FLAN_ML5_PREFILL_GREEN_SM_COUNT=128
+
+COPY SHA256SUMS /tmp/docker-src/SHA256SUMS
+COPY csrc/mxfp8_smallm_sm120.cu \
+     csrc/pcie_tp2_bulk_ar.cu \
+     csrc/fp8_mqa_logits_4h_sm120.cu \
+     csrc/bf16_router_topk_sm120.cu /tmp/docker-src/csrc/
+COPY patches/patch-waveb11.py /tmp/docker-src/patches/patch-waveb11.py
+RUN cd /tmp/docker-src && grep -E ' (csrc/(mxfp8_smallm_sm120|pcie_tp2_bulk_ar|fp8_mqa_logits_4h_sm120|bf16_router_topk_sm120)\.cu|patches/patch-waveb11\.py)$' SHA256SUMS | sha256sum -c -
+
+RUN python3 - <<'PY'
+import concurrent.futures, json, os, re, shutil, subprocess, sys, sysconfig
+os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"
+dst = os.path.join(sysconfig.get_paths()["purelib"], "vllm/models/mistral/mistral_large5/nvidia")
+spill_re = re.compile(r"(\d+)\s+bytes\s+stack\s+frame,\s+(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads")
+specs = [
+    ("_flan_mxfp8_smallm_C", "/tmp/docker-src/csrc/mxfp8_smallm_sm120.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_pcie_tp2_bulk_C", "/tmp/docker-src/csrc/pcie_tp2_bulk_ar.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_fp8_mqa_4h_C", "/tmp/docker-src/csrc/fp8_mqa_logits_4h_sm120.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_bf16_router_C", "/tmp/docker-src/csrc/bf16_router_topk_sm120.cu", ["-O3", "--use_fast_math", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+]
+WORKER = """
+import json, os, sys
+from torch.utils.cpp_extension import load
+name, src, flags, bdir = json.loads(sys.argv[1])
+os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"
+os.makedirs(bdir, exist_ok=True)
+load(name=name, sources=[src], extra_cflags=["-O3", "-std=c++20"], extra_cuda_cflags=flags, build_directory=bdir, verbose=True)
+"""
+def build_one(spec):
+    name, src, flags = spec
+    bdir = f"/tmp/b_{name}"
+    p = subprocess.run([sys.executable, "-c", WORKER, json.dumps([name, src, flags, bdir])], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return name, bdir, p.returncode, p.stdout
+with concurrent.futures.ThreadPoolExecutor(max_workers=len(specs)) as ex:
+    results = list(ex.map(build_one, specs))
+for name, bdir, rc, log in results:
+    if rc != 0:
+        raise RuntimeError(f"{name} build failed:\n{log}")
+    matches = spill_re.findall(log)
+    bad = [(i, int(a), int(b), int(c)) for i, (a, b, c) in enumerate(matches) if int(a) or int(b) or int(c)]
+    if not matches or bad:
+        raise RuntimeError(f"{name} ptxas spill check failed: matches={len(matches)} bad={bad}")
+    shutil.copy2(os.path.join(bdir, f"{name}.so"), os.path.join(dst, f"{name}.so"))
+PY
+RUN python3 - <<'PY'
+import importlib.util, py_compile, sysconfig
+from pathlib import Path
+vllm_root = Path(sysconfig.get_paths()["purelib"]) / "vllm"
+spec = importlib.util.spec_from_file_location("patch_waveb11", "/tmp/docker-src/patches/patch-waveb11.py")
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+touched = mod.patch_all(vllm_root)
+mod.patch_all(vllm_root)
+for p in touched:
+    py_compile.compile(str(p), doraise=True)
+PY
+RUN rm -rf /tmp/b_* /tmp/docker-src
+
+RUN python3 -c "import importlib.metadata as m, torch, vllm; import vllm.models.mistral.mistral_large5.nvidia.flan_ml5_1m as ml5; from vllm.models.mistral.mistral_large5.nvidia import _flan_bf16_router_C, _flan_fp8_mqa_4h_C, _flan_mxfp8_smallm_C, _flan_pcie_tp2_bulk_C; print('vllm', m.version('vllm'), 'torch', torch.__version__, 'cuda', torch.version.cuda, 'ml5', ml5.__file__)"
+
+LABEL org.opencontainers.image.title="nemochonk-vllm" \
+      org.opencontainers.image.version="r17-waveb11" \
+      org.opencontainers.image.source="$RECIPE_SOURCE" \
+      org.opencontainers.image.revision="$RECIPE_REVISION" \
+      org.opencontainers.image.base.digest="sha256:962500dbd74500dcedbb3fa25ade51912e33fe06794fb2dc58b2432acf5ae344"

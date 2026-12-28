@@ -6,10 +6,11 @@ All overlay builds sit on top of `vllm/vllm-openai` nightly (`f8d35134`, `sha256
 
 ## Full qualification table
 
-All nine qualification receipts under [bench/results](../bench/results), newest first. `r2-fitq2` ran up to `c8`, `r10` through `r12` qualified at `T=0`, and `r13-waveb7` onward qualified under `sonde-llm`'s non-greedy default (`T=1.0, top_p=0.95`) with a `4K→1M` prefill ramp.
+All ten qualification receipts under [bench/results](../bench/results), newest first. `r2-fitq2` ran up to `c8`, `r10` through `r12` qualified at `T=0`, and `r13-waveb7` onward qualified under `sonde-llm`'s non-greedy default (`T=1.0, top_p=0.95`) with a `4K→1M` prefill ramp.
 
 | Measured (UTC) | Release | Floor c1 (tok/s) | Floor c4 (tok/s) | Floor c8 (tok/s) | Floor c16 (tok/s) | TTFT p50<br>c1 / c16 (s) | Prefill | KV pool | KL (nats) | Receipt |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 2026-12-28 09:36 | **r17-waveb11** | 451.4 (426.5) | 1,174.9 (285.8) | 1,570.4 (194.5) | 2,311.3 (142.8) | 0.31 / 0.48 | 18.1k | 1.76M | 0.0187 | [Qualify][qualify-r17] (`903ceca9`) |
 | 2026-12-28 01:03 | **r16-waveb10** | 446.1 (425.2) | 1,153.0 (293.5) | 1,620.3 (204.1) | 2,175.1 (138.5) | 0.30 / 0.58 | 15.6k | 1.76M | 0.0188 | [Qualify][qualify-r16] (`0ec43fbe`) |
 | 2026-12-27 21:39 | **r15-waveb9** | 433.3 (414.3) | 1,098.0 (282.1) | 1,549.0 (196.6) | 2,057.1 (129.4) | 0.31 / 1.17 | 14.3k | 1.76M | 0.0181 | [Qualify][qualify-r15] (`e04d3627`) |
 | 2026-12-27 18:07 | **r14-waveb8** | 423.1 (421.3) | 962.5 (240.7) | 1,422.5 (182.8) | 1,919.5 (115.3) | 0.33 / 0.78 | 12.7k | 1.76M | 0.0180 | [Qualify][qualify-r14] (`17379a32`) |
@@ -26,7 +27,15 @@ Floor columns report aggregate decode with per-stream p50 in parentheses; Prefil
 
 ## Wave-by-wave changelog
 
-### r16-waveb10 (2026-12-28, served)
+### r17-waveb11 (2026-12-28, served)
+
+`sha256:79edfc866a0fcbdad016bdcfa4035697149232249572215317b02fd369e24d4d` · [Boot audit][boot-r17] · [Qualify][qualify-r17] · [Gate][gate-r17] · [KL cold][kl-r17] · [KL post-wake][kl-r17-wake] · [Numerics c1/c16][num-r17-c1] · [Numerics post-wake][num-r17-wake] · [Numerics r17 vs r16][num-r17-r16]
+
+- Wave B11 audited (all 4 rebuilt SM120 extensions verified `0/0/0` ptxas spills across 337 compiled entries): adds per-device FlashInfer CUTLASS `mm_mxfp8` autotuning across all 209 prefill GEMMs including `QuantizedActivation` (`-27.0 ms`/chunk, cached per rank), generalized 256-bit `v8.b32` SM120 MXFP8 W8A16 decode for `BM=16/32/64` & 170-SM grid saturation (zero Split-K on served shapes), async cross-sublayer prefill CE-DMA Pair A (routed MoE overlapped with shared experts) & Pair B (`shared_output` overlapped with routed norm+up_proj) + uncapped 2-CTA/SM `dma2_bf12_unpack` + `3×21`-bit packed `all_gather_i32` (`-33%` wire) + fused decode routed-MoE AR+RMSNorm (`0 ULP` bit-exact), zero-alloc K-parallel 3-stage indexer overflow fixup/merge + 1-wave 128T `slab_prune` + L2-capped wave-snapped schedule, single-launch fused BF16 router+topk (`M<=8` and `M=33..64`), and rebalanced Green Contexts (`144` decode / `128` prefill SMs).
+- Lifts appended prefill across every depth (`64K` `19,966` `+14.8%`, `128K` `21,022` `+18.1%` / `3.09 s` TTFT, `256K` `21,047` `+20.6%`, `512K` `20,253` `+23.1%` / `12.8 s` TTFT, and 1M `19,181` `+24.5%` / `25.9 s` TTFT `-7.0 s`) and cuts decode step latency across all concurrencies (`floor@c4` `6.55 ms` `-4.4%`, `c8` `9.07 ms` `-3.5%`, `c16` `2,311.3` `+6.3%` at `12.45 ms` `-7.0%`, `floor-long@c16` `2,215.7` `+11.3%` / p50 `143.4` `+14.1%`, `ceiling@c16` `2,840.1` `+2.9%` at `12.43 ms` `-5.2%`).
+- Passes **85/85** strict gate checks with **zero waivers** (`0` fail, `0` warn, `0` skip, including `N13` `reasoning_history=all` PASS), retains `1,394 / 1,392 MiB`/GPU free VRAM during 1M deep prefill (`0` Xids, `0` swap growth), passes cold & post-wake `c1`/`c16` and `r17-vs-r16` calibrated `c16` numerics `WITHIN_FLOOR` (`pos0` KL `0.000000`, `16/16`), and holds `0.0187` cold / `0.0188` post-wake KL (`code 0.0093`, `0/923` high-confidence flips) after `26 GiB`/GPU `0xAB` VRAM-poisoned Level 2 sleep/wake (`0.24 s` / `14.9 s`).
+
+### r16-waveb10 (2026-12-28)
 
 `sha256:da9a21ebf965518fda62bead1456216bebb5e6be1f67d05d775c32bd9ce6a45c` · [Boot audit][boot-r16] · [Qualify][qualify-r16] · [Gate][gate-r16] · [KL cold][kl-r16] · [KL post-wake][kl-r16-wake] · [Numerics c1/c16][num-r16-c1] · [Numerics post-wake][num-r16-wake] · [Numerics r16 vs r15][num-r16-r15]
 
@@ -38,7 +47,7 @@ Floor columns report aggregate decode with per-stream p50 in parentheses; Prefil
 
 `sha256:4f6c42e8f9578ccb504c2a81056f232a85094fa5a268653b6d3bb3e6b9ffb1bc` · [Boot audit][boot-r15] · [Qualify][qualify-r15] · [Gate][gate-r15] · [Waivers][waiver-r15] · [Publish][publish-r15] · [KL cold][kl-r15] · [KL post-wake][kl-r15-wake] · [Numerics c1/c16][num-r15-c1] · [Numerics post-wake][num-r15-wake]
 
-- Wave B9+ audited: adds 100% bit-exact lossless SM120 BF12+CSR target `lm_head` (`_flan_bf12_csr_lm_head_C`, `-191.2 MiB`/GPU, `1.35–1.41×` faster vs cuBLAS, pointer-preserving Level 2 wake proven under `26 GiB`/GPU `0xAB` VRAM overwrite), zero-SM Copy-Engine PCIe DMA + lossless BF12-wire AllReduce (`32.4 GB/s` effective over Gen5 x8 PCIe, auto-blocks `26/48/64`, bulk min `49,152`), native SM120 NVFP4 Sparse-MQA CUDA (`_flan_sparse_mqa_nvfp4_C`, eliminates Triton prefill compaction and all 21 DtoH syncs), 3-CTA/SM 3-stage `cp.async` 4-tile prefetch + 16-CTA parallel-routing FITQ 2.0 prefill TC (`_flan_fitq2_prefill_tc_C`), MXFP8 `M<=4` reg-direct streaming GEMV (`_flan_mxfp8_smallm_C`), delta-hist tail sampler (`_flan_pcie_tp2_bulk_C`), and rebalanced `chunk=3072` / Green Context `96/128` (9 SM120 CUDA extensions, `0/0/0` register spills).
+- Wave B9+ audited: adds 100% bit-exact SM120 BF12+CSR target `lm_head` (`_flan_bf12_csr_lm_head_C`, `-191.2 MiB`/GPU, `1.35–1.41×` faster vs cuBLAS, pointer-preserving Level 2 wake proven under `26 GiB`/GPU `0xAB` VRAM overwrite), zero-SM Copy-Engine PCIe DMA + bit-exact BF12-wire AllReduce (`32.4 GB/s` effective over Gen5 x8 PCIe, auto-blocks `26/48/64`, bulk min `49,152`), native SM120 NVFP4 Sparse-MQA CUDA (`_flan_sparse_mqa_nvfp4_C`, eliminates Triton prefill compaction and all 21 DtoH syncs), 3-CTA/SM 3-stage `cp.async` 4-tile prefetch + 16-CTA parallel-routing FITQ 2.0 prefill TC (`_flan_fitq2_prefill_tc_C`), MXFP8 `M<=4` reg-direct streaming GEMV (`_flan_mxfp8_smallm_C`), delta-hist tail sampler (`_flan_pcie_tp2_bulk_C`), and rebalanced `chunk=3072` / Green Context `96/128` (9 SM120 CUDA extensions, `0/0/0` register spills).
 - Sweeps every decode concurrency and prefill depth over `r14-waveb8` (`T=1.0, top_p=0.95`): `floor@c1` `433.3` (`4.65 ms`, `-6.2%`), `floor@c4` `+14.1%` (`1,098.0`, p50 `282.1`), `floor@c8` `+8.9%` (`1,549.0`), `floor@c16` `+7.2%` (`2,057.1`, p50 `129.4`, step `13.90 ms` `-10.1%`), `floor-deep@c1` `+8.3%` (`332.0`), `floor-long@c16` `+5.2%` (`1,900.5`, `14.83 ms` `-8.7%`), `ceiling@c16` `+8.5%` (`2,627.6`, p50 `162.8`, `13.70 ms`), and appended prefill `64K` `16,569` (`+16.4%`), `128K` `17,011` (`+18.8%`), `256K` `16,500` (`+18.1%`), `512K` `14,727` (`+15.9%`, TTFT `20.7 s → 17.9 s`), and 1M (`1,030K`) `11,857` (`+14.0%`, TTFT `48.5 s → 42.5 s`, `6.04 ms` step).
 - Cuts Level 2 wake time to `9.1 s` (`0.25 s` sleep), holds `0.0181` cold KL (`code 0.0093`, `max 0.3240`, `0/923` high-confidence flips) and `0.0182` post-wake KL (`code 0.0092`), passes `83/84` strict gate checks (`live/prefix-append` and `N12` `live/sampling-sanity` both pass with zero waivers; only `live/chat-reverse` waived), and retains `1,342 / 1,344 MiB` minimum free VRAM per GPU during the 1M deep prefill.
 
@@ -96,6 +105,14 @@ Floor columns report aggregate decode with per-stream p50 in parentheses; Prefil
 [qualify-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/qualify.json
 [gate-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/gate.json
 [waiver-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/qualify.waivers.json
+[boot-r17]: ../bench/results/20261228T093614Z-nemochonk-r17-waveb11/boot-audit.json
+[qualify-r17]: ../bench/results/20261228T093614Z-nemochonk-r17-waveb11/qualify.json
+[gate-r17]: ../bench/results/20261228T093614Z-nemochonk-r17-waveb11/gate.json
+[kl-r17]: ../bench/results/20261228T093614Z-nemochonk-r17-waveb11/kl.json
+[kl-r17-wake]: ../bench/results/20261228T093614Z-nemochonk-r17-waveb11/kl-postwake.json
+[num-r17-c1]: ../bench/results/20261228T093614Z-nemochonk-r17-waveb11/numerics-c1-vs-calibrated-c16.json
+[num-r17-wake]: ../bench/results/20261228T093614Z-nemochonk-r17-waveb11/numerics-postwake-vs-cold.json
+[num-r17-r16]: ../bench/results/20261228T093614Z-nemochonk-r17-waveb11/numerics-r17-vs-r16-c16.json
 [boot-r16]: ../bench/results/20261228T010311Z-nemochonk-r16-waveb10/boot-audit.json
 [qualify-r16]: ../bench/results/20261228T010311Z-nemochonk-r16-waveb10/qualify.json
 [gate-r16]: ../bench/results/20261228T010311Z-nemochonk-r16-waveb10/gate.json
