@@ -119,19 +119,16 @@ __device__ __forceinline__ uint32_t q2_word(uint32_t X) {
   return r;
 }
 
-// ============================================================================
-// Register-shuffle packed-tile decoder (zero SMEM, zero __syncwarp).
+// Compact 4-register register-shuffle packed-tile decoder (zero SMEM, zero __syncwarp;
+// packs 8 small lane/shift indices into 2 uint32s to fit 4-tile prefetch at 64 regs / 0 spills).
 // Lane `lane = (gid << 2) | tid4` decodes:
 //   w_lo bytes [0..3] = W[gid,     tid4*4 + {0,1,2,3}]  (uint8 in [0, 57])
 //   w_hi bytes [0..3] = W[gid + 8, tid4*4 + {0,1,2,3}]  (uint8 in [0, 57])
-// ============================================================================
 template <int kCode>
 struct LaneTileAddr {
   using S = Fq2Spec<kCode>;
-  int cw0_lo, cw1_lo, cw0_hi, cw1_hi;
-  int c_sh;
-  int fw_lo, fw_hi;
-  int f_rot;
+  uint32_t pack_cw;   // [cw0_lo | cw1_lo<<8 | cw0_hi<<16 | cw1_hi<<24]
+  uint32_t pack_sh;   // [c_sh | fw_lo<<8 | fw_hi<<16 | f_rot<<24]
   uint32_t K0, K1;
 
   __device__ __forceinline__ explicit LaneTileAddr(int lane) {
@@ -139,27 +136,24 @@ struct LaneTileAddr {
     constexpr int kHalfWc = S::kWc >> 1;
     int b0 = (lane + 1) * S::kSc - S::kL;
     if (b0 < 0) b0 += kB;
-    const int w0 = b0 >> 5;
-    const int w1 = (w0 + 1 < S::kWc) ? (w0 + 1) : 0;
-    cw0_lo = w0;
-    cw1_lo = w1;
-    cw0_hi = (w0 + kHalfWc < S::kWc) ? (w0 + kHalfWc) : (w0 - kHalfWc);
-    cw1_hi = (w1 + kHalfWc < S::kWc) ? (w1 + kHalfWc) : (w1 - kHalfWc);
-    c_sh = b0 & 31;
+    const uint32_t w0 = static_cast<uint32_t>(b0 >> 5);
+    const uint32_t w1 = (w0 + 1u < S::kWc) ? (w0 + 1u) : 0u;
+    const uint32_t w0h = (w0 + kHalfWc < S::kWc) ? (w0 + kHalfWc) : (w0 - kHalfWc);
+    const uint32_t w1h = (w1 + kHalfWc < S::kWc) ? (w1 + kHalfWc) : (w1 - kHalfWc);
+    pack_cw = w0 | (w1 << 8) | (w0h << 16) | (w1h << 24);
 
+    const uint32_t c_sh = static_cast<uint32_t>(b0 & 31);
+    uint32_t fw_lo = 0u, fw_hi = 0u, f_rot = 0u;
     if constexpr (S::kFBits == 1) {
-      fw_lo = S::kWc + (lane >> 3);
-      fw_hi = fw_lo + 4;
-      f_rot = (S::kDeltaShift - (lane & 7)) & 31;
+      fw_lo = static_cast<uint32_t>(S::kWc + (lane >> 3));
+      fw_hi = fw_lo + 4u;
+      f_rot = static_cast<uint32_t>((S::kDeltaShift - (lane & 7)) & 31);
     } else if constexpr (S::kFBits == 2) {
-      fw_lo = S::kWc + (lane >> 2);
-      fw_hi = fw_lo + 8;
-      f_rot = (S::kDeltaShift - 2 * (lane & 3)) & 31;
-    } else {
-      fw_lo = 0;
-      fw_hi = 0;
-      f_rot = 0;
+      fw_lo = static_cast<uint32_t>(S::kWc + (lane >> 2));
+      fw_hi = fw_lo + 8u;
+      f_rot = static_cast<uint32_t>((S::kDeltaShift - 2 * (lane & 3)) & 31);
     }
+    pack_sh = c_sh | (fw_lo << 8) | (fw_hi << 16) | (f_rot << 24);
 
     const int ph = lane & 3;
     K0 = k0_for_phase(ph);
@@ -168,6 +162,12 @@ struct LaneTileAddr {
 
   __device__ __forceinline__ void decode_pair_reg(
       uint32_t w_reg, uint32_t& w_lo, uint32_t& w_hi) const {
+    const int cw0_lo = static_cast<int>(pack_cw & 0xFFu);
+    const int cw1_lo = static_cast<int>((pack_cw >> 8) & 0xFFu);
+    const int cw0_hi = static_cast<int>((pack_cw >> 16) & 0xFFu);
+    const int cw1_hi = static_cast<int>(pack_cw >> 24);
+    const int c_sh   = static_cast<int>(pack_sh & 0xFFu);
+
     const uint32_t t_cw0_lo = __shfl_sync(0xFFFFFFFFu, w_reg, cw0_lo);
     const uint32_t t_cw1_lo = __shfl_sync(0xFFFFFFFFu, w_reg, cw1_lo);
     const uint32_t t_cw0_hi = __shfl_sync(0xFFFFFFFFu, w_reg, cw0_hi);
@@ -187,11 +187,17 @@ struct LaneTileAddr {
       c1 = q2_word(st1 * K0) + ((st1 * K1) & 0x0F0F0F0Fu);
     }
     if constexpr (S::kFBits == 1) {
+      const int fw_lo = static_cast<int>((pack_sh >> 8) & 0xFFu);
+      const int fw_hi = static_cast<int>((pack_sh >> 16) & 0xFFu);
+      const int f_rot = static_cast<int>(pack_sh >> 24);
       const uint32_t raw0 = __shfl_sync(0xFFFFFFFFu, w_reg, fw_lo);
       const uint32_t raw1 = __shfl_sync(0xFFFFFFFFu, w_reg, fw_hi);
       w_lo = c0 + (__funnelshift_l(raw0, raw0, f_rot) & 0x08080808u);
       w_hi = c1 + (__funnelshift_l(raw1, raw1, f_rot) & 0x08080808u);
     } else if constexpr (S::kFBits == 2) {
+      const int fw_lo = static_cast<int>((pack_sh >> 8) & 0xFFu);
+      const int fw_hi = static_cast<int>((pack_sh >> 16) & 0xFFu);
+      const int f_rot = static_cast<int>(pack_sh >> 24);
       const uint32_t raw0 = __shfl_sync(0xFFFFFFFFu, w_reg, fw_lo);
       const uint32_t raw1 = __shfl_sync(0xFFFFFFFFu, w_reg, fw_hi);
       w_lo = c0 + (__funnelshift_l(raw0, raw0, f_rot) & 0x0C0C0C0Cu);
@@ -202,6 +208,28 @@ struct LaneTileAddr {
     }
   }
 };
+
+// Streaming L2 evict-first weight load (grouped) vs L2-cached read-only load (ungrouped).
+__device__ __forceinline__ uint32_t ld_fitq2_w_cs(const uint32_t* ptr) {
+  uint32_t v;
+  asm volatile("ld.global.cs.u32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
+  return v;
+}
+
+__device__ __forceinline__ uint32_t ld_fitq2_w_nc(const uint32_t* ptr) {
+  uint32_t v;
+  asm volatile("ld.global.nc.u32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
+  return v;
+}
+
+template <bool kStreaming>
+__device__ __forceinline__ uint32_t ld_fitq2_w(const uint32_t* ptr) {
+  if constexpr (kStreaming) {
+    return ld_fitq2_w_cs(ptr);
+  } else {
+    return ld_fitq2_w_nc(ptr);
+  }
+}
 
 // Exact uint8x4 (values in [0, 127]) -> two packed __nv_bfloat162 registers (4 ops total).
 __device__ __forceinline__ void u8x4_to_bf16x2_pair(
@@ -404,12 +432,12 @@ static constexpr int kTcTileM = 16;
 static constexpr int kTcStrideK = 80;                    // 80 BF16 = 160 B -> 0 bank conflicts
 static constexpr int kTcStageElems = kTcTileM * kTcStrideK;  // 1280 BF16 = 2560 B (2.5 KiB/stage)
 static constexpr int kTcNumStages = 3;                   // 3-stage cp.async: 7680 B (7.5 KiB)
-static constexpr int kTcEpiStride = 132;                 // 132 FP32 -> 8*132*4 = 4224 B <= 7680 B
+static constexpr int kTcEpiStride = 132;                 // 132 FP32 -> 16*132*4 = 8448 B (1-barrier batched epi)
 static constexpr size_t kTcDynSmemBytes =
     (static_cast<size_t>(kTcNumStages) * kTcStageElems * sizeof(__nv_bfloat16) >=
-     static_cast<size_t>(8) * kTcEpiStride * sizeof(float))
+     static_cast<size_t>(kTcTileM) * kTcEpiStride * sizeof(float))
         ? (static_cast<size_t>(kTcNumStages) * kTcStageElems * sizeof(__nv_bfloat16))
-        : (static_cast<size_t>(8) * kTcEpiStride * sizeof(float));
+        : (static_cast<size_t>(kTcTileM) * kTcEpiStride * sizeof(float));
 
 // Stage A (Path A): zero out_f32 (if atomic mode) + 1D x pre-rotation -> BF16 +
 // GPU-only routing & TILE_M=16 worklist + reset persistent work counters.
@@ -673,7 +701,6 @@ __device__ __forceinline__ void fitq2_v3_tc_gemm_k_loop(
   const LaneTileAddr<kCode> addr(lane);
   const int gid = lane >> 2;
   const int tid4 = lane & 3;
-  const int kt_part = k_part >> 4;
   const int num_stages = k_part >> 6;
   const int n_vecs = n_m8 << 6;  // 64 (n_m8=1) or 128 (n_m8=2) -> single iteration for 256 threads!
 
@@ -699,49 +726,44 @@ __device__ __forceinline__ void fitq2_v3_tc_gemm_k_loop(
 
   if (num_stages == 0) return;
 
-  // Prologue: pre-fill up to 2 stages (buf 0, buf 1) into 3-stage ring sX[0..2].
+  // Prologue: 3-stage cp.async ring (stages 0 & 1 in flight, 1 __syncthreads()/stage)
+  // + 4-tile stage-ahead streaming weight prefetch (`ld.global.cs.u32` preserving L2-resident
+  // x_rot, mid_rot, and out_f32 while quadrupling GDDR7 memory-level parallelism).
   issue_stage(0, sX);
   if (num_stages > 1) {
     issue_stage(1, sX + kTcStageElems);
   }
-  uint32_t w_cur = (lane < S::kW) ? __ldg(w_ntile_base + lane) : 0u;
+  const bool w_lane = (lane < S::kW);
+  const uint32_t* w_ptr = w_ntile_base + lane;
+  uint32_t w_buf[4];
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    w_buf[j] = w_lane ? ld_fitq2_w_cs(w_ptr + j * S::kW) : 0u;
+  }
+  w_ptr += 4 * S::kW;
 
-  int cur_off = 0;
+  int cur_buf = 0;
+  int iss_buf = 2;
   for (int ks = 0; ks < num_stages; ++ks) {
-    // Highest stage issued so far is min(ks + 1, num_stages - 1):
-    //   - ks + 1 < num_stages: 1 newer group in flight -> wait<1>() finishes stage ks.
-    //   - ks + 1 == num_stages: 0 newer groups -> wait<0>() finishes stage ks & drains all groups.
-    if (ks + 1 < num_stages) {
+    __nv_bfloat16* sX_cur = sX + cur_buf * kTcStageElems;
+    const bool has_next_stage = (ks + 1 < num_stages);
+    if (has_next_stage) {
       cp_async_wait<1>();
     } else {
       cp_async_wait<0>();
     }
     __syncthreads();
 
-    // Barrier above guarantees both:
-    //   (1) stage ks in cur_off (cp.async + zero-fill stores) is visible to all warps, and
-    //   (2) all warps finished reading prefetch_off = ((ks - 1) % 3) * kTcStageElems during
-    //       stage ks - 1, so issuing stage ks + 2 into prefetch_off is WAR/RAW/WAW-free and
-    //       keeps 2 stages (ks + 1, ks + 2) in flight concurrently with stage ks MMAs.
-    if (ks + 2 < num_stages) {
-      const int prefetch_off = (cur_off == 0)
-          ? (2 * kTcStageElems)
-          : (cur_off - kTcStageElems);
-      issue_stage(ks + 2, sX + prefetch_off);
-    }
-
-    const __nv_bfloat16* sX_cur = sX + cur_off;
-
     #pragma unroll
     for (int tk_sub = 0; tk_sub < 4; ++tk_sub) {
-      const int tk_next = (ks << 2) + tk_sub + 1;
-      uint32_t w_next = 0u;
-      if (tk_next < kt_part && lane < S::kW) {
-        w_next = __ldg(w_ntile_base + static_cast<int64_t>(tk_next) * S::kW + lane);
+      const uint32_t w_this = w_buf[tk_sub];
+      uint32_t w_pref = 0u;
+      if (has_next_stage && w_lane) {
+        w_pref = ld_fitq2_w_cs(w_ptr + tk_sub * S::kW);
       }
 
       uint32_t w_lo, w_hi;
-      addr.decode_pair_reg(w_cur, w_lo, w_hi);
+      addr.decode_pair_reg(w_this, w_lo, w_hi);
 
       uint32_t a0, a1, a2, a3;
       u8x4_to_bf16x2_pair(w_lo, a0, a2);
@@ -758,11 +780,15 @@ __device__ __forceinline__ void fitq2_v3_tc_gemm_k_loop(
             sX_k + (8 + gid) * kTcStrideK + (tid4 << 2));
         mma_m16n8k16_bf16(acc1, a0, a1, a2, a3, xb1.x, xb1.y);
       }
-      w_cur = w_next;
+      w_buf[tk_sub] = w_pref;
     }
 
-    cur_off += kTcStageElems;
-    if (cur_off == kTcNumStages * kTcStageElems) cur_off = 0;
+    if (ks + 2 < num_stages) {
+      issue_stage(ks + 2, sX + iss_buf * kTcStageElems);
+    }
+    w_ptr += 4 * S::kW;
+    cur_buf = (cur_buf == 2) ? 0 : (cur_buf + 1);
+    iss_buf = (iss_buf == 2) ? 0 : (iss_buf + 1);
   }
   // Single drain barrier after the K-loop so all warps finish reading sX before
   // caller aliases dyn_smem as s_epi.
@@ -821,10 +847,12 @@ __device__ __forceinline__ float fitq2_v3_tc_gemm_dispatch(
 
 // ============================================================================
 // Path A Stage B1: Persistent TILE_M=16 Tensor-Core W1 Kernel
-//   Total CTA SMEM = 7680 B (dyn, 3-stage) + 1668 B (static) = 9,348 B (9.13 KiB -> 4-6 CTAs/SM!)
+//   NOTE: "cutlass_" prefix enables CUDA 13.0+ ptxas SM120 LDS/HMMA interleaving.
+//   __launch_bounds__(256, 3) -> <=80 regs/thread, 3 CTAs/SM = 24 warps/SM, 0/0/0 spills.
+//   Total CTA SMEM = 8448 B (dyn) + 1668 B (static) = 10,116 B (~9.9 KiB).
 // ============================================================================
 template <bool kIndexedX>
-__global__ __launch_bounds__(256, 4) void fitq2_v3_tc_w1_kernel(
+__global__ __launch_bounds__(256, 3) void cutlass_fitq2_v3_tc_w1_kernel(
     const __nv_bfloat16* __restrict__ x_rot,         // [M, K] if kIndexedX else [R, K]
     const float* __restrict__ sum_x,                 // [M] if kIndexedX else [R]
     const int32_t* __restrict__ sorted_tok_ids,      // [R]
@@ -842,22 +870,16 @@ __global__ __launch_bounds__(256, 4) void fitq2_v3_tc_w1_kernel(
     float* __restrict__ mid_sum,                     // [R, N / 128]
     int K, int N,
     float clamp_scale, float inv_clamp_scale) {
-  const int n_blks = N >> 7;
-  const int total_work = __ldg(num_tiles) * n_blks;
-  if (total_work <= 0) return;
-
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int gid = lane >> 2;
-  const int tid4 = lane & 3;
-  const int k_tiles = K >> 4;
+  if (__ldg(num_tiles) <= 0) return;
 
   extern __shared__ __align__(16) uint8_t dyn_smem[];
   __nv_bfloat16* sX = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
   float* s_epi = reinterpret_cast<float*>(dyn_smem);
 
   __shared__ int32_t s_wid;
+  __shared__ int32_t s_n_blk;
+  __shared__ int32_t s_m_start;
+  __shared__ int32_t s_m_len;
   __shared__ int32_t s_tok_ids[kTcTileM];
   __shared__ float s_sum_x[kTcTileM];
   __shared__ float s_srow_u[128];
@@ -865,24 +887,29 @@ __global__ __launch_bounds__(256, 4) void fitq2_v3_tc_w1_kernel(
   __shared__ float s_w2_suh[128];
 
   while (true) {
+    const int tid = threadIdx.x;
+    const int n_blks = N >> 7;
     if (tid == 0) {
       s_wid = atomicAdd(work_ctr, 1);
     }
     __syncthreads();
     const int wid = s_wid;
-    if (wid >= total_work) break;
+    if (wid >= __ldg(num_tiles) * n_blks) break;
 
     const int tile_idx = wid / n_blks;
     const int n_blk = wid - tile_idx * n_blks;
     const int n_block = n_blk << 7;
-    const int n_tile = (n_blk << 3) + warp;
 
     const DecodeTile tile = tiles[tile_idx];
     const int e = tile.expert;
     const int m_start = tile.m_start;
     const int m_len = tile.m_len;
-    const int n_m8 = (m_len + 7) >> 3;
 
+    if (tid == 0) {
+      s_n_blk = n_blk;
+      s_m_start = m_start;
+      s_m_len = m_len;
+    }
     if (tid < m_len) {
       if constexpr (kIndexedX) {
         const int tok = __ldg(sorted_tok_ids + m_start + tid);
@@ -903,41 +930,59 @@ __global__ __launch_bounds__(256, 4) void fitq2_v3_tc_w1_kernel(
     }
     __syncthreads();
 
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_tile = (n_blk << 3) + warp;
     const int code = __ldg(w1_codes + e);
     const uint32_t* exp_base = w1_pool + __ldg(w1_offsets + e);
-    const int64_t tile_off = static_cast<int64_t>(n_tile) * k_tiles;
+    const int64_t tile_off = static_cast<int64_t>(n_tile) * (K >> 4);
 
     float acc0[4], acc1[4];
     const float centre = fitq2_v3_tc_gemm_dispatch<kIndexedX>(
         code, exp_base, tile_off,
-        x_rot, s_tok_ids, sX, m_start, m_len, n_m8,
+        x_rot, s_tok_ids, sX, m_start, m_len, (m_len + 7) >> 3,
         K, 0, K, tid, lane, acc0, acc1);
 
-    const float sr_lo = s_srow_u[(warp << 4) + gid];
-    const float sr_hi = s_srow_u[(warp << 4) + gid + 8];
+    // Reload CTA-uniform metadata from SMEM so they are not held live across K-loop!
+    const int epi_m_start = s_m_start;
+    const int epi_m_len = s_m_len;
+    const int epi_n_blk = s_n_blk;
+    const int epi_n_block = epi_n_blk << 7;
+    const int epi_n_m8 = (epi_m_len + 7) >> 3;
+    const int gid = lane >> 2;
+    const int tid4 = lane & 3;
     const int r_lo = (warp << 4) + gid;
     const int r_hi = r_lo + 8;
+    const float sr_lo = s_srow_u[r_lo];
+    const float sr_hi = s_srow_u[r_hi];
 
-    for (int mi = 0; mi < n_m8; ++mi) {
-      const float a0 = (mi == 0) ? acc0[0] : acc1[0];
-      const float a1 = (mi == 0) ? acc0[1] : acc1[1];
-      const float a2 = (mi == 0) ? acc0[2] : acc1[2];
-      const float a3 = (mi == 0) ? acc0[3] : acc1[3];
-
-      const int c0 = (mi << 3) + (tid4 << 1);
+    // Single-barrier batched epilogue for both n_m8=1 and n_m8=2 (16*132*4 = 8448 B).
+    {
+      const int c0 = tid4 << 1;
       const int c1 = c0 + 1;
-      const float sx0 = (c0 < m_len) ? s_sum_x[c0] : 0.0f;
-      const float sx1 = (c1 < m_len) ? s_sum_x[c1] : 0.0f;
+      const float sx0 = (c0 < epi_m_len) ? s_sum_x[c0] : 0.0f;
+      const float sx1 = (c1 < epi_m_len) ? s_sum_x[c1] : 0.0f;
+      s_epi[(c0) * kTcEpiStride + r_lo] = (acc0[0] - centre * sx0) * sr_lo;
+      s_epi[(c1) * kTcEpiStride + r_lo] = (acc0[1] - centre * sx1) * sr_lo;
+      s_epi[(c0) * kTcEpiStride + r_hi] = (acc0[2] - centre * sx0) * sr_hi;
+      s_epi[(c1) * kTcEpiStride + r_hi] = (acc0[3] - centre * sx1) * sr_hi;
+    }
+    if (epi_n_m8 > 1) {
+      const int c0 = 8 + (tid4 << 1);
+      const int c1 = c0 + 1;
+      const float sx0 = (c0 < epi_m_len) ? s_sum_x[c0] : 0.0f;
+      const float sx1 = (c1 < epi_m_len) ? s_sum_x[c1] : 0.0f;
+      s_epi[(c0) * kTcEpiStride + r_lo] = (acc1[0] - centre * sx0) * sr_lo;
+      s_epi[(c1) * kTcEpiStride + r_lo] = (acc1[1] - centre * sx1) * sr_lo;
+      s_epi[(c0) * kTcEpiStride + r_hi] = (acc1[2] - centre * sx0) * sr_hi;
+      s_epi[(c1) * kTcEpiStride + r_hi] = (acc1[3] - centre * sx1) * sr_hi;
+    }
+    __syncthreads();
 
-      s_epi[(tid4 * 2 + 0) * kTcEpiStride + r_lo] = (a0 - centre * sx0) * sr_lo;
-      s_epi[(tid4 * 2 + 1) * kTcEpiStride + r_lo] = (a1 - centre * sx1) * sr_lo;
-      s_epi[(tid4 * 2 + 0) * kTcEpiStride + r_hi] = (a2 - centre * sx0) * sr_hi;
-      s_epi[(tid4 * 2 + 1) * kTcEpiStride + r_hi] = (a3 - centre * sx1) * sr_hi;
-      __syncthreads();
-
+    for (int mi = 0; mi < epi_n_m8; ++mi) {
       const int c = (mi << 3) + warp;
-      if (c < m_len) {
-        const float* sy_c = s_epi + warp * kTcEpiStride;
+      if (c < epi_m_len) {
+        const float* sy_c = s_epi + c * kTcEpiStride;
         float v0 = sy_c[lane];
         float v1 = sy_c[lane + 32];
         float v2 = sy_c[lane + 64];
@@ -966,8 +1011,8 @@ __global__ __launch_bounds__(256, 4) void fitq2_v3_tc_w1_kernel(
         const __nv_bfloat16 b2 = __float2bfloat16(u2);
         const __nv_bfloat16 b3 = __float2bfloat16(u3);
 
-        const int pos = m_start + c;
-        __nv_bfloat16* dst_rot = mid_rot + static_cast<int64_t>(pos) * N + n_block;
+        const int pos = epi_m_start + c;
+        __nv_bfloat16* dst_rot = mid_rot + static_cast<int64_t>(pos) * N + epi_n_block;
         dst_rot[lane]      = b0;
         dst_rot[lane + 32] = b1;
         dst_rot[lane + 64] = b2;
@@ -980,22 +1025,25 @@ __global__ __launch_bounds__(256, 4) void fitq2_v3_tc_w1_kernel(
           blk_sum += __shfl_xor_sync(0xFFFFFFFFu, blk_sum, off);
         }
         if (lane == 0) {
-          mid_sum[static_cast<int64_t>(pos) * n_blks + n_blk] = blk_sum;
+          mid_sum[static_cast<int64_t>(pos) * n_blks + epi_n_blk] = blk_sum;
         }
       }
-      __syncthreads();
     }
+    // Note: next iteration's `s_wid = atomicAdd(); __syncthreads();` drains all
+    // epilogue SMEM reads before any metadata or sX writes occur.
   }
 }
 
 // ============================================================================
 // Path A Stage B2: Persistent Split-K TILE_M=16 Tensor-Core W2 Kernel
-//   Total CTA SMEM = 7680 B (dyn, 3-stage) + 1284 B (static) = 8,964 B (8.75 KiB -> 4-6 CTAs/SM!)
+//   NOTE: "cutlass_" prefix enables CUDA 13.0+ ptxas SM120 LDS/HMMA interleaving.
+//   __launch_bounds__(256, 3) -> <=80 regs/thread, 3 CTAs/SM = 24 warps/SM, 0/0/0 spills.
+//   Total CTA SMEM = 8448 B (dyn) + 1284 B (static) = 9,732 B (~9.5 KiB).
 //   - kNoAtomic == false: FP32 atomicAdd into L2-resident out_f32[tok, N]
 //   - kNoAtomic == true:  lock-free coalesced store into partial[ks * R + orig_slot, N]
 // ============================================================================
 template <bool kNoAtomic>
-__global__ __launch_bounds__(256, 4) void fitq2_v3_tc_w2_kernel(
+__global__ __launch_bounds__(256, 3) void cutlass_fitq2_v3_tc_w2_kernel(
     const __nv_bfloat16* __restrict__ mid_rot,       // [R, K] (compacted sorted order)
     const float* __restrict__ mid_sum,               // [R, K / 128]
     const int32_t* __restrict__ sorted_dst_idx,      // sorted_orig_slot if kNoAtomic else sorted_tok_ids
@@ -1010,26 +1058,16 @@ __global__ __launch_bounds__(256, 4) void fitq2_v3_tc_w2_kernel(
     const __half* __restrict__ w2_svh,               // [E, N]
     float* __restrict__ out_buf,                     // out_f32 [M, N] or partial [k_splits * R, N]
     int R, int K, int N, int k_splits) {
-  const int n_blks = N >> 7;
-  const int nk_stride = n_blks * k_splits;
-  const int total_work = __ldg(num_tiles) * nk_stride;
-  if (total_work <= 0) return;
-
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int gid = lane >> 2;
-  const int tid4 = lane & 3;
-  const int k_tiles = K >> 4;
-  const int k_part = K / k_splits;
-  const int num_k_blk = K >> 7;
-  const int kb_part = k_part >> 7;
+  if (__ldg(num_tiles) <= 0) return;
 
   extern __shared__ __align__(16) uint8_t dyn_smem[];
   __nv_bfloat16* sX = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
   float* s_epi = reinterpret_cast<float*>(dyn_smem);
 
   __shared__ int32_t s_wid;
+  __shared__ int32_t s_n_blk;
+  __shared__ int32_t s_ks;
+  __shared__ int32_t s_m_len;
   __shared__ int32_t s_dst_idx[kTcTileM];
   __shared__ float s_weights[kTcTileM];
   __shared__ float s_sum_x[kTcTileM];
@@ -1037,34 +1075,41 @@ __global__ __launch_bounds__(256, 4) void fitq2_v3_tc_w2_kernel(
   __shared__ float s_w2_svh[128];
 
   while (true) {
+    const int tid = threadIdx.x;
+    const int n_blks = N >> 7;
+    const int nk_stride = n_blks * k_splits;
     if (tid == 0) {
       s_wid = atomicAdd(work_ctr, 1);
     }
     __syncthreads();
     const int wid = s_wid;
-    if (wid >= total_work) break;
+    if (wid >= __ldg(num_tiles) * nk_stride) break;
 
     const int tile_idx = wid / nk_stride;
     const int rem = wid - tile_idx * nk_stride;
     const int ks = rem / n_blks;
     const int n_blk = rem - ks * n_blks;
     const int n_block = n_blk << 7;
-    const int n_tile = (n_blk << 3) + warp;
+    const int k_part = K / k_splits;
     const int k_off = ks * k_part;
     const int kb_start = k_off >> 7;
-    const int kt_start = k_off >> 4;
+    const int kb_part = k_part >> 7;
 
     const DecodeTile tile = tiles[tile_idx];
     const int e = tile.expert;
     const int m_start = tile.m_start;
     const int m_len = tile.m_len;
-    const int n_m8 = (m_len + 7) >> 3;
 
+    if (tid == 0) {
+      s_n_blk = n_blk;
+      s_ks = ks;
+      s_m_len = m_len;
+    }
     if (tid < m_len) {
       const int pos = m_start + tid;
       s_dst_idx[tid] = __ldg(sorted_dst_idx + pos);
       s_weights[tid] = __ldg(sorted_weights + pos);
-      const float* ms = mid_sum + static_cast<int64_t>(pos) * num_k_blk + kb_start;
+      const float* ms = mid_sum + static_cast<int64_t>(pos) * (K >> 7) + kb_start;
       float s = 0.0f;
       for (int kb = 0; kb < kb_part; ++kb) {
         s += __ldg(ms + kb);
@@ -1078,41 +1123,58 @@ __global__ __launch_bounds__(256, 4) void fitq2_v3_tc_w2_kernel(
     }
     __syncthreads();
 
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_tile = (n_blk << 3) + warp;
     const int code = __ldg(w2_codes + e);
     const uint32_t* exp_base = w2_pool + __ldg(w2_offsets + e);
-    const int64_t tile_off = static_cast<int64_t>(n_tile) * k_tiles + kt_start;
+    const int64_t tile_off = static_cast<int64_t>(n_tile) * (K >> 4) + (k_off >> 4);
 
     float acc0[4], acc1[4];
     const float centre = fitq2_v3_tc_gemm_dispatch<false>(
         code, exp_base, tile_off,
-        mid_rot, nullptr, sX, m_start, m_len, n_m8,
+        mid_rot, nullptr, sX, m_start, m_len, (m_len + 7) >> 3,
         K, k_off, k_part, tid, lane, acc0, acc1);
 
-    const float sr_lo = s_srow_u[(warp << 4) + gid];
-    const float sr_hi = s_srow_u[(warp << 4) + gid + 8];
+    // Reload CTA-uniform metadata from SMEM so they are not held live across K-loop!
+    const int epi_m_len = s_m_len;
+    const int epi_n_block = s_n_blk << 7;
+    const int epi_ks = s_ks;
+    const int epi_n_m8 = (epi_m_len + 7) >> 3;
+    const int gid = lane >> 2;
+    const int tid4 = lane & 3;
     const int r_lo = (warp << 4) + gid;
     const int r_hi = r_lo + 8;
+    const float sr_lo = s_srow_u[r_lo];
+    const float sr_hi = s_srow_u[r_hi];
 
-    for (int mi = 0; mi < n_m8; ++mi) {
-      const float a0 = (mi == 0) ? acc0[0] : acc1[0];
-      const float a1 = (mi == 0) ? acc0[1] : acc1[1];
-      const float a2 = (mi == 0) ? acc0[2] : acc1[2];
-      const float a3 = (mi == 0) ? acc0[3] : acc1[3];
-
-      const int c0 = (mi << 3) + (tid4 << 1);
+    // Single-barrier batched epilogue for both n_m8=1 and n_m8=2 (16*132*4 = 8448 B).
+    {
+      const int c0 = tid4 << 1;
       const int c1 = c0 + 1;
-      const float sx0 = (c0 < m_len) ? s_sum_x[c0] : 0.0f;
-      const float sx1 = (c1 < m_len) ? s_sum_x[c1] : 0.0f;
+      const float sx0 = (c0 < epi_m_len) ? s_sum_x[c0] : 0.0f;
+      const float sx1 = (c1 < epi_m_len) ? s_sum_x[c1] : 0.0f;
+      s_epi[(c0) * kTcEpiStride + r_lo] = (acc0[0] - centre * sx0) * sr_lo;
+      s_epi[(c1) * kTcEpiStride + r_lo] = (acc0[1] - centre * sx1) * sr_lo;
+      s_epi[(c0) * kTcEpiStride + r_hi] = (acc0[2] - centre * sx0) * sr_hi;
+      s_epi[(c1) * kTcEpiStride + r_hi] = (acc0[3] - centre * sx1) * sr_hi;
+    }
+    if (epi_n_m8 > 1) {
+      const int c0 = 8 + (tid4 << 1);
+      const int c1 = c0 + 1;
+      const float sx0 = (c0 < epi_m_len) ? s_sum_x[c0] : 0.0f;
+      const float sx1 = (c1 < epi_m_len) ? s_sum_x[c1] : 0.0f;
+      s_epi[(c0) * kTcEpiStride + r_lo] = (acc1[0] - centre * sx0) * sr_lo;
+      s_epi[(c1) * kTcEpiStride + r_lo] = (acc1[1] - centre * sx1) * sr_lo;
+      s_epi[(c0) * kTcEpiStride + r_hi] = (acc1[2] - centre * sx0) * sr_hi;
+      s_epi[(c1) * kTcEpiStride + r_hi] = (acc1[3] - centre * sx1) * sr_hi;
+    }
+    __syncthreads();
 
-      s_epi[(tid4 * 2 + 0) * kTcEpiStride + r_lo] = (a0 - centre * sx0) * sr_lo;
-      s_epi[(tid4 * 2 + 1) * kTcEpiStride + r_lo] = (a1 - centre * sx1) * sr_lo;
-      s_epi[(tid4 * 2 + 0) * kTcEpiStride + r_hi] = (a2 - centre * sx0) * sr_hi;
-      s_epi[(tid4 * 2 + 1) * kTcEpiStride + r_hi] = (a3 - centre * sx1) * sr_hi;
-      __syncthreads();
-
+    for (int mi = 0; mi < epi_n_m8; ++mi) {
       const int c = (mi << 3) + warp;
-      if (c < m_len) {
-        const float* sy_c = s_epi + warp * kTcEpiStride;
+      if (c < epi_m_len) {
+        const float* sy_c = s_epi + c * kTcEpiStride;
         float v0 = sy_c[lane];
         float v1 = sy_c[lane + 32];
         float v2 = sy_c[lane + 64];
@@ -1123,14 +1185,14 @@ __global__ __launch_bounds__(256, 4) void fitq2_v3_tc_w2_kernel(
         const int dst_row = s_dst_idx[c];
         const float vals[4] = {v0 * rw, v1 * rw, v2 * rw, v3 * rw};
         if constexpr (kNoAtomic) {
-          float* dst = out_buf + (static_cast<int64_t>(ks) * R + dst_row) * N + n_block;
+          float* dst = out_buf + (static_cast<int64_t>(epi_ks) * R + dst_row) * N + epi_n_block;
           #pragma unroll
           for (int j = 0; j < 4; ++j) {
             const int idx = lane + (j << 5);
             dst[idx] = vals[j] * s_w2_svh[idx];
           }
         } else {
-          float* dst = out_buf + static_cast<int64_t>(dst_row) * N + n_block;
+          float* dst = out_buf + static_cast<int64_t>(dst_row) * N + epi_n_block;
           #pragma unroll
           for (int j = 0; j < 4; ++j) {
             const int idx = lane + (j << 5);
@@ -1138,7 +1200,302 @@ __global__ __launch_bounds__(256, 4) void fitq2_v3_tc_w2_kernel(
           }
         }
       }
-      __syncthreads();
+    }
+    // Note: next iteration's `s_wid = atomicAdd(); __syncthreads();` drains all
+    // epilogue SMEM reads before any metadata or sX writes occur.
+  }
+}
+
+// ============================================================================
+// Path A Stage B1 (Non-Persistent, max_ctas == 0): TILE_M=16 Tensor-Core W1 Kernel
+//   NOTE: "cutlass_" prefix enables CUDA 13.0+ ptxas SM120 LDS/HMMA interleaving.
+//   Eliminating the persistent while(true) loop eliminates LICM register pressure,
+//   unlocking 64 regs = 4 CTAs/SM (32 warps/SM) on the 1D w1_suh hot path with 0/0/0 spills!
+//   Grid: (I / 128, max_tiles), Block: 256 (8 warps = 128 output rows).
+// ============================================================================
+template <bool kIndexedX, int kMinBlocks = (kIndexedX ? 4 : 3)>
+__global__ __launch_bounds__(256, kMinBlocks) void cutlass_fitq2_v3_tc_w1_np_kernel(
+    const __nv_bfloat16* __restrict__ x_rot,         // [M, K] if kIndexedX else [R, K]
+    const float* __restrict__ sum_x,                 // [M] if kIndexedX else [R]
+    const int32_t* __restrict__ sorted_tok_ids,      // [R]
+    const DecodeTile* __restrict__ tiles,            // [max_tiles]
+    const int32_t* __restrict__ num_tiles,           // [1]
+    const uint32_t* __restrict__ w1_pool,
+    const int64_t* __restrict__ w1_offsets,
+    const int32_t* __restrict__ w1_codes,
+    const float* __restrict__ w1_srow_u,             // [E, N]
+    const __half* __restrict__ w1_svh,               // [E, N] (output_mask baked in)
+    const __half* __restrict__ w2_suh,               // [E, N] or [N]
+    bool w2_suh_shared,
+    __nv_bfloat16* __restrict__ mid_rot,             // [R, N] (compacted sorted order)
+    float* __restrict__ mid_sum,                     // [R, N / 128]
+    int K, int N,
+    float clamp_scale, float inv_clamp_scale) {
+  const int tile_idx = blockIdx.y;
+  if (tile_idx >= __ldg(num_tiles)) return;
+
+  const DecodeTile tile = tiles[tile_idx];
+  const int e = tile.expert;
+  const int m_start = tile.m_start;
+  const int m_len = tile.m_len;
+  const int n_m8 = (m_len + 7) >> 3;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int n_blk = blockIdx.x;
+  const int n_block = n_blk << 7;
+  const int n_tile = (n_blk << 3) + warp;
+
+  extern __shared__ __align__(16) uint8_t dyn_smem[];
+  __nv_bfloat16* sX = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
+  float* s_epi = reinterpret_cast<float*>(dyn_smem);
+
+  __shared__ int32_t s_tok_ids[kTcTileM];
+  __shared__ float s_sum_x[kTcTileM];
+
+  if (tid < m_len) {
+    if constexpr (kIndexedX) {
+      const int tok = __ldg(sorted_tok_ids + m_start + tid);
+      s_tok_ids[tid] = tok;
+      s_sum_x[tid] = __ldg(sum_x + tok);
+    } else {
+      s_tok_ids[tid] = m_start + tid;
+      s_sum_x[tid] = __ldg(sum_x + m_start + tid);
+    }
+  }
+  const int code = __ldg(w1_codes + e);
+  const uint32_t* exp_base = w1_pool + __ldg(w1_offsets + e);
+  __syncthreads();
+
+  const int64_t tile_off = static_cast<int64_t>(n_tile) * (K >> 4);
+  float acc0[4], acc1[4];
+  const float centre = fitq2_v3_tc_gemm_dispatch<kIndexedX>(
+      code, exp_base, tile_off,
+      x_rot, s_tok_ids, sX, m_start, m_len, n_m8,
+      K, 0, K, tid, lane, acc0, acc1);
+
+  const int gid = lane >> 2;
+  const int tid4 = lane & 3;
+  const int r_lo = (warp << 4) + gid;
+  const int r_hi = r_lo + 8;
+  const float* sr_base = w1_srow_u + static_cast<int64_t>(e) * N + n_block;
+  const float sr_lo = __ldg(sr_base + r_lo);
+  const float sr_hi = __ldg(sr_base + r_hi);
+
+  // Single-barrier batched epilogue for both n_m8=1 and n_m8=2 (16*132*4 = 8448 B).
+  {
+    const int c0 = tid4 << 1;
+    const int c1 = c0 + 1;
+    const float sx0 = (c0 < m_len) ? s_sum_x[c0] : 0.0f;
+    const float sx1 = (c1 < m_len) ? s_sum_x[c1] : 0.0f;
+    s_epi[c0 * kTcEpiStride + r_lo] = (acc0[0] - centre * sx0) * sr_lo;
+    s_epi[c1 * kTcEpiStride + r_lo] = (acc0[1] - centre * sx1) * sr_lo;
+    s_epi[c0 * kTcEpiStride + r_hi] = (acc0[2] - centre * sx0) * sr_hi;
+    s_epi[c1 * kTcEpiStride + r_hi] = (acc0[3] - centre * sx1) * sr_hi;
+  }
+  if (n_m8 > 1) {
+    const int c0 = 8 + (tid4 << 1);
+    const int c1 = c0 + 1;
+    const float sx0 = (c0 < m_len) ? s_sum_x[c0] : 0.0f;
+    const float sx1 = (c1 < m_len) ? s_sum_x[c1] : 0.0f;
+    s_epi[c0 * kTcEpiStride + r_lo] = (acc1[0] - centre * sx0) * sr_lo;
+    s_epi[c1 * kTcEpiStride + r_lo] = (acc1[1] - centre * sx1) * sr_lo;
+    s_epi[c0 * kTcEpiStride + r_hi] = (acc1[2] - centre * sx0) * sr_hi;
+    s_epi[c1 * kTcEpiStride + r_hi] = (acc1[3] - centre * sx1) * sr_hi;
+  }
+  __syncthreads();
+
+  const int n_blks = N >> 7;
+  const __half* svh_row = w1_svh + static_cast<int64_t>(e) * N + n_block;
+  const __half* w2_suh_row = w2_suh_shared
+      ? (w2_suh + n_block)
+      : (w2_suh + static_cast<int64_t>(e) * N + n_block);
+
+  for (int mi = 0; mi < n_m8; ++mi) {
+    const int c = (mi << 3) + warp;
+    if (c < m_len) {
+      const float* sy_c = s_epi + c * kTcEpiStride;
+      float v0 = sy_c[lane];
+      float v1 = sy_c[lane + 32];
+      float v2 = sy_c[lane + 64];
+      float v3 = sy_c[lane + 96];
+      warp_hadamard128_regs(v0, v1, v2, v3, lane);
+
+      const float vals[4] = {v0, v1, v2, v3};
+      float u[4];
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int idx = lane + (j << 5);
+        const float y = vals[j] * __half2float(__ldg(svh_row + idx));
+        const float clamped = (clamp_scale > 0.0f)
+            ? (clamp_scale * tanhf(y * inv_clamp_scale))
+            : y;
+        const float relu = fmaxf(0.0f, clamped);
+        const float m_bf16 = __bfloat162float(__float2bfloat16(relu * relu));
+        u[j] = m_bf16 * __half2float(__ldg(w2_suh_row + idx));
+      }
+
+      float u0 = u[0], u1 = u[1], u2 = u[2], u3 = u[3];
+      warp_hadamard128_regs(u0, u1, u2, u3, lane);
+
+      const __nv_bfloat16 b0 = __float2bfloat16(u0);
+      const __nv_bfloat16 b1 = __float2bfloat16(u1);
+      const __nv_bfloat16 b2 = __float2bfloat16(u2);
+      const __nv_bfloat16 b3 = __float2bfloat16(u3);
+
+      const int pos = m_start + c;
+      __nv_bfloat16* dst_rot = mid_rot + static_cast<int64_t>(pos) * N + n_block;
+      dst_rot[lane]      = b0;
+      dst_rot[lane + 32] = b1;
+      dst_rot[lane + 64] = b2;
+      dst_rot[lane + 96] = b3;
+
+      float blk_sum = (__bfloat162float(b0) + __bfloat162float(b1))
+                    + (__bfloat162float(b2) + __bfloat162float(b3));
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        blk_sum += __shfl_xor_sync(0xFFFFFFFFu, blk_sum, off);
+      }
+      if (lane == 0) {
+        mid_sum[static_cast<int64_t>(pos) * n_blks + n_blk] = blk_sum;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Path A Stage B2 (Non-Persistent, max_ctas == 0): Split-K TILE_M=16 Tensor-Core W2 Kernel
+//   NOTE: "cutlass_" prefix enables CUDA 13.0+ ptxas SM120 LDS/HMMA interleaving.
+//   __launch_bounds__(256, 4) -> 64 regs = 4 CTAs/SM (32 warps/SM), 0/0/0 spills!
+//   Tile-major Grid: (H / 128, k_splits, max_tiles) keeps heavy tiles first across
+//   all splits, maximizes mid_rot L2 reuse, and puts empty tail tiles at the end.
+// ============================================================================
+template <bool kNoAtomic>
+__global__ __launch_bounds__(256, 4) void cutlass_fitq2_v3_tc_w2_np_kernel(
+    const __nv_bfloat16* __restrict__ mid_rot,       // [R, K] (compacted sorted order)
+    const float* __restrict__ mid_sum,               // [R, K / 128]
+    const int32_t* __restrict__ sorted_dst_idx,      // sorted_orig_slot if kNoAtomic else sorted_tok_ids
+    const float* __restrict__ sorted_weights,        // [R]
+    const DecodeTile* __restrict__ tiles,            // [max_tiles]
+    const int32_t* __restrict__ num_tiles,           // [1]
+    const uint32_t* __restrict__ w2_pool,
+    const int64_t* __restrict__ w2_offsets,
+    const int32_t* __restrict__ w2_codes,
+    const float* __restrict__ w2_srow_u,             // [E, N]
+    const __half* __restrict__ w2_svh,               // [E, N]
+    float* __restrict__ out_buf,                     // out_f32 [M, N] or partial [k_splits * R, N]
+    int R, int K, int N, int k_splits) {
+  const int tile_idx = blockIdx.z;
+  if (tile_idx >= __ldg(num_tiles)) return;
+
+  const DecodeTile tile = tiles[tile_idx];
+  const int e = tile.expert;
+  const int m_start = tile.m_start;
+  const int m_len = tile.m_len;
+  const int n_m8 = (m_len + 7) >> 3;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int n_blk = blockIdx.x;
+  const int n_block = n_blk << 7;
+  const int n_tile = (n_blk << 3) + warp;
+  const int ks = blockIdx.y;
+  const int k_part = K / k_splits;
+  const int k_off = ks * k_part;
+
+  extern __shared__ __align__(16) uint8_t dyn_smem[];
+  __nv_bfloat16* sX = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
+  float* s_epi = reinterpret_cast<float*>(dyn_smem);
+
+  __shared__ int32_t s_dst_idx[kTcTileM];
+  __shared__ float s_weights[kTcTileM];
+  __shared__ float s_sum_x[kTcTileM];
+
+  if (tid < m_len) {
+    const int pos = m_start + tid;
+    s_dst_idx[tid] = __ldg(sorted_dst_idx + pos);
+    s_weights[tid] = __ldg(sorted_weights + pos);
+    const float* ms = mid_sum + static_cast<int64_t>(pos) * (K >> 7) + (k_off >> 7);
+    const int kb_part = k_part >> 7;
+    float s = 0.0f;
+    for (int kb = 0; kb < kb_part; ++kb) {
+      s += __ldg(ms + kb);
+    }
+    s_sum_x[tid] = s;
+  }
+  const int code = __ldg(w2_codes + e);
+  const uint32_t* exp_base = w2_pool + __ldg(w2_offsets + e);
+  __syncthreads();
+
+  const int64_t tile_off = static_cast<int64_t>(n_tile) * (K >> 4) + (k_off >> 4);
+  float acc0[4], acc1[4];
+  const float centre = fitq2_v3_tc_gemm_dispatch<false>(
+      code, exp_base, tile_off,
+      mid_rot, nullptr, sX, m_start, m_len, n_m8,
+      K, k_off, k_part, tid, lane, acc0, acc1);
+
+  const int gid = lane >> 2;
+  const int tid4 = lane & 3;
+  const int r_lo = (warp << 4) + gid;
+  const int r_hi = r_lo + 8;
+  const float* sr_base = w2_srow_u + static_cast<int64_t>(e) * N + n_block;
+  const float sr_lo = __ldg(sr_base + r_lo);
+  const float sr_hi = __ldg(sr_base + r_hi);
+
+  // Single-barrier batched epilogue for both n_m8=1 and n_m8=2 (16*132*4 = 8448 B).
+  {
+    const int c0 = tid4 << 1;
+    const int c1 = c0 + 1;
+    const float sx0 = (c0 < m_len) ? s_sum_x[c0] : 0.0f;
+    const float sx1 = (c1 < m_len) ? s_sum_x[c1] : 0.0f;
+    s_epi[c0 * kTcEpiStride + r_lo] = (acc0[0] - centre * sx0) * sr_lo;
+    s_epi[c1 * kTcEpiStride + r_lo] = (acc0[1] - centre * sx1) * sr_lo;
+    s_epi[c0 * kTcEpiStride + r_hi] = (acc0[2] - centre * sx0) * sr_hi;
+    s_epi[c1 * kTcEpiStride + r_hi] = (acc0[3] - centre * sx1) * sr_hi;
+  }
+  if (n_m8 > 1) {
+    const int c0 = 8 + (tid4 << 1);
+    const int c1 = c0 + 1;
+    const float sx0 = (c0 < m_len) ? s_sum_x[c0] : 0.0f;
+    const float sx1 = (c1 < m_len) ? s_sum_x[c1] : 0.0f;
+    s_epi[c0 * kTcEpiStride + r_lo] = (acc1[0] - centre * sx0) * sr_lo;
+    s_epi[c1 * kTcEpiStride + r_lo] = (acc1[1] - centre * sx1) * sr_lo;
+    s_epi[c0 * kTcEpiStride + r_hi] = (acc1[2] - centre * sx0) * sr_hi;
+    s_epi[c1 * kTcEpiStride + r_hi] = (acc1[3] - centre * sx1) * sr_hi;
+  }
+  __syncthreads();
+
+  const __half* svh_row = w2_svh + static_cast<int64_t>(e) * N + n_block;
+  for (int mi = 0; mi < n_m8; ++mi) {
+    const int c = (mi << 3) + warp;
+    if (c < m_len) {
+      const float* sy_c = s_epi + c * kTcEpiStride;
+      float v0 = sy_c[lane];
+      float v1 = sy_c[lane + 32];
+      float v2 = sy_c[lane + 64];
+      float v3 = sy_c[lane + 96];
+      warp_hadamard128_regs(v0, v1, v2, v3, lane);
+
+      const float rw = s_weights[c];
+      const int dst_row = s_dst_idx[c];
+      const float vals[4] = {v0 * rw, v1 * rw, v2 * rw, v3 * rw};
+      if constexpr (kNoAtomic) {
+        float* dst = out_buf + (static_cast<int64_t>(ks) * R + dst_row) * N + n_block;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int idx = lane + (j << 5);
+          dst[idx] = vals[j] * __half2float(__ldg(svh_row + idx));
+        }
+      } else {
+        float* dst = out_buf + static_cast<int64_t>(dst_row) * N + n_block;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int idx = lane + (j << 5);
+          atomicAdd(&dst[idx], vals[j] * __half2float(__ldg(svh_row + idx)));
+        }
+      }
     }
   }
 }
@@ -1350,7 +1707,7 @@ __global__ void fitq2_v3_simt_prerot_2d_kernel(
 }
 
 // K-staged BF16 SIMT dot product with software-pipelined K16 packed loads and aliased sy store.
-template <int kCode, int kT>
+template <int kCode, int kT, bool kStreamingW>
 __device__ __forceinline__ void fitq2_v3_simt_k_staged_dot(
     const uint32_t* __restrict__ exp_ntile_base,
     const __nv_bfloat16* __restrict__ x_base,
@@ -1410,12 +1767,13 @@ __device__ __forceinline__ void fitq2_v3_simt_k_staged_dot(
     const int kt_base = k_stage >> 4;
     if (kt_chunk > 0) {
       uint32_t w_cur = (lane < S::kW)
-          ? __ldg(exp_ntile_base + static_cast<int64_t>(kt_base) * S::kW + lane)
+          ? ld_fitq2_w<kStreamingW>(exp_ntile_base + static_cast<int64_t>(kt_base) * S::kW + lane)
           : 0u;
       for (int lkt = 0; lkt < kt_chunk; ++lkt) {
         uint32_t w_next = 0u;
         if (lkt + 1 < kt_chunk && lane < S::kW) {
-          w_next = __ldg(exp_ntile_base + static_cast<int64_t>(kt_base + lkt + 1) * S::kW + lane);
+          w_next = ld_fitq2_w<kStreamingW>(
+              exp_ntile_base + static_cast<int64_t>(kt_base + lkt + 1) * S::kW + lane);
         }
 
         uint32_t w_lo, w_hi;
@@ -1491,7 +1849,7 @@ __device__ __forceinline__ void fitq2_v3_simt_k_staged_dot(
   }
 }
 
-template <int kT>
+template <int kT, bool kStreamingW>
 __device__ __forceinline__ void fitq2_v3_simt_dispatch_code(
     int code,
     const uint32_t* __restrict__ exp_base,
@@ -1511,22 +1869,22 @@ __device__ __forceinline__ void fitq2_v3_simt_dispatch_code(
     const float* __restrict__ sr) {
   switch (code) {
     case kFq2p5:
-      fitq2_v3_simt_k_staged_dot<kFq2p5, kT>(
+      fitq2_v3_simt_k_staged_dot<kFq2p5, kT, kStreamingW>(
           exp_base + tile_off * 20, x_base, s_row_idx, sx, sy,
           K_full, k_off_base, k_part, k_stage_cap, tid, lane, warp, s_sx_sum, sr);
       break;
     case kFq3:
-      fitq2_v3_simt_k_staged_dot<kFq3, kT>(
+      fitq2_v3_simt_k_staged_dot<kFq3, kT, kStreamingW>(
           exp_base + tile_off * 24, x_base, s_row_idx, sx, sy,
           K_full, k_off_base, k_part, k_stage_cap, tid, lane, warp, s_sx_sum, sr);
       break;
     case kFq3p5:
-      fitq2_v3_simt_k_staged_dot<kFq3p5, kT>(
+      fitq2_v3_simt_k_staged_dot<kFq3p5, kT, kStreamingW>(
           exp_base + tile_off * 28, x_base, s_row_idx, sx, sy,
           K_full, k_off_base, k_part, k_stage_cap, tid, lane, warp, s_sx_sum, sr);
       break;
     case kFq4:
-      fitq2_v3_simt_k_staged_dot<kFq4, kT>(
+      fitq2_v3_simt_k_staged_dot<kFq4, kT, kStreamingW>(
           exp_base + tile_off * 32, x_base, s_row_idx, sx, sy,
           K_full, k_off_base, k_part, k_stage_cap, tid, lane, warp, s_sx_sum, sr);
       break;
@@ -1626,28 +1984,28 @@ __global__ __launch_bounds__(256, kMinBlocks) void fitq2_v3_simt_w1_kernel(
     if constexpr (kGrouped) {
       switch (t_count) {
         case 1:
-          fitq2_v3_simt_dispatch_code<1>(
+          fitq2_v3_simt_dispatch_code<1, true>(
               code, exp_base, tile_off, x_rot, s_row_idx, sx, sy,
               K, 0, K, k_stage_cap, tid, lane, warp, s_sx_sum, sr);
           break;
         case 2:
-          fitq2_v3_simt_dispatch_code<2>(
+          fitq2_v3_simt_dispatch_code<2, true>(
               code, exp_base, tile_off, x_rot, s_row_idx, sx, sy,
               K, 0, K, k_stage_cap, tid, lane, warp, s_sx_sum, sr);
           break;
         case 3:
-          fitq2_v3_simt_dispatch_code<3>(
+          fitq2_v3_simt_dispatch_code<3, true>(
               code, exp_base, tile_off, x_rot, s_row_idx, sx, sy,
               K, 0, K, k_stage_cap, tid, lane, warp, s_sx_sum, sr);
           break;
         case 4:
-          fitq2_v3_simt_dispatch_code<4>(
+          fitq2_v3_simt_dispatch_code<4, true>(
               code, exp_base, tile_off, x_rot, s_row_idx, sx, sy,
               K, 0, K, k_stage_cap, tid, lane, warp, s_sx_sum, sr);
           break;
       }
     } else {
-      fitq2_v3_simt_dispatch_code<1>(
+      fitq2_v3_simt_dispatch_code<1, false>(
           code, exp_base, tile_off, x_rot, s_row_idx, sx, sy,
           K, 0, K, k_stage_cap, tid, lane, warp, s_sx_sum, sr);
     }
@@ -1822,28 +2180,28 @@ __global__ __launch_bounds__(256, kMinBlocks) void fitq2_v3_simt_w2_kernel(
     if constexpr (kGrouped) {
       switch (t_count) {
         case 1:
-          fitq2_v3_simt_dispatch_code<1>(
+          fitq2_v3_simt_dispatch_code<1, true>(
               code, exp_base, tile_off, mid_rot, s_assigns, sx, sy,
               K, k_off, k_part, k_stage_cap, tid, lane, warp, s_sx_sum, sr);
           break;
         case 2:
-          fitq2_v3_simt_dispatch_code<2>(
+          fitq2_v3_simt_dispatch_code<2, true>(
               code, exp_base, tile_off, mid_rot, s_assigns, sx, sy,
               K, k_off, k_part, k_stage_cap, tid, lane, warp, s_sx_sum, sr);
           break;
         case 3:
-          fitq2_v3_simt_dispatch_code<3>(
+          fitq2_v3_simt_dispatch_code<3, true>(
               code, exp_base, tile_off, mid_rot, s_assigns, sx, sy,
               K, k_off, k_part, k_stage_cap, tid, lane, warp, s_sx_sum, sr);
           break;
         case 4:
-          fitq2_v3_simt_dispatch_code<4>(
+          fitq2_v3_simt_dispatch_code<4, true>(
               code, exp_base, tile_off, mid_rot, s_assigns, sx, sy,
               K, k_off, k_part, k_stage_cap, tid, lane, warp, s_sx_sum, sr);
           break;
       }
     } else {
-      fitq2_v3_simt_dispatch_code<1>(
+      fitq2_v3_simt_dispatch_code<1, false>(
           code, exp_base, tile_off, mid_rot, s_assigns, sx, sy,
           K, k_off, k_part, k_stage_cap, tid, lane, warp, s_sx_sum, sr);
     }
@@ -2114,9 +2472,13 @@ void fitq2_ml5_moe_forward(
   if (w2_k_splits_override > 0) {
     k_splits = static_cast<int>(w2_k_splits_override);
   } else if (use_tc) {
-    // Path A: L05 SM120 split-K — ks=4 for M<=32, ks=2 for 32<M<=128
-    // (ks=2 ties ks=4 at M=64 on L05 with half the W2 atomics)
-    if (M <= 32 && I >= 2048 && (I % 512) == 0) {
+    // Path A: L05 SM120 split-K (Wave B10 Cold-L2 verified):
+    //   - M == 4: ks=2 fits 1 single wave at 4 CTAs/SM (-3.9 us vs ks=4 on uniform M=4!)
+    //   - M <= 32 (excl. 4): ks=4 maximizes wave balance & L2 throughput
+    //   - 32 < M <= 128: ks=2 halves W2 atomics while beating ks=4 on Zipf
+    if (M == 4 && I >= 1024 && (I % 256) == 0) {
+      k_splits = 2;
+    } else if (M <= 32 && I >= 2048 && (I % 512) == 0) {
       k_splits = 4;
     } else if (M <= 128 && I >= 1024 && (I % 256) == 0) {
       k_splits = 2;
@@ -2264,77 +2626,139 @@ void fitq2_ml5_moe_forward(
           H);
     }
 
-    // Stage B1: Persistent TILE_M=16 TC W1 (3-stage cp.async)
+    // Stage B1: Non-persistent 4-CTA/SM (max_ctas==0) or Persistent 3-CTA/SM TC W1
+    const bool use_np_tc = (max_ctas == 0 && max_tiles <= 65535);
     {
       const size_t smem_tc = kTcDynSmemBytes;
-      const int max_work_w1 = max_tiles * (I >> 7);
-      if (shared_w1_suh) {
-        const void* fn = reinterpret_cast<const void*>(fitq2_v3_tc_w1_kernel<true>);
-        ensure_smem(fn, smem_tc);
-        const int grid_w1 = cap_grid(get_persist_grid(fn, 256, smem_tc, max_work_w1));
-        fitq2_v3_tc_w1_kernel<true><<<grid_w1, 256, smem_tc, stream>>>(
-            x_rot_ptr, sum_x_ptr, sorted_tok_ptr, tiles_ptr, num_tiles_ptr,
-            work_ctrs_ptr,
-            reinterpret_cast<const uint32_t*>(w1_pool.data_ptr()),
-            w1_offsets.data_ptr<int64_t>(),
-            w1_codes.data_ptr<int32_t>(),
-            w1_srow_u.data_ptr<float>(),
-            reinterpret_cast<const __half*>(w1_svh_h.data_ptr()),
-            reinterpret_cast<const __half*>(w2_suh_h.data_ptr()),
-            shared_w2_suh,
-            mid_rot_ptr, mid_sum_ptr,
-            H, I, cs, inv_cs);
+      if (use_np_tc) {
+        const dim3 grid_w1(I >> 7, max_tiles);
+        if (shared_w1_suh) {
+          ensure_smem(reinterpret_cast<const void*>(cutlass_fitq2_v3_tc_w1_np_kernel<true>), smem_tc);
+          cutlass_fitq2_v3_tc_w1_np_kernel<true><<<grid_w1, 256, smem_tc, stream>>>(
+              x_rot_ptr, sum_x_ptr, sorted_tok_ptr, tiles_ptr, num_tiles_ptr,
+              reinterpret_cast<const uint32_t*>(w1_pool.data_ptr()),
+              w1_offsets.data_ptr<int64_t>(),
+              w1_codes.data_ptr<int32_t>(),
+              w1_srow_u.data_ptr<float>(),
+              reinterpret_cast<const __half*>(w1_svh_h.data_ptr()),
+              reinterpret_cast<const __half*>(w2_suh_h.data_ptr()),
+              shared_w2_suh,
+              mid_rot_ptr, mid_sum_ptr,
+              H, I, cs, inv_cs);
+        } else {
+          ensure_smem(reinterpret_cast<const void*>(cutlass_fitq2_v3_tc_w1_np_kernel<false>), smem_tc);
+          cutlass_fitq2_v3_tc_w1_np_kernel<false><<<grid_w1, 256, smem_tc, stream>>>(
+              x_rot_ptr, sum_x_ptr, sorted_tok_ptr, tiles_ptr, num_tiles_ptr,
+              reinterpret_cast<const uint32_t*>(w1_pool.data_ptr()),
+              w1_offsets.data_ptr<int64_t>(),
+              w1_codes.data_ptr<int32_t>(),
+              w1_srow_u.data_ptr<float>(),
+              reinterpret_cast<const __half*>(w1_svh_h.data_ptr()),
+              reinterpret_cast<const __half*>(w2_suh_h.data_ptr()),
+              shared_w2_suh,
+              mid_rot_ptr, mid_sum_ptr,
+              H, I, cs, inv_cs);
+        }
       } else {
-        const void* fn = reinterpret_cast<const void*>(fitq2_v3_tc_w1_kernel<false>);
-        ensure_smem(fn, smem_tc);
-        const int grid_w1 = cap_grid(get_persist_grid(fn, 256, smem_tc, max_work_w1));
-        fitq2_v3_tc_w1_kernel<false><<<grid_w1, 256, smem_tc, stream>>>(
-            x_rot_ptr, sum_x_ptr, sorted_tok_ptr, tiles_ptr, num_tiles_ptr,
-            work_ctrs_ptr,
-            reinterpret_cast<const uint32_t*>(w1_pool.data_ptr()),
-            w1_offsets.data_ptr<int64_t>(),
-            w1_codes.data_ptr<int32_t>(),
-            w1_srow_u.data_ptr<float>(),
-            reinterpret_cast<const __half*>(w1_svh_h.data_ptr()),
-            reinterpret_cast<const __half*>(w2_suh_h.data_ptr()),
-            shared_w2_suh,
-            mid_rot_ptr, mid_sum_ptr,
-            H, I, cs, inv_cs);
+        const int max_work_w1 = max_tiles * (I >> 7);
+        if (shared_w1_suh) {
+          const void* fn = reinterpret_cast<const void*>(cutlass_fitq2_v3_tc_w1_kernel<true>);
+          ensure_smem(fn, smem_tc);
+          const int grid_w1 = cap_grid(get_persist_grid(fn, 256, smem_tc, max_work_w1));
+          cutlass_fitq2_v3_tc_w1_kernel<true><<<grid_w1, 256, smem_tc, stream>>>(
+              x_rot_ptr, sum_x_ptr, sorted_tok_ptr, tiles_ptr, num_tiles_ptr,
+              work_ctrs_ptr,
+              reinterpret_cast<const uint32_t*>(w1_pool.data_ptr()),
+              w1_offsets.data_ptr<int64_t>(),
+              w1_codes.data_ptr<int32_t>(),
+              w1_srow_u.data_ptr<float>(),
+              reinterpret_cast<const __half*>(w1_svh_h.data_ptr()),
+              reinterpret_cast<const __half*>(w2_suh_h.data_ptr()),
+              shared_w2_suh,
+              mid_rot_ptr, mid_sum_ptr,
+              H, I, cs, inv_cs);
+        } else {
+          const void* fn = reinterpret_cast<const void*>(cutlass_fitq2_v3_tc_w1_kernel<false>);
+          ensure_smem(fn, smem_tc);
+          const int grid_w1 = cap_grid(get_persist_grid(fn, 256, smem_tc, max_work_w1));
+          cutlass_fitq2_v3_tc_w1_kernel<false><<<grid_w1, 256, smem_tc, stream>>>(
+              x_rot_ptr, sum_x_ptr, sorted_tok_ptr, tiles_ptr, num_tiles_ptr,
+              work_ctrs_ptr,
+              reinterpret_cast<const uint32_t*>(w1_pool.data_ptr()),
+              w1_offsets.data_ptr<int64_t>(),
+              w1_codes.data_ptr<int32_t>(),
+              w1_srow_u.data_ptr<float>(),
+              reinterpret_cast<const __half*>(w1_svh_h.data_ptr()),
+              reinterpret_cast<const __half*>(w2_suh_h.data_ptr()),
+              shared_w2_suh,
+              mid_rot_ptr, mid_sum_ptr,
+              H, I, cs, inv_cs);
+        }
       }
     }
 
-    // Stage B2: Persistent Split-K TILE_M=16 TC W2 (3-stage cp.async)
+    // Stage B2: Non-persistent 4-CTA/SM (max_ctas==0) or Persistent 3-CTA/SM Split-K TC W2
     {
       const size_t smem_tc = kTcDynSmemBytes;
-      const int max_work_w2 = max_tiles * (H >> 7) * k_splits;
-      if (use_no_atomic) {
-        const void* fn = reinterpret_cast<const void*>(fitq2_v3_tc_w2_kernel<true>);
-        ensure_smem(fn, smem_tc);
-        const int grid_w2 = cap_grid(get_persist_grid(fn, 256, smem_tc, max_work_w2));
-        fitq2_v3_tc_w2_kernel<true><<<grid_w2, 256, smem_tc, stream>>>(
-            mid_rot_ptr, mid_sum_ptr, sorted_orig_slot_ptr, sorted_wt_ptr,
-            tiles_ptr, num_tiles_ptr, work_ctrs_ptr + 1,
-            reinterpret_cast<const uint32_t*>(w2_pool.data_ptr()),
-            w2_offsets.data_ptr<int64_t>(),
-            w2_codes.data_ptr<int32_t>(),
-            w2_srow_u.data_ptr<float>(),
-            reinterpret_cast<const __half*>(w2_svh_h.data_ptr()),
-            out_buf_ptr,
-            R, I, H, k_splits);
+      if (use_np_tc) {
+        // Tile-major grid (H/128, k_splits, max_tiles) keeps heavy tiles first across splits.
+        const dim3 grid_w2(H >> 7, k_splits, max_tiles);
+        if (use_no_atomic) {
+          ensure_smem(reinterpret_cast<const void*>(cutlass_fitq2_v3_tc_w2_np_kernel<true>), smem_tc);
+          cutlass_fitq2_v3_tc_w2_np_kernel<true><<<grid_w2, 256, smem_tc, stream>>>(
+              mid_rot_ptr, mid_sum_ptr, sorted_orig_slot_ptr, sorted_wt_ptr,
+              tiles_ptr, num_tiles_ptr,
+              reinterpret_cast<const uint32_t*>(w2_pool.data_ptr()),
+              w2_offsets.data_ptr<int64_t>(),
+              w2_codes.data_ptr<int32_t>(),
+              w2_srow_u.data_ptr<float>(),
+              reinterpret_cast<const __half*>(w2_svh_h.data_ptr()),
+              out_buf_ptr,
+              R, I, H, k_splits);
+        } else {
+          ensure_smem(reinterpret_cast<const void*>(cutlass_fitq2_v3_tc_w2_np_kernel<false>), smem_tc);
+          cutlass_fitq2_v3_tc_w2_np_kernel<false><<<grid_w2, 256, smem_tc, stream>>>(
+              mid_rot_ptr, mid_sum_ptr, sorted_tok_ptr, sorted_wt_ptr,
+              tiles_ptr, num_tiles_ptr,
+              reinterpret_cast<const uint32_t*>(w2_pool.data_ptr()),
+              w2_offsets.data_ptr<int64_t>(),
+              w2_codes.data_ptr<int32_t>(),
+              w2_srow_u.data_ptr<float>(),
+              reinterpret_cast<const __half*>(w2_svh_h.data_ptr()),
+              out_buf_ptr,
+              R, I, H, k_splits);
+        }
       } else {
-        const void* fn = reinterpret_cast<const void*>(fitq2_v3_tc_w2_kernel<false>);
-        ensure_smem(fn, smem_tc);
-        const int grid_w2 = cap_grid(get_persist_grid(fn, 256, smem_tc, max_work_w2));
-        fitq2_v3_tc_w2_kernel<false><<<grid_w2, 256, smem_tc, stream>>>(
-            mid_rot_ptr, mid_sum_ptr, sorted_tok_ptr, sorted_wt_ptr,
-            tiles_ptr, num_tiles_ptr, work_ctrs_ptr + 1,
-            reinterpret_cast<const uint32_t*>(w2_pool.data_ptr()),
-            w2_offsets.data_ptr<int64_t>(),
-            w2_codes.data_ptr<int32_t>(),
-            w2_srow_u.data_ptr<float>(),
-            reinterpret_cast<const __half*>(w2_svh_h.data_ptr()),
-            out_buf_ptr,
-            R, I, H, k_splits);
+        const int max_work_w2 = max_tiles * (H >> 7) * k_splits;
+        if (use_no_atomic) {
+          const void* fn = reinterpret_cast<const void*>(cutlass_fitq2_v3_tc_w2_kernel<true>);
+          ensure_smem(fn, smem_tc);
+          const int grid_w2 = cap_grid(get_persist_grid(fn, 256, smem_tc, max_work_w2));
+          cutlass_fitq2_v3_tc_w2_kernel<true><<<grid_w2, 256, smem_tc, stream>>>(
+              mid_rot_ptr, mid_sum_ptr, sorted_orig_slot_ptr, sorted_wt_ptr,
+              tiles_ptr, num_tiles_ptr, work_ctrs_ptr + 1,
+              reinterpret_cast<const uint32_t*>(w2_pool.data_ptr()),
+              w2_offsets.data_ptr<int64_t>(),
+              w2_codes.data_ptr<int32_t>(),
+              w2_srow_u.data_ptr<float>(),
+              reinterpret_cast<const __half*>(w2_svh_h.data_ptr()),
+              out_buf_ptr,
+              R, I, H, k_splits);
+        } else {
+          const void* fn = reinterpret_cast<const void*>(cutlass_fitq2_v3_tc_w2_kernel<false>);
+          ensure_smem(fn, smem_tc);
+          const int grid_w2 = cap_grid(get_persist_grid(fn, 256, smem_tc, max_work_w2));
+          cutlass_fitq2_v3_tc_w2_kernel<false><<<grid_w2, 256, smem_tc, stream>>>(
+              mid_rot_ptr, mid_sum_ptr, sorted_tok_ptr, sorted_wt_ptr,
+              tiles_ptr, num_tiles_ptr, work_ctrs_ptr + 1,
+              reinterpret_cast<const uint32_t*>(w2_pool.data_ptr()),
+              w2_offsets.data_ptr<int64_t>(),
+              w2_codes.data_ptr<int32_t>(),
+              w2_srow_u.data_ptr<float>(),
+              reinterpret_cast<const __half*>(w2_svh_h.data_ptr()),
+              out_buf_ptr,
+              R, I, H, k_splits);
+        }
       }
     }
 
@@ -2584,7 +3008,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("w2_srow_u"), py::arg("w2_suh"), py::arg("w2_svh"),
         py::arg("clamp_scale"), py::arg("out"),
         py::arg("w2_k_splits_override") = 0,
-        py::arg("tc_min_m") = 12,
+        py::arg("tc_min_m") = 4,
         py::arg("no_atomic_w2") = 0,
         py::arg("max_ctas") = 0);
 }

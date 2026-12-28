@@ -1,0 +1,262 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r16-waveb10-postwake",
+  "candidate_image_digest": "sha256:da9a21ebf965518fda62bead1456216bebb5e6be1f67d05d775c32bd9ce6a45c",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.018306491310377822,
+  "p95_kl": 0.08168214067073651,
+  "max_kl": 0.5524431480030889,
+  "top1_agreement": 0.9500609013398295,
+  "top5_agreement": 0.8867235079171624,
+  "high_conf_positions": 923,
+  "high_conf_flips": 0,
+  "high_conf_flip_rate": 0.0,
+  "reference_ppl": 2.4118774057548165,
+  "candidate_ppl": 2.398831774531759,
+  "delta_ppl_pct": -0.5408911411471438,
+  "mean_abs_delta_logprob": 0.1022974152374415,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.008925737802698645,
+      "top1_agreement": 0.975517890772128,
+      "high_conf_positions": 394,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.018993125655554666,
+      "top1_agreement": 0.9667519181585678,
+      "high_conf_positions": 208,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.032515000828923064,
+      "top1_agreement": 0.890282131661442,
+      "high_conf_positions": 86,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.018755846789673597,
+      "top1_agreement": 0.9476309226932669,
+      "high_conf_positions": 235,
+      "high_conf_flips": 0
+    }
+  ],
+  "worst": [
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 27,
+      "kl": 0.5524431480030889,
+      "token": " Ana",
+      "context": " pet: a cat, a dog or a parrot.",
+      "reference_top": [
+        {
+          "token": " Each",
+          "prob": 0.465
+        },
+        {
+          "token": " The",
+          "prob": 0.135
+        },
+        {
+          "token": " Ben",
+          "prob": 0.083
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ana",
+          "prob": 0.255
+        },
+        {
+          "token": " The",
+          "prob": 0.188
+        },
+        {
+          "token": " Each",
+          "prob": 0.087
+        }
+      ]
+    },
+    {
+      "item": "structured-tools",
+      "category": "structured",
+      "position": 22,
+      "kl": 0.3206265327751618,
+      "token": "_calls",
+      "context": ", and should I take an umbrella?\nAssistant: {\"tool",
+      "reference_top": [
+        {
+          "token": "_calls",
+          "prob": 0.371
+        },
+        {
+          "token": "\":",
+          "prob": 0.18
+        },
+        {
+          "token": "_name",
+          "prob": 0.105
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "_calls",
+          "prob": 0.616
+        },
+        {
+          "token": "_code",
+          "prob": 0.138
+        },
+        {
+          "token": "\":",
+          "prob": 0.072
+        }
+      ]
+    },
+    {
+      "item": "structured-json",
+      "category": "structured",
+      "position": 208,
+      "kl": 0.290352639998023,
+      "token": "}\n",
+      "context": "path\": \"/status\", \"auth\": false}\n  ]\n",
+      "reference_top": [
+        {
+          "token": "}\n",
+          "prob": 0.463
+        },
+        {
+          "token": "}\n\n",
+          "prob": 0.446
+        },
+        {
+          "token": "}",
+          "prob": 0.082
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "}\n",
+          "prob": 0.744
+        },
+        {
+          "token": "}\n\n",
+          "prob": 0.134
+        },
+        {
+          "token": "}",
+          "prob": 0.114
+        }
+      ]
+    },
+    {
+      "item": "structured-tools",
+      "category": "structured",
+      "position": 30,
+      "kl": 0.2876055128088397,
+      "token": "01",
+      "context": "Assistant: {\"tool_calls\": [{\"id\": \"call_",
+      "reference_top": [
+        {
+          "token": "1",
+          "prob": 0.223
+        },
+        {
+          "token": "0",
+          "prob": 0.092
+        },
+        {
+          "token": "7",
+          "prob": 0.043
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "1",
+          "prob": 0.301
+        },
+        {
+          "token": "123",
+          "prob": 0.086
+        },
+        {
+          "token": "weather",
+          "prob": 0.082
+        }
+      ]
+    },
+    {
+      "item": "structured-json",
+      "category": "structured",
+      "position": 5,
+      "kl": 0.2783872927401517,
+      "token": "\":",
+      "context": "{\n  \"service",
+      "reference_top": [
+        {
+          "token": "\":",
+          "prob": 0.503
+        },
+        {
+          "token": "Name",
+          "prob": 0.087
+        },
+        {
+          "token": "Type",
+          "prob": 0.058
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "\":",
+          "prob": 0.439
+        },
+        {
+          "token": "Workspace",
+          "prob": 0.177
+        },
+        {
+          "token": "Name",
+          "prob": 0.16
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}

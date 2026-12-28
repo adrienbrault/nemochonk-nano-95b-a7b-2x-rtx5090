@@ -6,10 +6,11 @@ All overlay builds sit on top of `vllm/vllm-openai` nightly (`f8d35134`, `sha256
 
 ## Full qualification table
 
-All eight qualification receipts under [bench/results](../bench/results), newest first. `r2-fitq2` ran up to `c8`, `r10` through `r12` qualified at `T=0`, and `r13-waveb7` onward qualified under `sonde-llm`'s non-greedy default (`T=1.0, top_p=0.95`) with a `4K→1M` prefill ramp.
+All nine qualification receipts under [bench/results](../bench/results), newest first. `r2-fitq2` ran up to `c8`, `r10` through `r12` qualified at `T=0`, and `r13-waveb7` onward qualified under `sonde-llm`'s non-greedy default (`T=1.0, top_p=0.95`) with a `4K→1M` prefill ramp.
 
 | Measured (UTC) | Release | Floor c1 (tok/s) | Floor c4 (tok/s) | Floor c8 (tok/s) | Floor c16 (tok/s) | TTFT p50<br>c1 / c16 (s) | Prefill | KV pool | KL (nats) | Receipt |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 2026-12-28 01:03 | **r16-waveb10** | 446.1 (425.2) | 1,153.0 (293.5) | 1,620.3 (204.1) | 2,175.1 (138.5) | 0.30 / 0.58 | 15.6k | 1.76M | 0.0188 | [Qualify][qualify-r16] (`0ec43fbe`) |
 | 2026-12-27 21:39 | **r15-waveb9** | 433.3 (414.3) | 1,098.0 (282.1) | 1,549.0 (196.6) | 2,057.1 (129.4) | 0.31 / 1.17 | 14.3k | 1.76M | 0.0181 | [Qualify][qualify-r15] (`e04d3627`) |
 | 2026-12-27 18:07 | **r14-waveb8** | 423.1 (421.3) | 962.5 (240.7) | 1,422.5 (182.8) | 1,919.5 (115.3) | 0.33 / 0.78 | 12.7k | 1.76M | 0.0180 | [Qualify][qualify-r14] (`17379a32`) |
 | 2026-12-27 16:01 | **r13-waveb7** | 423.3 (421.2) | 998.4 (255.1) | 1,389.6 (171.3) | 1,859.6 (112.9) | 0.34 / 0.86 | 11.2k | 1.76M | 0.0184 | [Qualify][qualify-r13] (`b119e347`) |
@@ -25,7 +26,15 @@ Floor columns report aggregate decode with per-stream p50 in parentheses; Prefil
 
 ## Wave-by-wave changelog
 
-### r15-waveb9 (2026-12-27, served)
+### r16-waveb10 (2026-12-28, served)
+
+`sha256:da9a21ebf965518fda62bead1456216bebb5e6be1f67d05d775c32bd9ce6a45c` · [Boot audit][boot-r16] · [Qualify][qualify-r16] · [Gate][gate-r16] · [KL cold][kl-r16] · [KL post-wake][kl-r16-wake] · [Numerics c1/c16][num-r16-c1] · [Numerics post-wake][num-r16-wake] · [Numerics r16 vs r15][num-r16-r15]
+
+- Wave B10 audited (all 7 rebuilt SM120 extensions verified `0/0/0` ptxas spills across 301 compiled entries): adds 1-pass streaming fused 4-head FP8 indexer + exact per-row top-2048 prefill (`_flan_fp8_mqa_4h_C`: Sinks `[0..512)` + recency-first + right-to-left geometric slabs + hardened 4-row/CTA 2-stage `cp.async` overflow fixup, eliminating `out_logits` allocation and freeing `209.5 MiB`/GPU peak scratch), SM120 PCIe-IPC & CE-DMA BF12 fused AllReduce + native BF16 `S=3` wide-residual write/read + RMSNorm (+ MXFP8 quant) across all 72/72 decode and prefill sites (`_flan_pcie_tp2_bulk_C`, moving `dma2_bf12_pack` pre-copy wait to a 1-thread helper to eliminate rank-skew SM pinning), 4-CTA/SM non-persistent FITQ 2.0 v3-TC decode (`M>=4`) + v2 `M=1` 8-way unroll + unified FITQ2 prefill `chunk=3072`, 100% native SM120 NVFP4 Sparse-MQA prefill (`WS_ROWS=1`, freeing `32 MiB`/GPU and removing Triton fallback), 256-bit `v8.b32` MXFP8 small-M TC + single-launch `v8.b32` BF16 router+topk (`1.84–2.45×`), and GDP `NH=3` `compact_q` prefill + `chunk_fwd_kernel_o_last_step` (`1.97×`/`1.90×`).
+- Sweeps all 17 qualify cells over `r15-waveb9` (`T=1.0, top_p=0.95`): `floor@c1` `446.1` (`4.51 ms`, `-3.0%`), `floor@c4` `+5.0%` (`1,153.0`, p50 `293.5`, `6.85 ms` `-5.8%`), `floor@c8` `+4.6%` (`1,620.3`, p10 `+10.7%`), `floor@c16` `+5.7%` (`2,175.1`, p50 `138.5` `+7.0%`, `13.38 ms`, TTFT `0.58 s` `-50.2%`), `floor-deep@c1` `+5.9%` (`351.7`), `floor-long@c16` `+4.7%` (`1,991.0`, p50 `125.7`), `ceiling@c16` `+5.0%` (`2,759.8`, p50 `172.9` `+6.1%`), and appended prefill `64K` `17,390` (`+5.0%`), `128K` `17,803` (`+4.7%`), `256K` `17,449` (`+5.8%`), `512K` `16,452` (`+11.7%`, TTFT `17.9 s → 16.1 s`), and 1M (`1,034K`) `15,403` (`+29.9%`, TTFT `42.5 s → 32.9 s`, `5.81 ms` step).
+- Passes **84/84** strict gate checks with **zero waivers** (`0` fail, `0` warn, `1` skip), holds `1,460 / 1,460 MiB` minimum free VRAM per GPU during 1M deep prefill (`+118 MiB`/GPU over `r15-waveb9`, `0` Xids, `0` swap growth), passes cold & post-wake `c1`/`c16` and `r16-vs-r15` calibrated `c16` numerics `WITHIN_FLOOR` (`pos0` KL `0.000000`, `16/16`), and holds `0.0188` cold / `0.0183` post-wake KL (`code 0.0089`, `0/923` high-confidence flips) after `26 GiB`/GPU `0xAB` VRAM-poisoned Level 2 sleep/wake (`0.23 s` / `10.7 s`).
+
+### r15-waveb9 (2026-12-27)
 
 `sha256:4f6c42e8f9578ccb504c2a81056f232a85094fa5a268653b6d3bb3e6b9ffb1bc` · [Boot audit][boot-r15] · [Qualify][qualify-r15] · [Gate][gate-r15] · [Waivers][waiver-r15] · [Publish][publish-r15] · [KL cold][kl-r15] · [KL post-wake][kl-r15-wake] · [Numerics c1/c16][num-r15-c1] · [Numerics post-wake][num-r15-wake]
 
@@ -87,6 +96,14 @@ Floor columns report aggregate decode with per-stream p50 in parentheses; Prefil
 [qualify-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/qualify.json
 [gate-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/gate.json
 [waiver-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/qualify.waivers.json
+[boot-r16]: ../bench/results/20261228T010311Z-nemochonk-r16-waveb10/boot-audit.json
+[qualify-r16]: ../bench/results/20261228T010311Z-nemochonk-r16-waveb10/qualify.json
+[gate-r16]: ../bench/results/20261228T010311Z-nemochonk-r16-waveb10/gate.json
+[kl-r16]: ../bench/results/20261228T010311Z-nemochonk-r16-waveb10/kl.json
+[kl-r16-wake]: ../bench/results/20261228T010311Z-nemochonk-r16-waveb10/kl-postwake.json
+[num-r16-c1]: ../bench/results/20261228T010311Z-nemochonk-r16-waveb10/numerics-c1-vs-calibrated-c16.json
+[num-r16-wake]: ../bench/results/20261228T010311Z-nemochonk-r16-waveb10/numerics-postwake-vs-cold.json
+[num-r16-r15]: ../bench/results/20261228T010311Z-nemochonk-r16-waveb10/numerics-r16-vs-r15-c16.json
 [publish-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/publish.json
 [kl-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/kl.json
 [kl-r15-wake]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/kl-postwake.json

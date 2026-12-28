@@ -101,7 +101,9 @@ __device__ __forceinline__ uint32_t q2_word(uint32_t X) {
 }
 
 // ============================================================================
-// Opt 1: Register-shuffle packed-tile decode (zero shared memory, zero __syncwarp)
+// Opt 1: Compact 4-register register-shuffle packed-tile decode (zero SMEM,
+// zero __syncwarp; packs 8 small lane/shift indices into 2 uint32s so 4-tile
+// w_buf[4] prefetch fits with high occupancy and 0/0/0 spills).
 // Bounds verified across all 4 codes:
 //   kFq2p5: kW=20, cw* in [0,19], no fw
 //   kFq3:   kW=24, cw* in [0,15], fw* in [16,23]
@@ -111,10 +113,8 @@ __device__ __forceinline__ uint32_t q2_word(uint32_t X) {
 template <int kCode>
 struct LaneTileAddr {
   using S = Fq2Spec<kCode>;
-  int cw0_lo, cw1_lo, cw0_hi, cw1_hi;
-  int c_sh;
-  int fw_lo, fw_hi;
-  int f_rot;
+  uint32_t pack_cw;   // [cw0_lo | cw1_lo<<8 | cw0_hi<<16 | cw1_hi<<24]
+  uint32_t pack_sh;   // [c_sh | fw_lo<<8 | fw_hi<<16 | f_rot<<24]
   uint32_t K0, K1;
 
   __device__ __forceinline__ explicit LaneTileAddr(int lane) {
@@ -122,27 +122,24 @@ struct LaneTileAddr {
     constexpr int kHalfWc = S::kWc >> 1;
     int b0 = (lane + 1) * S::kSc - S::kL;
     if (b0 < 0) b0 += kB;
-    const int w0 = b0 >> 5;
-    const int w1 = (w0 + 1 < S::kWc) ? (w0 + 1) : 0;
-    cw0_lo = w0;
-    cw1_lo = w1;
-    cw0_hi = (w0 + kHalfWc < S::kWc) ? (w0 + kHalfWc) : (w0 - kHalfWc);
-    cw1_hi = (w1 + kHalfWc < S::kWc) ? (w1 + kHalfWc) : (w1 - kHalfWc);
-    c_sh = b0 & 31;
+    const uint32_t w0 = static_cast<uint32_t>(b0 >> 5);
+    const uint32_t w1 = (w0 + 1u < S::kWc) ? (w0 + 1u) : 0u;
+    const uint32_t w0h = (w0 + kHalfWc < S::kWc) ? (w0 + kHalfWc) : (w0 - kHalfWc);
+    const uint32_t w1h = (w1 + kHalfWc < S::kWc) ? (w1 + kHalfWc) : (w1 - kHalfWc);
+    pack_cw = w0 | (w1 << 8) | (w0h << 16) | (w1h << 24);
 
+    const uint32_t c_sh = static_cast<uint32_t>(b0 & 31);
+    uint32_t fw_lo = 0u, fw_hi = 0u, f_rot = 0u;
     if constexpr (S::kFBits == 1) {
-      fw_lo = S::kWc + (lane >> 3);
-      fw_hi = fw_lo + 4;
-      f_rot = (S::kDeltaShift - (lane & 7)) & 31;
+      fw_lo = static_cast<uint32_t>(S::kWc + (lane >> 3));
+      fw_hi = fw_lo + 4u;
+      f_rot = static_cast<uint32_t>((S::kDeltaShift - (lane & 7)) & 31);
     } else if constexpr (S::kFBits == 2) {
-      fw_lo = S::kWc + (lane >> 2);
-      fw_hi = fw_lo + 8;
-      f_rot = (S::kDeltaShift - 2 * (lane & 3)) & 31;
-    } else {
-      fw_lo = 0;
-      fw_hi = 0;
-      f_rot = 0;
+      fw_lo = static_cast<uint32_t>(S::kWc + (lane >> 2));
+      fw_hi = fw_lo + 8u;
+      f_rot = static_cast<uint32_t>((S::kDeltaShift - 2 * (lane & 3)) & 31);
     }
+    pack_sh = c_sh | (fw_lo << 8) | (fw_hi << 16) | (f_rot << 24);
 
     const int ph = lane & 3;
     K0 = k0_for_phase(ph);
@@ -151,6 +148,12 @@ struct LaneTileAddr {
 
   __device__ __forceinline__ void decode_pair_reg(
       uint32_t w_reg, uint32_t& w_lo, uint32_t& w_hi) const {
+    const int cw0_lo = static_cast<int>(pack_cw & 0xFFu);
+    const int cw1_lo = static_cast<int>((pack_cw >> 8) & 0xFFu);
+    const int cw0_hi = static_cast<int>((pack_cw >> 16) & 0xFFu);
+    const int cw1_hi = static_cast<int>(pack_cw >> 24);
+    const int c_sh   = static_cast<int>(pack_sh & 0xFFu);
+
     const uint32_t t_cw0_lo = __shfl_sync(0xFFFFFFFFu, w_reg, cw0_lo);
     const uint32_t t_cw1_lo = __shfl_sync(0xFFFFFFFFu, w_reg, cw1_lo);
     const uint32_t t_cw0_hi = __shfl_sync(0xFFFFFFFFu, w_reg, cw0_hi);
@@ -170,11 +173,17 @@ struct LaneTileAddr {
       c1 = q2_word(st1 * K0) + ((st1 * K1) & 0x0F0F0F0Fu);
     }
     if constexpr (S::kFBits == 1) {
+      const int fw_lo = static_cast<int>((pack_sh >> 8) & 0xFFu);
+      const int fw_hi = static_cast<int>((pack_sh >> 16) & 0xFFu);
+      const int f_rot = static_cast<int>(pack_sh >> 24);
       const uint32_t raw0 = __shfl_sync(0xFFFFFFFFu, w_reg, fw_lo);
       const uint32_t raw1 = __shfl_sync(0xFFFFFFFFu, w_reg, fw_hi);
       w_lo = c0 + (__funnelshift_l(raw0, raw0, f_rot) & 0x08080808u);
       w_hi = c1 + (__funnelshift_l(raw1, raw1, f_rot) & 0x08080808u);
     } else if constexpr (S::kFBits == 2) {
+      const int fw_lo = static_cast<int>((pack_sh >> 8) & 0xFFu);
+      const int fw_hi = static_cast<int>((pack_sh >> 16) & 0xFFu);
+      const int f_rot = static_cast<int>(pack_sh >> 24);
       const uint32_t raw0 = __shfl_sync(0xFFFFFFFFu, w_reg, fw_lo);
       const uint32_t raw1 = __shfl_sync(0xFFFFFFFFu, w_reg, fw_hi);
       w_lo = c0 + (__funnelshift_l(raw0, raw0, f_rot) & 0x0C0C0C0Cu);
@@ -185,6 +194,29 @@ struct LaneTileAddr {
     }
   }
 };
+
+// Streaming L2 evict-first weight load (grouped) vs L2-cached read-only load (ungrouped,
+// so duplicate experts across tokens in ungrouped small-M hit L2).
+__device__ __forceinline__ uint32_t ld_fitq2_w_cs(const uint32_t* ptr) {
+  uint32_t v;
+  asm volatile("ld.global.cs.u32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
+  return v;
+}
+
+__device__ __forceinline__ uint32_t ld_fitq2_w_nc(const uint32_t* ptr) {
+  uint32_t v;
+  asm volatile("ld.global.nc.u32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
+  return v;
+}
+
+template <bool kStreaming>
+__device__ __forceinline__ uint32_t ld_fitq2_w(const uint32_t* ptr) {
+  if constexpr (kStreaming) {
+    return ld_fitq2_w_cs(ptr);
+  } else {
+    return ld_fitq2_w_nc(ptr);
+  }
+}
 
 // In-place Sylvester Hadamard H_128 on contiguous blocks of length 128 covering [0..len).
 // All 256 threads cooperate; uses warp-shuffle H_32 + register H_4 (zero __syncthreads() during H_128).
@@ -425,10 +457,11 @@ __global__ void fitq2_step0_fused_kernel(
 }
 
 // ============================================================================
-// Inner K16 software-pipelined multi-token warp dot product + sy store
-// (register-shuffle decode, compile-time kT -> 0 bytes stack frame, 0 spills)
+// Inner stage-ahead software-pipelined multi-token warp dot + sy store
+// (8-tile w_buf[8] for kT==1 ungrouped -> 51 regs / 4 CTAs/SM, 4-tile w_buf[4]
+// for kT>1 grouped -> 64 regs / 4 CTAs/SM; compact register-shuffle decode, 0 spills)
 // ============================================================================
-template <int kCode, int kT>
+template <int kCode, int kT, bool kStreamingW>
 __device__ __forceinline__ void fitq2_warp_dot_and_store_sy(
     const uint32_t* __restrict__ exp_ntile_base,
     const float* __restrict__ sx,
@@ -442,6 +475,7 @@ __device__ __forceinline__ void fitq2_warp_dot_and_store_sy(
   using S = Fq2Spec<kCode>;
   const LaneTileAddr<kCode> addr(lane);
   const int k_sub = (lane & 3) * 4;
+  const bool w_lane = (lane < S::kW);
 
   float acc_lo[kT];
   float acc_hi[kT];
@@ -451,56 +485,74 @@ __device__ __forceinline__ void fitq2_warp_dot_and_store_sy(
     acc_hi[t] = 0.0f;
   }
 
-  if (kt_part > 0) {
-    uint32_t w_cur = (lane < S::kW) ? __ldg(exp_ntile_base + lane) : 0u;
-    for (int lkt = 0; lkt < kt_part; ++lkt) {
-      uint32_t w_next = 0u;
-      if (lkt + 1 < kt_part && lane < S::kW) {
-        w_next = __ldg(exp_ntile_base + static_cast<int64_t>(lkt + 1) * S::kW + lane);
-      }
+  // Since H % 128 == 0 and I % (128 * k_splits) == 0, kt_part = k_part / 16 is
+  // always a positive multiple of 8 (so kPref=8 for kT==1 and kPref=4 for kT>1 divide evenly).
+  constexpr int kPref = (kT == 1) ? 8 : 4;
+  constexpr int kPrefShift = (kT == 1) ? 3 : 2;
+  const int num_stages = kt_part >> kPrefShift;
+  if (num_stages > 0) {
+    const uint32_t* w_ptr = exp_ntile_base + lane;
+    uint32_t w_buf[kPref];
+    #pragma unroll
+    for (int j = 0; j < kPref; ++j) {
+      w_buf[j] = w_lane ? ld_fitq2_w<kStreamingW>(w_ptr + j * S::kW) : 0u;
+    }
+    w_ptr += kPref * S::kW;
 
-      uint32_t w_lo, w_hi;
-      addr.decode_pair_reg(w_cur, w_lo, w_hi);
-
-      const int k_off_local = (lkt << 4) + k_sub;
-      if constexpr (kT == 1) {
-        const float4 xv = *reinterpret_cast<const float4*>(sx + k_off_local);
-        acc_lo[0] = fmaf(static_cast<float>(w_lo & 0xFFu), xv.x, acc_lo[0]);
-        acc_lo[0] = fmaf(static_cast<float>((w_lo >> 8) & 0xFFu), xv.y, acc_lo[0]);
-        acc_lo[0] = fmaf(static_cast<float>((w_lo >> 16) & 0xFFu), xv.z, acc_lo[0]);
-        acc_lo[0] = fmaf(static_cast<float>((w_lo >> 24) & 0xFFu), xv.w, acc_lo[0]);
-
-        acc_hi[0] = fmaf(static_cast<float>(w_hi & 0xFFu), xv.x, acc_hi[0]);
-        acc_hi[0] = fmaf(static_cast<float>((w_hi >> 8) & 0xFFu), xv.y, acc_hi[0]);
-        acc_hi[0] = fmaf(static_cast<float>((w_hi >> 16) & 0xFFu), xv.z, acc_hi[0]);
-        acc_hi[0] = fmaf(static_cast<float>((w_hi >> 24) & 0xFFu), xv.w, acc_hi[0]);
-      } else {
-        const float b_lo0 = static_cast<float>(w_lo & 0xFFu);
-        const float b_lo1 = static_cast<float>((w_lo >> 8) & 0xFFu);
-        const float b_lo2 = static_cast<float>((w_lo >> 16) & 0xFFu);
-        const float b_lo3 = static_cast<float>((w_lo >> 24) & 0xFFu);
-
-        const float b_hi0 = static_cast<float>(w_hi & 0xFFu);
-        const float b_hi1 = static_cast<float>((w_hi >> 8) & 0xFFu);
-        const float b_hi2 = static_cast<float>((w_hi >> 16) & 0xFFu);
-        const float b_hi3 = static_cast<float>((w_hi >> 24) & 0xFFu);
-
-        #pragma unroll
-        for (int t = 0; t < kT; ++t) {
-          const float4 xv = *reinterpret_cast<const float4*>(
-              sx + t * sx_stride + k_off_local);
-          acc_lo[t] = fmaf(b_lo0, xv.x, acc_lo[t]);
-          acc_lo[t] = fmaf(b_lo1, xv.y, acc_lo[t]);
-          acc_lo[t] = fmaf(b_lo2, xv.z, acc_lo[t]);
-          acc_lo[t] = fmaf(b_lo3, xv.w, acc_lo[t]);
-
-          acc_hi[t] = fmaf(b_hi0, xv.x, acc_hi[t]);
-          acc_hi[t] = fmaf(b_hi1, xv.y, acc_hi[t]);
-          acc_hi[t] = fmaf(b_hi2, xv.z, acc_hi[t]);
-          acc_hi[t] = fmaf(b_hi3, xv.w, acc_hi[t]);
+    for (int st = 0; st < num_stages; ++st) {
+      const bool has_next = (st + 1 < num_stages);
+      #pragma unroll
+      for (int sub = 0; sub < kPref; ++sub) {
+        const uint32_t w_this = w_buf[sub];
+        uint32_t w_pref = 0u;
+        if (has_next && w_lane) {
+          w_pref = ld_fitq2_w<kStreamingW>(w_ptr + sub * S::kW);
         }
+
+        uint32_t w_lo, w_hi;
+        addr.decode_pair_reg(w_this, w_lo, w_hi);
+
+        const int k_off_local = (((st << kPrefShift) + sub) << 4) + k_sub;
+        if constexpr (kT == 1) {
+          const float4 xv = *reinterpret_cast<const float4*>(sx + k_off_local);
+          acc_lo[0] = fmaf(static_cast<float>(w_lo & 0xFFu), xv.x, acc_lo[0]);
+          acc_lo[0] = fmaf(static_cast<float>((w_lo >> 8) & 0xFFu), xv.y, acc_lo[0]);
+          acc_lo[0] = fmaf(static_cast<float>((w_lo >> 16) & 0xFFu), xv.z, acc_lo[0]);
+          acc_lo[0] = fmaf(static_cast<float>((w_lo >> 24) & 0xFFu), xv.w, acc_lo[0]);
+
+          acc_hi[0] = fmaf(static_cast<float>(w_hi & 0xFFu), xv.x, acc_hi[0]);
+          acc_hi[0] = fmaf(static_cast<float>((w_hi >> 8) & 0xFFu), xv.y, acc_hi[0]);
+          acc_hi[0] = fmaf(static_cast<float>((w_hi >> 16) & 0xFFu), xv.z, acc_hi[0]);
+          acc_hi[0] = fmaf(static_cast<float>((w_hi >> 24) & 0xFFu), xv.w, acc_hi[0]);
+        } else {
+          const float b_lo0 = static_cast<float>(w_lo & 0xFFu);
+          const float b_lo1 = static_cast<float>((w_lo >> 8) & 0xFFu);
+          const float b_lo2 = static_cast<float>((w_lo >> 16) & 0xFFu);
+          const float b_lo3 = static_cast<float>((w_lo >> 24) & 0xFFu);
+
+          const float b_hi0 = static_cast<float>(w_hi & 0xFFu);
+          const float b_hi1 = static_cast<float>((w_hi >> 8) & 0xFFu);
+          const float b_hi2 = static_cast<float>((w_hi >> 16) & 0xFFu);
+          const float b_hi3 = static_cast<float>((w_hi >> 24) & 0xFFu);
+
+          #pragma unroll
+          for (int t = 0; t < kT; ++t) {
+            const float4 xv = *reinterpret_cast<const float4*>(
+                sx + t * sx_stride + k_off_local);
+            acc_lo[t] = fmaf(b_lo0, xv.x, acc_lo[t]);
+            acc_lo[t] = fmaf(b_lo1, xv.y, acc_lo[t]);
+            acc_lo[t] = fmaf(b_lo2, xv.z, acc_lo[t]);
+            acc_lo[t] = fmaf(b_lo3, xv.w, acc_lo[t]);
+
+            acc_hi[t] = fmaf(b_hi0, xv.x, acc_hi[t]);
+            acc_hi[t] = fmaf(b_hi1, xv.y, acc_hi[t]);
+            acc_hi[t] = fmaf(b_hi2, xv.z, acc_hi[t]);
+            acc_hi[t] = fmaf(b_hi3, xv.w, acc_hi[t]);
+          }
+        }
+        w_buf[sub] = w_pref;
       }
-      w_cur = w_next;
+      w_ptr += kPref * S::kW;
     }
   }
 
@@ -525,7 +577,7 @@ __device__ __forceinline__ void fitq2_warp_dot_and_store_sy(
   }
 }
 
-template <int kT>
+template <int kT, bool kStreamingW>
 __device__ __forceinline__ void fitq2_warp_dot_dispatch_code(
     int code,
     const uint32_t* __restrict__ exp_base,
@@ -540,26 +592,27 @@ __device__ __forceinline__ void fitq2_warp_dot_dispatch_code(
     float* __restrict__ sy) {
   switch (code) {
     case kFq2p5:
-      fitq2_warp_dot_and_store_sy<kFq2p5, kT>(
+      fitq2_warp_dot_and_store_sy<kFq2p5, kT, kStreamingW>(
           exp_base + tile_off * 20, sx, sx_stride, kt_part, lane, warp, s_sx_sum, sr, sy);
       break;
     case kFq3:
-      fitq2_warp_dot_and_store_sy<kFq3, kT>(
+      fitq2_warp_dot_and_store_sy<kFq3, kT, kStreamingW>(
           exp_base + tile_off * 24, sx, sx_stride, kt_part, lane, warp, s_sx_sum, sr, sy);
       break;
     case kFq3p5:
-      fitq2_warp_dot_and_store_sy<kFq3p5, kT>(
+      fitq2_warp_dot_and_store_sy<kFq3p5, kT, kStreamingW>(
           exp_base + tile_off * 28, sx, sx_stride, kt_part, lane, warp, s_sx_sum, sr, sy);
       break;
     case kFq4:
-      fitq2_warp_dot_and_store_sy<kFq4, kT>(
+      fitq2_warp_dot_and_store_sy<kFq4, kT, kStreamingW>(
           exp_base + tile_off * 32, sx, sx_stride, kt_part, lane, warp, s_sx_sum, sr, sy);
       break;
   }
 }
 
 // ============================================================================
-// Step 1: Fused mixed-code W1 kernel (with Opt 1 + Opt 2 + Opt 3)
+// Step 1: Fused mixed-code W1 kernel (with Opt 1 + Opt 2 + Opt 3 + Wave B10)
+//   NOTE: "cutlass_" prefix enables CUDA 13.0+ ptxas SM120 scheduling pass.
 //   y_rot    = W1_tilde[e] @ x_rot
 //   y        = svh_masked[e] * H_128(srow_u[e] * y_rot)
 //   mid_bf16 = bf16(clamped_relu2(y, clamp_scale))
@@ -568,7 +621,7 @@ __device__ __forceinline__ void fitq2_warp_dot_dispatch_code(
 // Grid: (N / 128, kGrouped ? W_max : R), Block: 256 (8 warps = 128 output rows)
 // ============================================================================
 template <bool kGrouped>
-__global__ void fitq2_ml5_w1_v2_kernel(
+__global__ void cutlass_fitq2_ml5_w1_v2_kernel(
     const float* __restrict__ x_rot,         // [M, K] (if shared suh) or nullptr
     const float* __restrict__ sum_x,         // [M] (if shared suh) or nullptr
     const __nv_bfloat16* __restrict__ x_raw, // [M, K] (fallback if per-expert suh)
@@ -686,24 +739,24 @@ __global__ void fitq2_ml5_w1_v2_kernel(
   if constexpr (kGrouped) {
     switch (t_count) {
       case 1:
-        fitq2_warp_dot_dispatch_code<1>(
+        fitq2_warp_dot_dispatch_code<1, true>(
             code, exp_base, tile_off, sx, K, k_tiles, lane, warp, s_sx_sum, sr, sy);
         break;
       case 2:
-        fitq2_warp_dot_dispatch_code<2>(
+        fitq2_warp_dot_dispatch_code<2, true>(
             code, exp_base, tile_off, sx, K, k_tiles, lane, warp, s_sx_sum, sr, sy);
         break;
       case 3:
-        fitq2_warp_dot_dispatch_code<3>(
+        fitq2_warp_dot_dispatch_code<3, true>(
             code, exp_base, tile_off, sx, K, k_tiles, lane, warp, s_sx_sum, sr, sy);
         break;
       case 4:
-        fitq2_warp_dot_dispatch_code<4>(
+        fitq2_warp_dot_dispatch_code<4, true>(
             code, exp_base, tile_off, sx, K, k_tiles, lane, warp, s_sx_sum, sr, sy);
         break;
     }
   } else {
-    fitq2_warp_dot_dispatch_code<1>(
+    fitq2_warp_dot_dispatch_code<1, false>(
         code, exp_base, tile_off, sx, K, k_tiles, lane, warp, s_sx_sum, sr, sy);
   }
   __syncthreads();
@@ -799,10 +852,11 @@ __global__ void fitq2_ml5_w1_v2_kernel(
 //   y_rot = W2_tilde[e, :, kt_start..kt_start+kt_part] @ mid_rot
 //   y     = topk_weight[slot] * svh[e] * H_128(srow_u[e] * y_rot)
 //   out_f32[m, n] += y  (atomicAdd)
+//   NOTE: "cutlass_" prefix enables CUDA 13.0+ ptxas SM120 scheduling pass.
 // Grid: (N / 128, kGrouped ? W_max : R, k_splits), Block: 256
 // ============================================================================
 template <bool kGrouped>
-__global__ void fitq2_ml5_w2_v2_kernel(
+__global__ void cutlass_fitq2_ml5_w2_v2_kernel(
     const float* __restrict__ mid_rot,       // [R, K]
     const float* __restrict__ mid_sum,       // [R, K / 128]
     const int32_t* __restrict__ topk_ids,    // [R] (used if !kGrouped)
@@ -898,24 +952,24 @@ __global__ void fitq2_ml5_w2_v2_kernel(
   if constexpr (kGrouped) {
     switch (t_count) {
       case 1:
-        fitq2_warp_dot_dispatch_code<1>(
+        fitq2_warp_dot_dispatch_code<1, true>(
             code, exp_base, tile_off, sx, k_part, kt_part, lane, warp, s_sx_sum, sr, sy);
         break;
       case 2:
-        fitq2_warp_dot_dispatch_code<2>(
+        fitq2_warp_dot_dispatch_code<2, true>(
             code, exp_base, tile_off, sx, k_part, kt_part, lane, warp, s_sx_sum, sr, sy);
         break;
       case 3:
-        fitq2_warp_dot_dispatch_code<3>(
+        fitq2_warp_dot_dispatch_code<3, true>(
             code, exp_base, tile_off, sx, k_part, kt_part, lane, warp, s_sx_sum, sr, sy);
         break;
       case 4:
-        fitq2_warp_dot_dispatch_code<4>(
+        fitq2_warp_dot_dispatch_code<4, true>(
             code, exp_base, tile_off, sx, k_part, kt_part, lane, warp, s_sx_sum, sr, sy);
         break;
     }
   } else {
-    fitq2_warp_dot_dispatch_code<1>(
+    fitq2_warp_dot_dispatch_code<1, false>(
         code, exp_base, tile_off, sx, k_part, kt_part, lane, warp, s_sx_sum, sr, sy);
   }
   __syncthreads();
@@ -1032,7 +1086,8 @@ void fitq2_ml5_moe_forward(
     const torch::Tensor& w2_svh,
     double clamp_scale,
     torch::Tensor& out,
-    int64_t w2_k_splits_override) {
+    int64_t w2_k_splits_override,
+    int64_t group_min_m = 5) {
   const int M = static_cast<int>(x.size(0));
   const int H = static_cast<int>(x.size(1));
   const int topk = static_cast<int>(topk_ids.size(1));
@@ -1054,6 +1109,8 @@ void fitq2_ml5_moe_forward(
     TORCH_CHECK(I % (128 * k_splits) == 0,
                 "fitq2_ml5_moe_forward: I (", I, ") must be divisible by 128 * k_splits (",
                 128 * k_splits, ")");
+  } else if ((M == 1 || M == 4) && I >= 2048 && (I % 1024) == 0) {
+    k_splits = 8;
   } else if (M <= 4 && I >= 2048 && (I % 512) == 0) {
     k_splits = 4;
   } else if (M <= 16 && I >= 1024 && (I % 256) == 0) {
@@ -1068,7 +1125,8 @@ void fitq2_ml5_moe_forward(
   const int R = M * topk;
   const bool shared_w1_suh = (w1_suh.dim() == 1);
   const bool shared_w2_suh = (w2_suh.dim() == 1);
-  const bool do_group = (M > 4);
+  const int eff_group_min_m = (group_min_m > 1) ? static_cast<int>(group_min_m) : 2;
+  const bool do_group = (M >= eff_group_min_m);
   const int W_max = do_group ? ((R <= E) ? R : ((R + 3 * E) / 4)) : R;
 
   // Single packed 256B-aligned workspace (CUDA-graph safe)
@@ -1143,8 +1201,8 @@ void fitq2_ml5_moe_forward(
     if (do_group) {
       const dim3 grid(I / 128, W_max);
       const size_t smem_w1 = static_cast<size_t>(4) * (H + 128) * sizeof(float);
-      ensure_smem(reinterpret_cast<const void*>(fitq2_ml5_w1_v2_kernel<true>), smem_w1);
-      fitq2_ml5_w1_v2_kernel<true><<<grid, 256, smem_w1, stream>>>(
+      ensure_smem(reinterpret_cast<const void*>(cutlass_fitq2_ml5_w1_v2_kernel<true>), smem_w1);
+      cutlass_fitq2_ml5_w1_v2_kernel<true><<<grid, 256, smem_w1, stream>>>(
           x_rot_ptr,
           sum_x_ptr,
           reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
@@ -1165,8 +1223,8 @@ void fitq2_ml5_moe_forward(
     } else {
       const dim3 grid(I / 128, R);
       const size_t smem_w1 = static_cast<size_t>(H + 128) * sizeof(float);
-      ensure_smem(reinterpret_cast<const void*>(fitq2_ml5_w1_v2_kernel<false>), smem_w1);
-      fitq2_ml5_w1_v2_kernel<false><<<grid, 256, smem_w1, stream>>>(
+      ensure_smem(reinterpret_cast<const void*>(cutlass_fitq2_ml5_w1_v2_kernel<false>), smem_w1);
+      cutlass_fitq2_ml5_w1_v2_kernel<false><<<grid, 256, smem_w1, stream>>>(
           x_rot_ptr,
           sum_x_ptr,
           reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
@@ -1193,8 +1251,8 @@ void fitq2_ml5_moe_forward(
     if (do_group) {
       const dim3 grid(H / 128, W_max, k_splits);
       const size_t smem_w2 = static_cast<size_t>(4) * (k_part + 128) * sizeof(float);
-      ensure_smem(reinterpret_cast<const void*>(fitq2_ml5_w2_v2_kernel<true>), smem_w2);
-      fitq2_ml5_w2_v2_kernel<true><<<grid, 256, smem_w2, stream>>>(
+      ensure_smem(reinterpret_cast<const void*>(cutlass_fitq2_ml5_w2_v2_kernel<true>), smem_w2);
+      cutlass_fitq2_ml5_w2_v2_kernel<true><<<grid, 256, smem_w2, stream>>>(
           mid_rot_ptr,
           mid_sum_ptr,
           topk_ids.data_ptr<int32_t>(),
@@ -1211,8 +1269,8 @@ void fitq2_ml5_moe_forward(
     } else {
       const dim3 grid(H / 128, R, k_splits);
       const size_t smem_w2 = static_cast<size_t>(k_part + 128) * sizeof(float);
-      ensure_smem(reinterpret_cast<const void*>(fitq2_ml5_w2_v2_kernel<false>), smem_w2);
-      fitq2_ml5_w2_v2_kernel<false><<<grid, 256, smem_w2, stream>>>(
+      ensure_smem(reinterpret_cast<const void*>(cutlass_fitq2_ml5_w2_v2_kernel<false>), smem_w2);
+      cutlass_fitq2_ml5_w2_v2_kernel<false><<<grid, 256, smem_w2, stream>>>(
           mid_rot_ptr,
           mid_sum_ptr,
           topk_ids.data_ptr<int32_t>(),
@@ -1923,7 +1981,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("w2_pool"), py::arg("w2_offsets"), py::arg("w2_codes"),
         py::arg("w2_srow_u"), py::arg("w2_suh"), py::arg("w2_svh"),
         py::arg("clamp_scale"), py::arg("out"),
-        py::arg("w2_k_splits_override") = 0);
+        py::arg("w2_k_splits_override") = 0,
+        py::arg("group_min_m") = 5);
   m.def("fitq2_had_rows", &flan_fitq2::fitq2_had_rows,
         "SM120 FITQ 2.0 batched H_128 row transform (optional fused clamped_relu2)",
         py::arg("x"), py::arg("row_expert"), py::arg("suh"), py::arg("out"),

@@ -50,6 +50,12 @@
       "label": "r15-waveb9",
       "sha256": "sha256:e04d36275eb934eab4773cc85a18c294ccb2a7694dbe4ccf3837d2c42b9fab76",
       "kl_nats": 0.0181
+    },
+    {
+      "source": "20261228T010311Z-nemochonk-r16-waveb10/qualify.json",
+      "label": "r16-waveb10",
+      "sha256": "sha256:0ec43fbe3ed4e2c64ce2def2d4cd53ca3b575ae7d1e63fe21f06b41468a1d26c",
+      "kl_nats": 0.0188
     }
   ]
 }

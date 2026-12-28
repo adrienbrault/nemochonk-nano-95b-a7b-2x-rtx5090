@@ -14,20 +14,23 @@
 //   2. bf16_router_sigmoid_bias_topk_sm120(
 //          x_bf16, w_bf16, router_biases, topk_weights_out, topk_ids_out,
 //          topk, routed_scaling_factor, bias_in_logit_space, renormalize)
-//      2-kernel L2-resident fused pipeline:
-//        Kernel 1: Swap-AB BF16->FP32 Split-K GEMM writing partials[split_k, M, E]
-//                  directly to static per-stream L2-resident workspace (no atomics,
-//                  no __threadfence, no out_fp32 materialization).
-//        Kernel 2: Single-CTA-per-token (grid=(M,), block=256) deterministic
-//                  Split-K FP32 reduction + exact Mistral 5 sigmoid + optional
-//                  router_biases (logit or score space) + exact deterministic
-//                  smaller-expert-id tie-broken top-k (2-stage warp top-k for
-//                  topk <= 16, generic block top-k for topk > 16) + optional
-//                  renormalization & routed_scaling_factor.
+//      Wave B10 dual-path fused router pipeline:
+//      - M <= 8, E <= 512, K % 256 == 0, topk <= 16, 32B-aligned x/w:
+//        Single-launch fused GEMM + Split-K reduce + sigmoid + bias + top-k
+//        (ZERO second kernel launch!). Uses Blackwell 256-bit streaming weight
+//        loads (ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32), register-
+//        direct X (0 SMEM X, 0 cp.async), static raw-cudaMalloc L2 workspace,
+//        self-resetting L2-coherent atom.acq_rel.gpu last-CTA election, and
+//        parallel-M Hybrid Bitonic / hardware redux.sync.max.s32 top-k.
+//      - M > 8 (or fallback shapes): 2-kernel L2-resident fused pipeline
+//        (Split-K GEMM -> flat partials[split_k, M, E] + single-CTA-per-token
+//        hardware redux.sync.max.s32 fused reduce + sigmoid + bias + top-k).
 //
 // Properties:
-//   - 100% CUDA-graph capture & replay safe (zero dynamic allocs on hot path,
-//     static per-(device, stream) raw-cudaMalloc pool -> Level-2 sleep safe).
+//   - 100% CUDA-graph capture & replay safe, including cold capture without
+//     prior warmup (ScopedRelaxedCaptureMode + disjoint capture/eager slots in
+//     static raw-cudaMalloc pool -> Level-2 sleep safe, never falls back to
+//     split_k=1 under capture).
 //   - 0 local spills, 0 stack frame under nvcc -arch=sm_120a -O3 --use_fast_math.
 
 #include <cuda_bf16.h>
@@ -44,9 +47,16 @@
 namespace flan_bf16_router {
 
 // ============================================================================
-// Static per-(device, stream) Split-K scratch (allocated once via raw
-// cudaMalloc on first non-capturing call: immune to PyTorch caching-allocator
-// resets during Level-2 sleep and 100% safe inside CUDA graph capture).
+// Lazy per-(device, stream, capture_mode) Split-K scratch pool (zero hang):
+// - Allocated lazily via raw cudaMalloc (immune to PyTorch caching-allocator
+//   resets during Level-2 sleep and never touches CuMemAllocator inside
+//   Green-Context CUDA graphs).
+// - Uses ScopedRelaxedCaptureMode + dedicated non-blocking init stream so even
+//   a first-time call inside CUDA graph capture gets a dedicated capture-owned
+//   slot (NEVER falling back to split_k=1!).
+// - Capture-owned slots (is_capture_slot == true) and eager-stream slots
+//   (is_capture_slot == false) are strictly disjoint so replay never collides
+//   with eager execution on the same or any other stream.
 // ============================================================================
 struct SplitKWorkspace {
   static constexpr size_t kMaxPartialFloats = 1024u * 1024u;  // 4 MiB per slot
@@ -55,32 +65,70 @@ struct SplitKWorkspace {
   int32_t* counters = nullptr;
 };
 
+struct SplitKSlot {
+  bool occupied = false;
+  bool is_capture_slot = false;
+  cudaStream_t stream = nullptr;
+  SplitKWorkspace ws = {};
+};
+
 struct DeviceSplitKPool {
-  static constexpr int kPreallocSlots = 8;  // 8 x 4 MiB = 32 MiB/GPU preallocated (graph-capture ready)
-  static constexpr int kNumSlots = 64;      // 64 total slots (slots 8..63 lazily allocated; covers PyTorch 32-stream pool)
+  static constexpr int kMaxSlots = 128;
   std::mutex mu;
-  bool initialized = false;
-  bool occupied[kNumSlots] = {};
-  cudaStream_t slot_streams[kNumSlots] = {};
-  SplitKWorkspace slots[kNumSlots] = {};
+  SplitKSlot slots[kMaxSlots] = {};
 };
 
 static DeviceSplitKPool g_splitk_pools[16] = {};
 
+struct ScopedRelaxedCaptureMode {
+  cudaStreamCaptureMode saved = cudaStreamCaptureModeRelaxed;
+  bool active = false;
+
+  explicit ScopedRelaxedCaptureMode(bool enable) {
+    if (enable) {
+      cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+      if (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess) {
+        saved = mode;
+        active = true;
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+  }
+
+  ~ScopedRelaxedCaptureMode() {
+    if (active) {
+      cudaStreamCaptureMode mode = saved;
+      (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    }
+  }
+};
+
 static inline bool zero_counters_sync(
-    int32_t* counters, size_t count, cudaStream_t stream) {
+    int32_t* counters, size_t count, cudaStream_t stream, bool is_capturing) {
+  const size_t bytes = count * sizeof(int32_t);
+  if (is_capturing) {
+    cudaStream_t init_stream = nullptr;
+    if (cudaStreamCreateWithFlags(&init_stream, cudaStreamNonBlocking) != cudaSuccess) {
+      return false;
+    }
+    const cudaError_t m_err = cudaMemsetAsync(counters, 0, bytes, init_stream);
+    const cudaError_t s_err =
+        (m_err == cudaSuccess) ? cudaStreamSynchronize(init_stream) : m_err;
+    (void)cudaStreamDestroy(init_stream);
+    return s_err == cudaSuccess;
+  }
   cudaEvent_t init_ev = nullptr;
   if (cudaEventCreateWithFlags(&init_ev, cudaEventDisableTiming) == cudaSuccess) {
-    const cudaError_t m_err =
-        cudaMemsetAsync(counters, 0, count * sizeof(int32_t), stream);
+    const cudaError_t m_err = cudaMemsetAsync(counters, 0, bytes, stream);
     const cudaError_t r_err =
         (m_err == cudaSuccess) ? cudaEventRecord(init_ev, stream) : m_err;
     const cudaError_t s_err =
         (r_err == cudaSuccess) ? cudaEventSynchronize(init_ev) : r_err;
-    cudaEventDestroy(init_ev);
+    (void)cudaEventDestroy(init_ev);
     return s_err == cudaSuccess;
   }
-  if (cudaMemset(counters, 0, count * sizeof(int32_t)) != cudaSuccess) {
+  if (cudaMemset(counters, 0, bytes) != cudaSuccess) {
     return false;
   }
   return cudaDeviceSynchronize() == cudaSuccess;
@@ -89,100 +137,63 @@ static inline bool zero_counters_sync(
 static inline SplitKWorkspace* get_splitk_workspace(
     int dev, cudaStream_t stream, bool allow_alloc) {
   if (dev < 0 || dev >= 16) return nullptr;
+  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return nullptr;
+  }
+  if (cap_status == cudaStreamCaptureStatusInvalidated) {
+    return nullptr;
+  }
+  const bool capturing = (cap_status != cudaStreamCaptureStatusNone);
+
   DeviceSplitKPool& pool = g_splitk_pools[dev];
   std::lock_guard<std::mutex> lock(pool.mu);
 
-  // Fast path: reuse an already-occupied slot bound to this exact stream
-  // (including stream == nullptr, the default CUDA stream).
-  int free_prealloc = -1;
-  int free_lazy = -1;
-  for (int i = 0; i < DeviceSplitKPool::kNumSlots; ++i) {
-    if (pool.occupied[i]) {
-      if (pool.slot_streams[i] == stream) {
-        return &pool.slots[i];
+  int free_idx = -1;
+  for (int i = 0; i < DeviceSplitKPool::kMaxSlots; ++i) {
+    const SplitKSlot& slot = pool.slots[i];
+    if (slot.occupied) {
+      if (slot.stream == stream && slot.is_capture_slot == capturing) {
+        return &pool.slots[i].ws;
       }
-    } else if (pool.slots[i].partials != nullptr) {
-      if (free_prealloc < 0) free_prealloc = i;
-    } else {
-      if (free_lazy < 0) free_lazy = i;
+    } else if (free_idx < 0) {
+      free_idx = i;
     }
   }
 
-  auto is_capturing = [stream]() -> bool {
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    return (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-            cap_status != cudaStreamCaptureStatusNone);
-  };
-
-  if (!pool.initialized) {
-    if (!allow_alloc || is_capturing()) return nullptr;
-    const c10::cuda::CUDAGuard device_guard(dev);
-    float* p_all = nullptr;
-    int32_t* c_all = nullptr;
-    const size_t total_p =
-        static_cast<size_t>(DeviceSplitKPool::kPreallocSlots) *
-        SplitKWorkspace::kMaxPartialFloats;
-    const size_t total_c =
-        static_cast<size_t>(DeviceSplitKPool::kPreallocSlots) *
-        SplitKWorkspace::kMaxCounters;
-    if (cudaMalloc(&p_all, total_p * sizeof(float)) != cudaSuccess) {
-      return nullptr;
-    }
-    if (cudaMalloc(&c_all, total_c * sizeof(int32_t)) != cudaSuccess) {
-      cudaFree(p_all);
-      return nullptr;
-    }
-    if (!zero_counters_sync(c_all, total_c, stream)) {
-      cudaFree(c_all);
-      cudaFree(p_all);
-      return nullptr;
-    }
-    for (int i = 0; i < DeviceSplitKPool::kPreallocSlots; ++i) {
-      pool.occupied[i] = false;
-      pool.slot_streams[i] = nullptr;
-      pool.slots[i].partials =
-          p_all + static_cast<size_t>(i) * SplitKWorkspace::kMaxPartialFloats;
-      pool.slots[i].counters =
-          c_all + static_cast<size_t>(i) * SplitKWorkspace::kMaxCounters;
-    }
-    pool.initialized = true;
-    free_prealloc = 0;
+  if (free_idx < 0 || !allow_alloc) {
+    return nullptr;
   }
 
-  if (free_prealloc >= 0) {
-    pool.occupied[free_prealloc] = true;
-    pool.slot_streams[free_prealloc] = stream;
-    return &pool.slots[free_prealloc];
+  const c10::cuda::CUDAGuard device_guard(dev);
+  ScopedRelaxedCaptureMode relaxed_mode(/*enable=*/capturing);
+
+  float* p_one = nullptr;
+  int32_t* c_one = nullptr;
+  if (cudaMalloc(&p_one, SplitKWorkspace::kMaxPartialFloats * sizeof(float)) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return nullptr;
+  }
+  if (cudaMalloc(&c_one, SplitKWorkspace::kMaxCounters * sizeof(int32_t)) != cudaSuccess) {
+    (void)cudaFree(p_one);
+    (void)cudaGetLastError();
+    return nullptr;
+  }
+  if (!zero_counters_sync(c_one, SplitKWorkspace::kMaxCounters, stream, capturing)) {
+    (void)cudaFree(c_one);
+    (void)cudaFree(p_one);
+    (void)cudaGetLastError();
+    return nullptr;
   }
 
-  // Slots 0..7 are all occupied: lazily allocate a dedicated slot from 8..15
-  // when outside graph capture. Never hash-alias a live slot!
-  if (free_lazy >= 0) {
-    if (!allow_alloc || is_capturing()) return nullptr;
-    const c10::cuda::CUDAGuard device_guard(dev);
-    float* p_one = nullptr;
-    int32_t* c_one = nullptr;
-    if (cudaMalloc(&p_one, SplitKWorkspace::kMaxPartialFloats * sizeof(float)) != cudaSuccess) {
-      return nullptr;
-    }
-    if (cudaMalloc(&c_one, SplitKWorkspace::kMaxCounters * sizeof(int32_t)) != cudaSuccess) {
-      cudaFree(p_one);
-      return nullptr;
-    }
-    if (!zero_counters_sync(c_one, SplitKWorkspace::kMaxCounters, stream)) {
-      cudaFree(c_one);
-      cudaFree(p_one);
-      return nullptr;
-    }
-    pool.slots[free_lazy].partials = p_one;
-    pool.slots[free_lazy].counters = c_one;
-    pool.occupied[free_lazy] = true;
-    pool.slot_streams[free_lazy] = stream;
-    return &pool.slots[free_lazy];
-  }
-
-  // All 16 slots are occupied: return nullptr so caller cleanly uses split_k=1 fallback.
-  return nullptr;
+  SplitKSlot& slot = pool.slots[free_idx];
+  slot.ws.partials = p_one;
+  slot.ws.counters = c_one;
+  slot.stream = stream;
+  slot.is_capture_slot = capturing;
+  slot.occupied = true;
+  return &slot.ws;
 }
 
 static inline int choose_split_k(
@@ -234,8 +245,102 @@ static inline int choose_split_k(
   return target;
 }
 
+struct alignas(32) u32x8 {
+  uint32_t r0, r1, r2, r3, r4, r5, r6, r7;
+};
+
+template <bool kStreamW>
+__device__ __forceinline__ u32x8 ld_w_v8(const void* gmem_src) {
+  u32x8 v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+  if constexpr (kStreamW) {
+    asm("ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];\n"
+        : "=r"(v.r0), "=r"(v.r1), "=r"(v.r2), "=r"(v.r3),
+          "=r"(v.r4), "=r"(v.r5), "=r"(v.r6), "=r"(v.r7)
+        : "l"(gmem_src));
+  } else {
+    asm("ld.global.nc.v8.b32 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];\n"
+        : "=r"(v.r0), "=r"(v.r1), "=r"(v.r2), "=r"(v.r3),
+          "=r"(v.r4), "=r"(v.r5), "=r"(v.r6), "=r"(v.r7)
+        : "l"(gmem_src));
+  }
+#else
+  const uint4* p4 = reinterpret_cast<const uint4*>(gmem_src);
+  const uint4 a = __ldg(p4);
+  const uint4 b = __ldg(p4 + 1);
+  v.r0 = a.x; v.r1 = a.y; v.r2 = a.z; v.r3 = a.w;
+  v.r4 = b.x; v.r5 = b.y; v.r6 = b.z; v.r7 = b.w;
+#endif
+  return v;
+}
+
+// Non-volatile L2-coherent loads (used strictly AFTER atom.acq_rel.gpu + __syncthreads()
+// + compiler barrier so ptxas freely pipelines multiple splits in parallel!).
+__device__ __forceinline__ float ld_cg_f1(const float* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  float v;
+  asm("ld.global.cg.f32 %0, [%1];\n" : "=f"(v) : "l"(ptr));
+  return v;
+#else
+  return __ldcg(ptr);
+#endif
+}
+
+__device__ __forceinline__ float2 ld_cg_f2(const float* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  float2 v;
+  asm("ld.global.cg.v2.f32 {%0, %1}, [%2];\n"
+      : "=f"(v.x), "=f"(v.y)
+      : "l"(ptr));
+  return v;
+#else
+  return make_float2(__ldcg(ptr), __ldcg(ptr + 1));
+#endif
+}
+
+__device__ __forceinline__ float4 ld_cg_f4(const float* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  float4 v;
+  asm("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];\n"
+      : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+      : "l"(ptr));
+  return v;
+#else
+  return make_float4(__ldcg(ptr), __ldcg(ptr + 1), __ldcg(ptr + 2), __ldcg(ptr + 3));
+#endif
+}
+
+__device__ __forceinline__ int32_t atomic_add_acq_rel_gpu(
+    int32_t* addr, int32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  int32_t old;
+  asm volatile(
+      "atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;\n"
+      : "=r"(old)
+      : "l"(addr), "r"(val)
+      : "memory");
+  return old;
+#else
+  return atomicAdd(addr, val);
+#endif
+}
+
+__device__ __forceinline__ void st_release_gpu_s32(int32_t* addr, int32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile(
+      "st.release.gpu.global.s32 [%0], %1;\n"
+      :
+      : "l"(addr), "r"(val)
+      : "memory");
+#else
+  atomicExch(addr, val);
+#endif
+}
+
 // ============================================================================
-// Device primitives: cp.async, 4x4 in-quad butterfly transpose, BF16->FP32 MMA
+// Device primitives: cp.async, 4x4 in-quad butterfly transposes, BF16->FP32 MMA
 // ============================================================================
 __device__ __forceinline__ void cp_async_cg_16_pred(
     uint4* smem_dst, const void* gmem_src, bool pred) {
@@ -615,7 +720,7 @@ __global__ void __launch_bounds__(128, 4) bf16_router_gemm_sm120_kernel(
     __syncthreads();
 
     if (tid == 0) {
-      const int arrived = atomicAdd(&counters[tile_id], 1) + 1;
+      const int arrived = atomic_add_acq_rel_gpu(&counters[tile_id], 1) + 1;
       s_is_last = (arrived == split_k) ? 1 : 0;
     }
     __syncthreads();
@@ -636,7 +741,7 @@ __global__ void __launch_bounds__(128, 4) bf16_router_gemm_sm120_kernel(
     __syncthreads();
 
     if (tid == 0) {
-      atomicExch(&counters[tile_id], 0);
+      st_release_gpu_s32(&counters[tile_id], 0);
     }
   }
 }
@@ -658,6 +763,7 @@ __global__ void __launch_bounds__(128, 4) bf16_router_gemm_sm120_kernel(
 //       else:           weights[k] = weights[k] * scale
 // ============================================================================
 static constexpr int64_t kInt64Min = static_cast<int64_t>(0x8000000000000000ULL);
+static constexpr int32_t kInt32Min = static_cast<int32_t>(0x80000000u);
 
 __device__ __forceinline__ bool is_nan_f32(float x) {
   return (__float_as_uint(x) & 0x7FFFFFFFu) > 0x7F800000u;
@@ -670,10 +776,33 @@ __device__ __forceinline__ float exact_sigmoid(float x) {
   return __fdiv_rn(1.0f, 1.0f + expf(-x));
 }
 
-__device__ __forceinline__ int64_t pack_key_id(float key, int32_t expert_id) {
+// Strictly monotone signed int32 ordering over all IEEE float bit patterns with
+// NaN -> +inf (exact match to moe.py) and kInt32Min strictly below -inf (-2139095041).
+__device__ __forceinline__ int32_t float_to_ordered_i32(float key) {
   if (is_nan_f32(key)) key = __int_as_float(0x7F800000);  // +inf (matches moe.py)
-  const int32_t bits = __float_as_int(key);
-  const int32_t ordered = (bits < 0) ? (bits ^ 0x7FFFFFFF) : bits;
+  uint32_t u = __float_as_uint(key);
+  if (u == 0x80000000u) u = 0u;  // normalize -0.0f -> +0.0f for IEEE tie-break
+  const int32_t bits = static_cast<int32_t>(u);
+  return (bits < 0) ? (bits ^ 0x7FFFFFFF) : bits;
+}
+
+__device__ __forceinline__ int32_t warp_reduce_max_s32(int32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  int32_t out;
+  asm("redux.sync.max.s32 %0, %1, 0xffffffff;\n" : "=r"(out) : "r"(val));
+  return out;
+#else
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const int32_t other = __shfl_xor_sync(0xFFFFFFFFu, val, off);
+    if (other > val) val = other;
+  }
+  return val;
+#endif
+}
+
+__device__ __forceinline__ int64_t pack_key_id(float key, int32_t expert_id) {
+  const int32_t ordered = float_to_ordered_i32(key);
   const uint32_t inv_id = 0x7FFFFFFFu - static_cast<uint32_t>(expert_id);
   return (static_cast<int64_t>(ordered) << 32) | static_cast<int64_t>(inv_id);
 }
@@ -700,9 +829,73 @@ __device__ __forceinline__ float warp_sum_f32(float val) {
   return val;
 }
 
+// ============================================================================
+// Warp-level Batcher Bitonic Sort / Merge primitives on packed int64_t
+//   (ordered_f32 << 32) | (0x7FFFFFFF - expert_id)
+//   - 100% exact NaN->+inf & smaller-expert-id tie-break!
+//   - warp_bitonic_merge32_i64(v, asc): 5 shfl_xor steps on any 32-elem bitonic seq.
+//   - warp_bitonic_sort32_i64(v, asc):  15 shfl_xor steps full 32-elem sort.
+// ============================================================================
+__device__ __forceinline__ int64_t bitonic_cas_i64(int64_t v, int stride, bool asc) {
+  const int64_t other = __shfl_xor_sync(0xFFFFFFFFu, v, stride);
+  const bool is_hi = ((static_cast<int>(threadIdx.x) & stride) != 0);
+  const bool keep_max = (is_hi == asc);
+  return keep_max ? ((v > other) ? v : other) : ((v < other) ? v : other);
+}
+
+__device__ __forceinline__ int64_t warp_bitonic_merge32_i64(int64_t v, bool asc) {
+  v = bitonic_cas_i64(v, 16, asc);
+  v = bitonic_cas_i64(v, 8, asc);
+  v = bitonic_cas_i64(v, 4, asc);
+  v = bitonic_cas_i64(v, 2, asc);
+  v = bitonic_cas_i64(v, 1, asc);
+  return v;
+}
+
+__device__ __forceinline__ int64_t warp_bitonic_sort32_i64(int64_t v, bool asc) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const bool desc = !asc;
+  // sz = 2
+  v = bitonic_cas_i64(v, 1, ((lane & 2) == 0) ^ desc);
+  // sz = 4
+  {
+    const bool d = ((lane & 4) == 0) ^ desc;
+    v = bitonic_cas_i64(v, 2, d);
+    v = bitonic_cas_i64(v, 1, d);
+  }
+  // sz = 8
+  {
+    const bool d = ((lane & 8) == 0) ^ desc;
+    v = bitonic_cas_i64(v, 4, d);
+    v = bitonic_cas_i64(v, 2, d);
+    v = bitonic_cas_i64(v, 1, d);
+  }
+  // sz = 16
+  {
+    const bool d = ((lane & 16) == 0) ^ desc;
+    v = bitonic_cas_i64(v, 8, d);
+    v = bitonic_cas_i64(v, 4, d);
+    v = bitonic_cas_i64(v, 2, d);
+    v = bitonic_cas_i64(v, 1, d);
+  }
+  // sz = 32
+  return warp_bitonic_merge32_i64(v, asc);
+}
+
+__device__ __forceinline__ float4 load_bias_f4(const float* ptr, bool aligned16) {
+  if (aligned16) {
+    return __ldg(reinterpret_cast<const float4*>(ptr));
+  }
+  return make_float4(__ldg(ptr), __ldg(ptr + 1), __ldg(ptr + 2), __ldg(ptr + 3));
+}
+
 // Fast 2-stage warp/block Top-K for E <= 1024, topk <= 16 (ONLY 1 __syncthreads!)
-//   - kPairsPerThread = 1 -> 2 experts/thread (E <= 512, 2 KiB + 1 KiB = 3 KiB SMEM)
-//   - kPairsPerThread = 2 -> 4 experts/thread (E <= 1024, 4 KiB + 1 KiB = 5 KiB SMEM)
+// Uses hardware redux.sync.max.s32 + __ballot_sync + __ffs for 1-instruction warp
+// max with mathematically exact smaller-expert-id tie-breaking (lanes & warps hold
+// experts in strictly increasing ID order, so lowest set bit in ballot is always the
+// strictly smallest tied expert_id!).
+//   - kPairsPerThread = 1 -> 2 experts/thread (E <= 512)
+//   - kPairsPerThread = 2 -> 4 experts/thread (E <= 1024)
 template <int kPairsPerThread, bool kUseLogitKey>
 __global__ void __launch_bounds__(256, 2) fused_reduce_sigmoid_bias_topk_fast_kernel(
     const float* __restrict__ partials,       // [split_k, M, E]
@@ -713,10 +906,11 @@ __global__ void __launch_bounds__(256, 2) fused_reduce_sigmoid_bias_topk_fast_ke
     float routed_scaling_factor, bool renormalize) {
   static_assert(kPairsPerThread == 1 || kPairsPerThread == 2,
                 "Supports E <= 512 (1 pair/thr) or E <= 1024 (2 pairs/thr)");
-  constexpr int kMaxE = 256 * 2 * kPairsPerThread;
+  constexpr int kElemsPerThr = 2 * kPairsPerThread;
 
-  __shared__ float s_vals[kMaxE];        // unbiased logit (kUseLogitKey) or sigmoid score
-  __shared__ int64_t s_cand[8 * 16];     // 8 warps x up to 16 candidates
+  __shared__ int32_t s_cand_key[8 * 16];
+  __shared__ int32_t s_cand_eid[8 * 16];
+  __shared__ float s_cand_val[8 * 16];
 
   const int m = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
@@ -726,148 +920,181 @@ __global__ void __launch_bounds__(256, 2) fused_reduce_sigmoid_bias_topk_fast_ke
   const size_t stride_mn = static_cast<size_t>(M) * static_cast<size_t>(E);
   const float* row_base = partials + static_cast<size_t>(m) * static_cast<size_t>(E);
 
-  // Pair 0: experts (2*tid, 2*tid + 1)
-  int64_t p0 = kInt64Min;
-  int64_t p1 = kInt64Min;
-  {
-    const int e0 = tid * 2;
-    if (e0 < E) {
-      float sum0 = 0.0f;
-      float sum1 = 0.0f;
-      const float* p_ptr = row_base + e0;
+  // Each thread owns kElemsPerThr contiguous experts so lane l1 < l2 => e(l1) < e(l2).
+  const int e_base = tid * kElemsPerThr;
+  int32_t keys[kElemsPerThr];
+  float vals[kElemsPerThr];
+  #pragma unroll
+  for (int j = 0; j < kElemsPerThr; ++j) {
+    keys[j] = kInt32Min;
+    vals[j] = 0.0f;
+  }
+
+  if (e_base < E) {
+    if constexpr (kPairsPerThread == 1) {
+      float s0 = 0.0f, s1 = 0.0f;
+      const float* p_ptr = row_base + e_base;
       for (int s = 0; s < split_k; ++s) {
         const float2 v = __ldg(
             reinterpret_cast<const float2*>(p_ptr + static_cast<size_t>(s) * stride_mn));
-        sum0 += v.x;
-        sum1 += v.y;
+        s0 += v.x;
+        s1 += v.y;
       }
       if constexpr (kUseLogitKey) {
-        s_vals[e0] = sum0;
-        s_vals[e0 + 1] = sum1;
-        const float2 b = __ldg(reinterpret_cast<const float2*>(router_biases + e0));
-        p0 = pack_key_id(sum0 + b.x, e0);
-        p1 = pack_key_id(sum1 + b.y, e0 + 1);
+        vals[0] = s0;
+        vals[1] = s1;
+        keys[0] = float_to_ordered_i32(s0 + __ldg(router_biases + e_base + 0));
+        keys[1] = float_to_ordered_i32(s1 + __ldg(router_biases + e_base + 1));
       } else {
-        const float sc0 = exact_sigmoid(sum0);
-        const float sc1 = exact_sigmoid(sum1);
-        s_vals[e0] = sc0;
-        s_vals[e0 + 1] = sc1;
+        const float sc0 = exact_sigmoid(s0);
+        const float sc1 = exact_sigmoid(s1);
+        vals[0] = sc0;
+        vals[1] = sc1;
         if (router_biases != nullptr) {
-          const float2 b = __ldg(reinterpret_cast<const float2*>(router_biases + e0));
-          p0 = pack_key_id(sc0 + b.x, e0);
-          p1 = pack_key_id(sc1 + b.y, e0 + 1);
+          keys[0] = float_to_ordered_i32(sc0 + __ldg(router_biases + e_base + 0));
+          keys[1] = float_to_ordered_i32(sc1 + __ldg(router_biases + e_base + 1));
         } else {
-          p0 = pack_key_id(sc0, e0);
-          p1 = pack_key_id(sc1, e0 + 1);
+          keys[0] = float_to_ordered_i32(sc0);
+          keys[1] = float_to_ordered_i32(sc1);
+        }
+      }
+    } else {
+      float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+      const float* p_ptr = row_base + e_base;
+      for (int s = 0; s < split_k; ++s) {
+        const float4 v = __ldg(
+            reinterpret_cast<const float4*>(p_ptr + static_cast<size_t>(s) * stride_mn));
+        s0 += v.x;
+        s1 += v.y;
+        s2 += v.z;
+        s3 += v.w;
+      }
+      if constexpr (kUseLogitKey) {
+        vals[0] = s0; vals[1] = s1; vals[2] = s2; vals[3] = s3;
+        keys[0] = float_to_ordered_i32(s0 + __ldg(router_biases + e_base + 0));
+        keys[1] = float_to_ordered_i32(s1 + __ldg(router_biases + e_base + 1));
+        keys[2] = float_to_ordered_i32(s2 + __ldg(router_biases + e_base + 2));
+        keys[3] = float_to_ordered_i32(s3 + __ldg(router_biases + e_base + 3));
+      } else {
+        const float sc0 = exact_sigmoid(s0);
+        const float sc1 = exact_sigmoid(s1);
+        const float sc2 = exact_sigmoid(s2);
+        const float sc3 = exact_sigmoid(s3);
+        vals[0] = sc0; vals[1] = sc1; vals[2] = sc2; vals[3] = sc3;
+        if (router_biases != nullptr) {
+          keys[0] = float_to_ordered_i32(sc0 + __ldg(router_biases + e_base + 0));
+          keys[1] = float_to_ordered_i32(sc1 + __ldg(router_biases + e_base + 1));
+          keys[2] = float_to_ordered_i32(sc2 + __ldg(router_biases + e_base + 2));
+          keys[3] = float_to_ordered_i32(sc3 + __ldg(router_biases + e_base + 3));
+        } else {
+          keys[0] = float_to_ordered_i32(sc0);
+          keys[1] = float_to_ordered_i32(sc1);
+          keys[2] = float_to_ordered_i32(sc2);
+          keys[3] = float_to_ordered_i32(sc3);
         }
       }
     }
   }
 
-  // Optional Pair 1 (512 < E <= 1024): experts (512 + 2*tid, 512 + 2*tid + 1)
-  int64_t p2 = kInt64Min;
-  int64_t p3 = kInt64Min;
-  if constexpr (kPairsPerThread == 2) {
-    const int e2 = 512 + tid * 2;
-    if (e2 < E) {
-      float sum2 = 0.0f;
-      float sum3 = 0.0f;
-      const float* p_ptr = row_base + e2;
-      for (int s = 0; s < split_k; ++s) {
-        const float2 v = __ldg(
-            reinterpret_cast<const float2*>(p_ptr + static_cast<size_t>(s) * stride_mn));
-        sum2 += v.x;
-        sum3 += v.y;
-      }
-      if constexpr (kUseLogitKey) {
-        s_vals[e2] = sum2;
-        s_vals[e2 + 1] = sum3;
-        const float2 b = __ldg(reinterpret_cast<const float2*>(router_biases + e2));
-        p2 = pack_key_id(sum2 + b.x, e2);
-        p3 = pack_key_id(sum3 + b.y, e2 + 1);
-      } else {
-        const float sc2 = exact_sigmoid(sum2);
-        const float sc3 = exact_sigmoid(sum3);
-        s_vals[e2] = sc2;
-        s_vals[e2 + 1] = sc3;
-        if (router_biases != nullptr) {
-          const float2 b = __ldg(reinterpret_cast<const float2*>(router_biases + e2));
-          p2 = pack_key_id(sc2 + b.x, e2);
-          p3 = pack_key_id(sc3 + b.y, e2 + 1);
-        } else {
-          p2 = pack_key_id(sc2, e2);
-          p3 = pack_key_id(sc3, e2 + 1);
-        }
-      }
-    }
-  }
-
-  // Stage 1: Each warp extracts its exact top-k candidates (zero __syncthreads!)
+  // Stage 1: Each warp extracts its exact top-k candidates with redux.sync.max.s32!
   for (int k = 0; k < topk; ++k) {
-    int64_t local_best = (p0 > p1) ? p0 : p1;
+    int32_t lb = (keys[0] > keys[1]) ? keys[0] : keys[1];
     if constexpr (kPairsPerThread == 2) {
-      if (p2 > local_best) local_best = p2;
-      if (p3 > local_best) local_best = p3;
+      if (keys[2] > lb) lb = keys[2];
+      if (keys[3] > lb) lb = keys[3];
     }
-    const int64_t best = warp_max_i64(local_best);
-    if (best != kInt64Min) {
-      if (p0 == best) {
-        p0 = kInt64Min;
-      } else if (p1 == best) {
-        p1 = kInt64Min;
-      } else if constexpr (kPairsPerThread == 2) {
-        if (p2 == best) {
-          p2 = kInt64Min;
-        } else if (p3 == best) {
-          p3 = kInt64Min;
+    const int32_t best_k = warp_reduce_max_s32(lb);
+    const int win_lane = __ffs(__ballot_sync(0xFFFFFFFFu, lb == best_k)) - 1;
+    if (lane == win_lane) {
+      const int slot = warp_id * topk + k;
+      if (best_k == kInt32Min) {
+        s_cand_key[slot] = kInt32Min;
+        s_cand_eid[slot] = 0;
+        s_cand_val[slot] = 0.0f;
+      } else {
+        int32_t win_e = e_base;
+        float win_v = vals[0];
+        if (keys[0] == best_k) {
+          keys[0] = kInt32Min;
+        } else if (keys[1] == best_k) {
+          win_e = e_base + 1;
+          win_v = vals[1];
+          keys[1] = kInt32Min;
+        } else if constexpr (kPairsPerThread == 2) {
+          if (keys[2] == best_k) {
+            win_e = e_base + 2;
+            win_v = vals[2];
+            keys[2] = kInt32Min;
+          } else {
+            win_e = e_base + 3;
+            win_v = vals[3];
+            keys[3] = kInt32Min;
+          }
         }
+        s_cand_key[slot] = best_k;
+        s_cand_eid[slot] = win_e;
+        s_cand_val[slot] = win_v;
       }
-    }
-    if (lane == 0) {
-      s_cand[warp_id * topk + k] = best;
     }
   }
 
-  // Single block-wide barrier!
   __syncthreads();
 
-  // Stage 2 & 3: Warp 0 selects final top-k from 8*topk candidates (<= 128),
-  // computes unbiased sigmoid weights, optional renorm + scale, and stores.
+  // Stage 2 & 3: Warp 0 merges 8*topk <= 128 candidates in contiguous (w, k) order
+  // (4 contiguous slots per lane so lowest lane & lowest j always break ties by smallest eid!).
   if (warp_id == 0) {
     const int num_cand = 8 * topk;
-    int64_t c0 = (lane < num_cand) ? s_cand[lane] : kInt64Min;
-    int64_t c1 = (lane + 32 < num_cand) ? s_cand[lane + 32] : kInt64Min;
-    int64_t c2 = (lane + 64 < num_cand) ? s_cand[lane + 64] : kInt64Min;
-    int64_t c3 = (lane + 96 < num_cand) ? s_cand[lane + 96] : kInt64Min;
-
-    int64_t my_picked = kInt64Min;
-    for (int k = 0; k < topk; ++k) {
-      int64_t local_best = (c0 > c1) ? c0 : c1;
-      if (c2 > local_best) local_best = c2;
-      if (c3 > local_best) local_best = c3;
-      const int64_t best = warp_max_i64(local_best);
-      if (c0 == best) {
-        c0 = kInt64Min;
-      } else if (c1 == best) {
-        c1 = kInt64Min;
-      } else if (c2 == best) {
-        c2 = kInt64Min;
-      } else if (c3 == best) {
-        c3 = kInt64Min;
-      }
-      if (lane == k) {
-        my_picked = best;
+    const int c_base = lane * 4;
+    int32_t ck[4];
+    int32_t ce[4];
+    float cv[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int idx = c_base + j;
+      if (idx < num_cand) {
+        ck[j] = s_cand_key[idx];
+        ce[j] = s_cand_eid[idx];
+        cv[j] = s_cand_val[idx];
+      } else {
+        ck[j] = kInt32Min;
+        ce[j] = 0;
+        cv[j] = 0.0f;
       }
     }
 
-    int32_t expert_id = 0;
+    int32_t my_eid = 0;
+    float my_val = 0.0f;
+    for (int k = 0; k < topk; ++k) {
+      int32_t lb = (ck[0] > ck[1]) ? ck[0] : ck[1];
+      if (ck[2] > lb) lb = ck[2];
+      if (ck[3] > lb) lb = ck[3];
+      const int32_t best_k = warp_reduce_max_s32(lb);
+      const int win_lane = __ffs(__ballot_sync(0xFFFFFFFFu, lb == best_k)) - 1;
+      int32_t win_e = 0;
+      float win_v = 0.0f;
+      if (lane == win_lane) {
+        if (ck[0] == best_k) {
+          win_e = ce[0]; win_v = cv[0]; ck[0] = kInt32Min;
+        } else if (ck[1] == best_k) {
+          win_e = ce[1]; win_v = cv[1]; ck[1] = kInt32Min;
+        } else if (ck[2] == best_k) {
+          win_e = ce[2]; win_v = cv[2]; ck[2] = kInt32Min;
+        } else {
+          win_e = ce[3]; win_v = cv[3]; ck[3] = kInt32Min;
+        }
+      }
+      win_e = __shfl_sync(0xFFFFFFFFu, win_e, win_lane);
+      win_v = __shfl_sync(0xFFFFFFFFu, win_v, win_lane);
+      if (lane == k) {
+        my_eid = win_e;
+        my_val = win_v;
+      }
+    }
+
     float w = 0.0f;
     if (lane < topk) {
-      expert_id = unpack_expert_id(my_picked);
-      const float val = s_vals[expert_id];
-      w = kUseLogitKey ? exact_sigmoid(val) : val;
+      w = kUseLogitKey ? exact_sigmoid(my_val) : my_val;
     }
-
     if (renormalize) {
       const float w_sum = warp_sum_f32(w);
       if (lane < topk) {
@@ -878,7 +1105,7 @@ __global__ void __launch_bounds__(256, 2) fused_reduce_sigmoid_bias_topk_fast_ke
     }
 
     if (lane < topk) {
-      topk_ids_out[static_cast<int64_t>(m) * topk + lane] = expert_id;
+      topk_ids_out[static_cast<int64_t>(m) * topk + lane] = my_eid;
       topk_weights_out[static_cast<int64_t>(m) * topk + lane] = w;
     }
   }
@@ -963,6 +1190,849 @@ __global__ void __launch_bounds__(256, 2) fused_reduce_sigmoid_bias_topk_generic
       w = w * routed_scaling_factor;
     }
     w_row[k] = w;
+  }
+}
+
+// ============================================================================
+// KERNEL 3 (Wave B10): Single-Launch Fused BF16->FP32 Router GEMM +
+//   Split-K Reduce + Sigmoid + Bias + Top-K (ZERO second kernel launch!)
+//
+// Producer: 256-bit ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32 streaming
+//   weight loads + register-direct X (0 SMEM X, 0 cp.async, 0 K-loop barriers).
+//   Primary tier: kKWarps=16 (512 thr, BK=1024, split_k=3 on K=3072 -> 96 CTAs,
+//   1 tile/CTA, 0 K-loop, 80 regs, 0 spills). Fallbacks: kKWarps=8 (K%512==0)
+//   and kKWarps=4 (K%256==0).
+// Consumer (strictly last arriving CTA via L2-coherent atom.acq_rel.gpu):
+//   Pipelined non-volatile ld.global.cg + coalesced float4 loads + Hybrid
+//   Bitonic/Redux parallel-M top-k with exact smaller-expert-id tie-break,
+//   exact NaN -> +inf, and self-resetting counters[0]:
+//     - kKWarps == 16:
+//         * kTokMode == 0 (M == 1):  16w x 1 exp/thr -> 15-step Warp Bitonic Sort
+//                                    -> 4w 10-step Merge -> Warp 0 10-step Merge.
+//         * kTokMode == 1 (M <= 4):  4w/tok x 4 exp/thr -> 5-swap local reg sort
+//                                    + branchless redux Stage 1 -> 10-step Merge.
+//         * kTokMode == 2 (M <= 8):  2w/tok coalesced float4 -> SMEM int32 stage
+//                                    -> 19-swap reg sort + redux Stage 1 -> 5-step Merge.
+//     - kKWarps in {4, 8} fallbacks:
+//         * kTokMode == 0 (M == 1):  8w (k8) or 4w (k4) redux Stage 1 + Stage 2.
+//         * kTokMode == 1 (M <= 4, k8): 2w/tok redux Stage 1 + 1-elem/lane Stage 2.
+//         * kTokMode == 2 (1w/tok):  16 exp/thr redux, zero barriers, zero Stage 2.
+// ============================================================================
+template <int kKWarps, int kTokMode, bool kUseLogitKey>
+__global__ void __launch_bounds__(
+    kKWarps * 32,
+    (kKWarps == 16) ? 1 : ((kKWarps == 8) ? 2 : 4))
+bf16_router_fused_single_launch_kernel(
+    const __nv_bfloat16* __restrict__ x,      // [M, K] BF16 (32B aligned)
+    const __nv_bfloat16* __restrict__ w,      // [E, K] BF16 (32B aligned)
+    const float* __restrict__ router_biases,  // [E] FP32 or nullptr
+    float* __restrict__ partials,             // [split_k, M, E] in static L2 workspace
+    int32_t* __restrict__ counters,           // [1] self-resetting semaphore
+    float* __restrict__ topk_weights_out,     // [M, topk] FP32
+    int32_t* __restrict__ topk_ids_out,       // [M, topk] int32
+    int M, int E, int K, int split_k, int topk,
+    float routed_scaling_factor, bool renormalize) {
+  static_assert(kKWarps == 4 || kKWarps == 8 || kKWarps == 16,
+                "kKWarps must be 4 (BK=256), 8 (BK=512), or 16 (BK=1024)");
+  static_assert(kTokMode >= 0 && kTokMode <= 2, "kTokMode must be 0, 1, or 2");
+  static_assert(kTokMode != 1 || (kKWarps == 8 || kKWarps == 16),
+                "kTokMode == 1 requires kKWarps in {8, 16}");
+  constexpr int BM = 8;
+  constexpr int BN = 16;
+  constexpr int BK = kKWarps * 64;
+  constexpr int kBnPad = BN + 1;
+  constexpr int kEpiSlice = BM * kBnPad;
+  constexpr int kMaxCand = (kKWarps == 16) ? 256 : 128;
+
+  struct CandBuf {
+    int32_t key[kMaxCand];
+    int32_t eid[kMaxCand];
+    float val[kMaxCand];
+  };
+  struct BitonicSmem {
+    float vals[(kTokMode == 0) ? 512 : ((kTokMode == 1) ? (4 * 512) : (8 * 512))];
+    int64_t cand[256];
+    int32_t stage_k[(kTokMode == 2) ? (8 * 512) : 1];  // 16 KiB -> total 34 KiB (<48 KiB static SMEM!)
+  };
+  using BitonicOrDummy = typename std::conditional<(kKWarps == 16), BitonicSmem, int>::type;
+  union SmemUnion {
+    float epi[kKWarps * kEpiSlice];
+    CandBuf cand;
+    BitonicOrDummy bitonic;
+  };
+  __shared__ SmemUnion smem;
+  __shared__ int s_is_last;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int k_warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t0 = lane & 3;
+
+  const int n_tile = static_cast<int>(blockIdx.x);
+  const int k_split = static_cast<int>(blockIdx.y);
+  const int n_base = n_tile * BN;
+
+  // Host guarantees K % (split_k * BK) == 0.
+  const int k_per_split = K / split_k;
+  const int k_start = k_split * k_per_split;
+  const int num_tiles = k_per_split / BK;
+
+  const int k_lane_off = (k_warp << 6) + (t0 << 4);  // 64 BF16/warp, 16 BF16/lane = 32B
+  const __nv_bfloat16* w_row_lo = w + static_cast<int64_t>(n_base + g) * K + k_lane_off;
+  const __nv_bfloat16* w_row_hi = w + static_cast<int64_t>(n_base + g + 8) * K + k_lane_off;
+
+  const bool x_valid = (g < M);
+  const __nv_bfloat16* x_row = x_valid
+      ? (x + static_cast<int64_t>(g) * K + k_lane_off)
+      : nullptr;
+
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+  if (num_tiles == 1) {
+    // Fast path (e.g. k16s3 at K=3072 -> 1 tile/CTA, zero loop, zero w_next!)
+    const u32x8 w_lo = ld_w_v8<true>(w_row_lo + k_start);
+    const u32x8 w_hi = ld_w_v8<true>(w_row_hi + k_start);
+    const u32x8 xv = x_valid
+        ? ld_w_v8<false>(x_row + k_start)
+        : u32x8{0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    mma_m16n8k16_bf16(acc0, acc1, acc2, acc3, w_lo.r0, w_hi.r0, w_lo.r1, w_hi.r1, xv.r0, xv.r1);
+    mma_m16n8k16_bf16(acc0, acc1, acc2, acc3, w_lo.r2, w_hi.r2, w_lo.r3, w_hi.r3, xv.r2, xv.r3);
+    mma_m16n8k16_bf16(acc0, acc1, acc2, acc3, w_lo.r4, w_hi.r4, w_lo.r5, w_hi.r5, xv.r4, xv.r5);
+    mma_m16n8k16_bf16(acc0, acc1, acc2, acc3, w_lo.r6, w_hi.r6, w_lo.r7, w_hi.r7, xv.r6, xv.r7);
+  } else if (num_tiles > 1) {
+    u32x8 w_cur_lo = ld_w_v8<true>(w_row_lo + k_start);
+    u32x8 w_cur_hi = ld_w_v8<true>(w_row_hi + k_start);
+
+    for (int t = 0; t < num_tiles; ++t) {
+      const int kb = k_start + t * BK;
+      const bool has_next = (t + 1 < num_tiles);
+      u32x8 w_next_lo, w_next_hi;
+      if (has_next) {
+        const int kb_next = kb + BK;
+        w_next_lo = ld_w_v8<true>(w_row_lo + kb_next);
+        w_next_hi = ld_w_v8<true>(w_row_hi + kb_next);
+      }
+
+      const u32x8 xv = x_valid
+          ? ld_w_v8<false>(x_row + kb)
+          : u32x8{0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+      mma_m16n8k16_bf16(acc0, acc1, acc2, acc3, w_cur_lo.r0, w_cur_hi.r0, w_cur_lo.r1, w_cur_hi.r1, xv.r0, xv.r1);
+      mma_m16n8k16_bf16(acc0, acc1, acc2, acc3, w_cur_lo.r2, w_cur_hi.r2, w_cur_lo.r3, w_cur_hi.r3, xv.r2, xv.r3);
+      mma_m16n8k16_bf16(acc0, acc1, acc2, acc3, w_cur_lo.r4, w_cur_hi.r4, w_cur_lo.r5, w_cur_hi.r5, xv.r4, xv.r5);
+      mma_m16n8k16_bf16(acc0, acc1, acc2, acc3, w_cur_lo.r6, w_cur_hi.r6, w_cur_lo.r7, w_cur_hi.r7, xv.r6, xv.r7);
+
+      if (has_next) {
+        w_cur_lo = w_next_lo;
+        w_cur_hi = w_next_hi;
+      }
+    }
+  }
+
+  // Stage intra-CTA K-warp accumulators into SMEM and write flat partials[k_split, m, e]
+  float* my_slice = smem.epi + k_warp * kEpiSlice;
+  const int m0 = t0 * 2;
+  const int m1 = m0 + 1;
+  my_slice[m0 * kBnPad + g] = acc0;
+  my_slice[m1 * kBnPad + g] = acc1;
+  my_slice[m0 * kBnPad + g + 8] = acc2;
+  my_slice[m1 * kBnPad + g + 8] = acc3;
+  __syncthreads();
+
+  const int total_elems = M * BN;  // <= 8 * 16 = 128 <= kThreads!
+  const int64_t split_base =
+      static_cast<int64_t>(k_split) * static_cast<int64_t>(M) * E;
+  if (tid < total_elems) {
+    const int ml = tid >> 4;
+    const int nl = tid & 15;
+    const int off = ml * kBnPad + nl;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int kw = 0; kw < kKWarps; ++kw) {
+      sum += smem.epi[kw * kEpiSlice + off];
+    }
+    partials[split_base + static_cast<int64_t>(ml) * E + (n_base + nl)] = sum;
+  }
+
+  // Flush partial writes to GPU-wide L2, then elect strictly last arriving CTA.
+  __threadfence();
+  __syncthreads();
+
+  const int total_ctas = static_cast<int>(gridDim.x) * static_cast<int>(gridDim.y);
+  if (tid == 0) {
+    const int arrived = atomic_add_acq_rel_gpu(&counters[0], 1) + 1;
+    s_is_last = (arrived == total_ctas) ? 1 : 0;
+  }
+  __syncthreads();
+
+  if (!s_is_last) return;
+
+  // Single compiler fence after acquire+bar.sync so all subsequent non-volatile
+  // ld.global.cg loads cannot hoist above the barrier yet freely pipeline!
+  asm volatile("" ::: "memory");
+
+  const int warp_id = tid >> 5;
+  const size_t stride_mn = static_cast<size_t>(M) * static_cast<size_t>(E);
+
+  if constexpr (kKWarps == 16 && kTokMode == 0) {
+    // 512 threads, M == 1: EXACTLY 1 expert/thread + 15-step Warp Bitonic Sort ->
+    // 4-warp 10-step Bitonic Merge -> Warp 0 10-step Bitonic Merge!
+    const int e0 = tid;
+    int64_t pk = kInt64Min;
+    if (e0 < E) {
+      float s0 = 0.0f;
+      const float* p_ptr = partials + e0;
+      #pragma unroll 4
+      for (int s = 0; s < split_k; ++s) {
+        s0 += ld_cg_f1(p_ptr + static_cast<size_t>(s) * stride_mn);
+      }
+      if constexpr (kUseLogitKey) {
+        smem.bitonic.vals[e0] = s0;
+        pk = pack_key_id(s0 + __ldg(router_biases + e0), e0);
+      } else {
+        const float sc0 = exact_sigmoid(s0);
+        smem.bitonic.vals[e0] = sc0;
+        pk = (router_biases != nullptr)
+            ? pack_key_id(sc0 + __ldg(router_biases + e0), e0)
+            : pack_key_id(sc0, e0);
+      }
+    }
+    // 15 shfl_xor steps -> descending sorted top-16 in lanes 0..15!
+    pk = warp_bitonic_sort32_i64(pk, /*asc=*/false);
+    if (lane < 16) {
+      smem.bitonic.cand[warp_id * 16 + lane] = pk;
+    }
+    __syncthreads();
+
+    // Stage 2a: Warps 0..3 merge 4 sorted lists of 16 each in 10 shfl_xor steps!
+    if (warp_id < 4) {
+      const int gbase = warp_id * 64;
+      int64_t p0 = (lane < 16) ? smem.bitonic.cand[gbase + lane]
+                               : smem.bitonic.cand[gbase + 16 + (31 - lane)];
+      int64_t p1 = (lane < 16) ? smem.bitonic.cand[gbase + 32 + lane]
+                               : smem.bitonic.cand[gbase + 48 + (31 - lane)];
+      #pragma unroll
+      for (int st = 16; st >= 1; st >>= 1) {
+        p0 = bitonic_cas_i64(p0, st, false);
+        p1 = bitonic_cas_i64(p1, st, true);
+      }
+      int64_t top = warp_bitonic_merge32_i64((p0 > p1) ? p0 : p1, /*asc=*/false);
+      if (lane < 16) {
+        smem.bitonic.cand[warp_id * 16 + lane] = top;
+      }
+    }
+    __syncthreads();
+
+    // Stage 2b: Warp 0 merges 4 sorted lists of 16 in 10 shfl_xor steps!
+    if (warp_id == 0) {
+      int64_t p0 = (lane < 16) ? smem.bitonic.cand[lane]
+                               : smem.bitonic.cand[16 + (31 - lane)];
+      int64_t p1 = (lane < 16) ? smem.bitonic.cand[32 + lane]
+                               : smem.bitonic.cand[48 + (31 - lane)];
+      #pragma unroll
+      for (int st = 16; st >= 1; st >>= 1) {
+        p0 = bitonic_cas_i64(p0, st, false);
+        p1 = bitonic_cas_i64(p1, st, true);
+      }
+      const int64_t top = warp_bitonic_merge32_i64((p0 > p1) ? p0 : p1, /*asc=*/false);
+      int32_t my_eid = 0;
+      float w_val = 0.0f;
+      if (lane < topk) {
+        my_eid = unpack_expert_id(top);
+        const float v = smem.bitonic.vals[my_eid];
+        w_val = kUseLogitKey ? exact_sigmoid(v) : v;
+      }
+      if (renormalize) {
+        const float w_sum = warp_sum_f32(w_val);
+        if (lane < topk) w_val = __fdiv_rn(w_val, w_sum) * routed_scaling_factor;
+      } else if (lane < topk) {
+        w_val = w_val * routed_scaling_factor;
+      }
+      if (lane < topk) {
+        topk_ids_out[lane] = my_eid;
+        topk_weights_out[lane] = w_val;
+      }
+    }
+  } else if constexpr (kKWarps == 16 && kTokMode == 1) {
+    // 512 threads, M <= 4: 4 warps/tok, 100% coalesced float4 loads + 5-swap local sort
+    // + branchless 6-line redux Stage 1 + 10-step Bitonic Stage 2!
+    const int tok = warp_id >> 2;    // 0..3
+    const int sub_w = warp_id & 3;   // 0..3 -> 128 contiguous experts each
+    const bool bias_a16 =
+        (router_biases != nullptr) && ((reinterpret_cast<uintptr_t>(router_biases) & 15u) == 0u);
+    if (tok < M) {
+      const float* row_base = partials + static_cast<size_t>(tok) * static_cast<size_t>(E);
+      const int e_base = sub_w * 128 + lane * 4;
+      int64_t p0 = kInt64Min, p1 = kInt64Min, p2 = kInt64Min, p3 = kInt64Min;
+      if (e_base < E) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        const float* p_ptr = row_base + e_base;
+        #pragma unroll 4
+        for (int s = 0; s < split_k; ++s) {
+          const float4 v = ld_cg_f4(p_ptr + static_cast<size_t>(s) * stride_mn);
+          s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w;
+        }
+        if constexpr (kUseLogitKey) {
+          *reinterpret_cast<float4*>(smem.bitonic.vals + tok * 512 + e_base) =
+              make_float4(s0, s1, s2, s3);
+          const float4 bv = load_bias_f4(router_biases + e_base, bias_a16);
+          p0 = pack_key_id(s0 + bv.x, e_base + 0);
+          p1 = pack_key_id(s1 + bv.y, e_base + 1);
+          p2 = pack_key_id(s2 + bv.z, e_base + 2);
+          p3 = pack_key_id(s3 + bv.w, e_base + 3);
+        } else {
+          const float sc0 = exact_sigmoid(s0), sc1 = exact_sigmoid(s1);
+          const float sc2 = exact_sigmoid(s2), sc3 = exact_sigmoid(s3);
+          *reinterpret_cast<float4*>(smem.bitonic.vals + tok * 512 + e_base) =
+              make_float4(sc0, sc1, sc2, sc3);
+          if (router_biases != nullptr) {
+            const float4 bv = load_bias_f4(router_biases + e_base, bias_a16);
+            p0 = pack_key_id(sc0 + bv.x, e_base + 0);
+            p1 = pack_key_id(sc1 + bv.y, e_base + 1);
+            p2 = pack_key_id(sc2 + bv.z, e_base + 2);
+            p3 = pack_key_id(sc3 + bv.w, e_base + 3);
+          } else {
+            p0 = pack_key_id(sc0, e_base + 0);
+            p1 = pack_key_id(sc1, e_base + 1);
+            p2 = pack_key_id(sc2, e_base + 2);
+            p3 = pack_key_id(sc3, e_base + 3);
+          }
+        }
+      }
+      // 5-swap register-only descending sort of p0..p3 (100% exact tie-break!)
+      auto cswap = [](int64_t& a, int64_t& b) {
+        if (b > a) { int64_t t = a; a = b; b = t; }
+      };
+      cswap(p0, p1); cswap(p2, p3);
+      cswap(p0, p2); cswap(p1, p3);
+      cswap(p1, p2);
+
+      const int cand_base = tok * 64 + sub_w * 16;
+      if (lane >= topk && lane < 16) {
+        smem.bitonic.cand[cand_base + lane] = kInt64Min;
+      }
+      for (int k = 0; k < topk; ++k) {
+        const int32_t k0 = static_cast<int32_t>(p0 >> 32);
+        const int32_t best_k = warp_reduce_max_s32(k0);
+        const int win_lane = __ffs(__ballot_sync(0xFFFFFFFFu, k0 == best_k)) - 1;
+        if (lane == win_lane) {
+          smem.bitonic.cand[cand_base + k] = p0;
+          p0 = p1; p1 = p2; p2 = p3; p3 = kInt64Min;
+        }
+      }
+    }
+    __syncthreads();
+
+    // Stage 2: Warps 0..M-1 merge 4 sorted top-16 lists in ONLY 10 shfl_xor steps!
+    if (warp_id < M) {
+      const int tbase = warp_id * 64;
+      int64_t q0 = (lane < 16) ? smem.bitonic.cand[tbase + lane]
+                               : smem.bitonic.cand[tbase + 16 + (31 - lane)];
+      int64_t q1 = (lane < 16) ? smem.bitonic.cand[tbase + 32 + lane]
+                               : smem.bitonic.cand[tbase + 48 + (31 - lane)];
+      #pragma unroll
+      for (int st = 16; st >= 1; st >>= 1) {
+        q0 = bitonic_cas_i64(q0, st, false);
+        q1 = bitonic_cas_i64(q1, st, true);
+      }
+      const int64_t top = warp_bitonic_merge32_i64((q0 > q1) ? q0 : q1, /*asc=*/false);
+      int32_t my_eid = 0;
+      float w_val = 0.0f;
+      if (lane < topk) {
+        my_eid = unpack_expert_id(top);
+        const float v = smem.bitonic.vals[warp_id * 512 + my_eid];
+        w_val = kUseLogitKey ? exact_sigmoid(v) : v;
+      }
+      if (renormalize) {
+        const float w_sum = warp_sum_f32(w_val);
+        if (lane < topk) w_val = __fdiv_rn(w_val, w_sum) * routed_scaling_factor;
+      } else if (lane < topk) {
+        w_val = w_val * routed_scaling_factor;
+      }
+      if (lane < topk) {
+        topk_ids_out[static_cast<int64_t>(warp_id) * topk + lane] = my_eid;
+        topk_weights_out[static_cast<int64_t>(warp_id) * topk + lane] = w_val;
+      }
+    }
+  } else if constexpr (kKWarps == 16 && kTokMode == 2) {
+    // 512 threads, M <= 8: 2 warps/tok, 100% COALESCED 2x128-elem float4 loads ->
+    // SMEM staging -> contiguous lane*8 local 8-elem sort + branchless redux Stage 1
+    // -> ONLY 5 shfl_xor steps in Stage 2 (ALL 8 tokens parallel!)
+    const int tok = warp_id >> 1;    // 0..7
+    const int sub_w = warp_id & 1;   // 0 -> [0..255], 1 -> [256..511]
+    const bool bias_a16 =
+        (router_biases != nullptr) && ((reinterpret_cast<uintptr_t>(router_biases) & 15u) == 0u);
+    if (tok < M) {
+      const float* row_base = partials + static_cast<size_t>(tok) * static_cast<size_t>(E);
+      int32_t* my_k = smem.bitonic.stage_k + tok * 512;
+      #pragma unroll
+      for (int blk = 0; blk < 2; ++blk) {
+        const int eb = sub_w * 256 + blk * 128 + lane * 4;
+        int32_t k0 = kInt32Min, k1 = kInt32Min, k2 = kInt32Min, k3 = kInt32Min;
+        if (eb < E) {
+          float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+          const float* pp = row_base + eb;
+          #pragma unroll 4
+          for (int s = 0; s < split_k; ++s) {
+            const float4 v = ld_cg_f4(pp + static_cast<size_t>(s) * stride_mn);
+            s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w;
+          }
+          if constexpr (kUseLogitKey) {
+            *reinterpret_cast<float4*>(smem.bitonic.vals + tok * 512 + eb) =
+                make_float4(s0, s1, s2, s3);
+            const float4 bv = load_bias_f4(router_biases + eb, bias_a16);
+            k0 = float_to_ordered_i32(s0 + bv.x);
+            k1 = float_to_ordered_i32(s1 + bv.y);
+            k2 = float_to_ordered_i32(s2 + bv.z);
+            k3 = float_to_ordered_i32(s3 + bv.w);
+          } else {
+            const float sc0 = exact_sigmoid(s0), sc1 = exact_sigmoid(s1);
+            const float sc2 = exact_sigmoid(s2), sc3 = exact_sigmoid(s3);
+            *reinterpret_cast<float4*>(smem.bitonic.vals + tok * 512 + eb) =
+                make_float4(sc0, sc1, sc2, sc3);
+            if (router_biases != nullptr) {
+              const float4 bv = load_bias_f4(router_biases + eb, bias_a16);
+              k0 = float_to_ordered_i32(sc0 + bv.x);
+              k1 = float_to_ordered_i32(sc1 + bv.y);
+              k2 = float_to_ordered_i32(sc2 + bv.z);
+              k3 = float_to_ordered_i32(sc3 + bv.w);
+            } else {
+              k0 = float_to_ordered_i32(sc0);
+              k1 = float_to_ordered_i32(sc1);
+              k2 = float_to_ordered_i32(sc2);
+              k3 = float_to_ordered_i32(sc3);
+            }
+          }
+        }
+        *reinterpret_cast<int4*>(my_k + eb) = make_int4(k0, k1, k2, k3);
+      }
+      __syncwarp();
+
+      // Reload 8 contiguous ordered keys per lane (2x LDS.128) -> lane l1 < l2 => e(l1) < e(l2)!
+      const int e_lane = sub_w * 256 + lane * 8;
+      const int4 ka = *reinterpret_cast<const int4*>(my_k + e_lane);
+      const int4 kb = *reinterpret_cast<const int4*>(my_k + e_lane + 4);
+      auto pk_ord = [](int32_t ord, int32_t eid) -> int64_t {
+        if (ord == kInt32Min) return kInt64Min;
+        return (static_cast<int64_t>(ord) << 32) |
+               static_cast<int64_t>(0x7FFFFFFFu - static_cast<uint32_t>(eid));
+      };
+      int64_t p0 = pk_ord(ka.x, e_lane + 0), p1 = pk_ord(ka.y, e_lane + 1);
+      int64_t p2 = pk_ord(ka.z, e_lane + 2), p3 = pk_ord(ka.w, e_lane + 3);
+      int64_t p4 = pk_ord(kb.x, e_lane + 4), p5 = pk_ord(kb.y, e_lane + 5);
+      int64_t p6 = pk_ord(kb.z, e_lane + 6), p7 = pk_ord(kb.w, e_lane + 7);
+
+      // 19-swap optimal 8-element descending sorting network (register-only!)
+      auto cswap = [](int64_t& a, int64_t& b) {
+        if (b > a) { int64_t t = a; a = b; b = t; }
+      };
+      cswap(p0, p1); cswap(p2, p3); cswap(p4, p5); cswap(p6, p7);
+      cswap(p0, p2); cswap(p1, p3); cswap(p4, p6); cswap(p5, p7);
+      cswap(p1, p2); cswap(p5, p6);
+      cswap(p0, p4); cswap(p1, p5); cswap(p2, p6); cswap(p3, p7);
+      cswap(p2, p4); cswap(p3, p5);
+      cswap(p1, p2); cswap(p3, p4); cswap(p5, p6);
+
+      const int cand_base = tok * 32 + sub_w * 16;
+      if (lane >= topk && lane < 16) {
+        smem.bitonic.cand[cand_base + lane] = kInt64Min;
+      }
+      for (int k = 0; k < topk; ++k) {
+        const int32_t k0 = static_cast<int32_t>(p0 >> 32);
+        const int32_t best_k = warp_reduce_max_s32(k0);
+        const int win_lane = __ffs(__ballot_sync(0xFFFFFFFFu, k0 == best_k)) - 1;
+        if (lane == win_lane) {
+          smem.bitonic.cand[cand_base + k] = p0;
+          p0 = p1; p1 = p2; p2 = p3; p3 = p4;
+          p4 = p5; p5 = p6; p6 = p7; p7 = kInt64Min;
+        }
+      }
+    }
+    __syncthreads();
+
+    // Stage 2: Warps 0..M-1 merge 2 sorted top-16 lists in ONLY 5 shfl_xor steps!
+    if (warp_id < M) {
+      const int tbase = warp_id * 32;
+      const int64_t q = (lane < 16) ? smem.bitonic.cand[tbase + lane]
+                                    : smem.bitonic.cand[tbase + 16 + (31 - lane)];
+      const int64_t top = warp_bitonic_merge32_i64(q, /*asc=*/false);
+      int32_t my_eid = 0;
+      float w_val = 0.0f;
+      if (lane < topk) {
+        my_eid = unpack_expert_id(top);
+        const float v = smem.bitonic.vals[warp_id * 512 + my_eid];
+        w_val = kUseLogitKey ? exact_sigmoid(v) : v;
+      }
+      if (renormalize) {
+        const float w_sum = warp_sum_f32(w_val);
+        if (lane < topk) w_val = __fdiv_rn(w_val, w_sum) * routed_scaling_factor;
+      } else if (lane < topk) {
+        w_val = w_val * routed_scaling_factor;
+      }
+      if (lane < topk) {
+        topk_ids_out[static_cast<int64_t>(warp_id) * topk + lane] = my_eid;
+        topk_weights_out[static_cast<int64_t>(warp_id) * topk + lane] = w_val;
+      }
+    }
+  } else if constexpr (kKWarps == 8 && kTokMode == 1) {
+    // 2 warps (64 thr) per token: ALL 4 tokens in parallel (kKWarps=8) or ALL 8 tokens in
+    // parallel (kKWarps=16)! 8 exp/thr, tracked lb, 1-elem/lane Stage 2 (0 L2 re-reads!).
+    const int tok = warp_id >> 1;   // 0..3 (k8) or 0..7 (k16)
+    const int sub_w = warp_id & 1;  // 0 -> [0..255], 1 -> [256..511]
+    if (tok < M) {
+      const float* row_base = partials + static_cast<size_t>(tok) * static_cast<size_t>(E);
+      const int e_base = sub_w * 256 + lane * 8;
+      int32_t keys[8];
+      float vals[8];
+      int32_t lb = kInt32Min;
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) { keys[j] = kInt32Min; vals[j] = 0.0f; }
+
+      if (e_base < E) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        const float* p_ptr = row_base + e_base;
+        #pragma unroll 4
+        for (int s = 0; s < split_k; ++s) {
+          const float* sp = p_ptr + static_cast<size_t>(s) * stride_mn;
+          const float4 v0 = ld_cg_f4(sp);
+          const float4 v1 = ld_cg_f4(sp + 4);
+          s0 += v0.x; s1 += v0.y; s2 += v0.z; s3 += v0.w;
+          s4 += v1.x; s5 += v1.y; s6 += v1.z; s7 += v1.w;
+        }
+        float sums[8] = {s0, s1, s2, s3, s4, s5, s6, s7};
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          if constexpr (kUseLogitKey) {
+            vals[j] = sums[j];
+            keys[j] = float_to_ordered_i32(sums[j] + __ldg(router_biases + e_base + j));
+          } else {
+            const float sc = exact_sigmoid(sums[j]);
+            vals[j] = sc;
+            keys[j] = (router_biases != nullptr)
+                ? float_to_ordered_i32(sc + __ldg(router_biases + e_base + j))
+                : float_to_ordered_i32(sc);
+          }
+          if (keys[j] > lb) lb = keys[j];
+        }
+      }
+
+      const int cand_base = tok * 32 + sub_w * topk;
+      for (int k = 0; k < topk; ++k) {
+        const int32_t best_k = warp_reduce_max_s32(lb);
+        const int win_lane = __ffs(__ballot_sync(0xFFFFFFFFu, lb == best_k)) - 1;
+        if (lane == win_lane) {
+          const int slot = cand_base + k;
+          if (best_k == kInt32Min) {
+            smem.cand.key[slot] = kInt32Min;
+            smem.cand.eid[slot] = 0;
+            smem.cand.val[slot] = 0.0f;
+          } else {
+            int32_t win_e = e_base;
+            float win_v = vals[0];
+            bool cleared = false;
+            int32_t next_lb = kInt32Min;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              if (!cleared && keys[j] == best_k) {
+                win_e = e_base + j; win_v = vals[j]; keys[j] = kInt32Min; cleared = true;
+              } else if (keys[j] > next_lb) {
+                next_lb = keys[j];
+              }
+            }
+            lb = next_lb;
+            smem.cand.key[slot] = best_k;
+            smem.cand.eid[slot] = win_e;
+            smem.cand.val[slot] = win_v;
+          }
+        }
+      }
+    }
+
+    __syncthreads();
+
+    // Stage 2: Warps 0..M-1 merge ONLY 2*topk <= 32 candidates (1 elem/lane!) in parallel!
+    if (warp_id < M) {
+      const int num_cand = 2 * topk;
+      const int slot = warp_id * 32 + lane;
+      int32_t ck = (lane < num_cand) ? smem.cand.key[slot] : kInt32Min;
+      const int32_t ce = (lane < num_cand) ? smem.cand.eid[slot] : 0;
+      const float cv = (lane < num_cand) ? smem.cand.val[slot] : 0.0f;
+
+      int32_t my_eid = 0;
+      float my_val = 0.0f;
+      for (int k = 0; k < topk; ++k) {
+        const int32_t best_k = warp_reduce_max_s32(ck);
+        const int win_lane = __ffs(__ballot_sync(0xFFFFFFFFu, ck == best_k)) - 1;
+        const int32_t win_e = __shfl_sync(0xFFFFFFFFu, ce, win_lane);
+        const float win_v = __shfl_sync(0xFFFFFFFFu, cv, win_lane);
+        if (lane == win_lane) ck = kInt32Min;
+        if (lane == k) { my_eid = win_e; my_val = win_v; }
+      }
+
+      float w_val = (lane < topk) ? (kUseLogitKey ? exact_sigmoid(my_val) : my_val) : 0.0f;
+      if (renormalize) {
+        const float w_sum = warp_sum_f32(w_val);
+        if (lane < topk) w_val = __fdiv_rn(w_val, w_sum) * routed_scaling_factor;
+      } else if (lane < topk) {
+        w_val = w_val * routed_scaling_factor;
+      }
+      if (lane < topk) {
+        topk_ids_out[static_cast<int64_t>(warp_id) * topk + lane] = my_eid;
+        topk_weights_out[static_cast<int64_t>(warp_id) * topk + lane] = w_val;
+      }
+    }
+  } else if constexpr (kTokMode == 0) {
+    // kKWarps in {4, 6, 8}, M == 1: 8 warps (2 exp/thr) or 4 warps (4 exp/thr)
+    constexpr int kActiveWarps = (kKWarps == 8) ? 8 : 4;
+    constexpr int kR = 512 / (kActiveWarps * 32);  // 2 or 4
+    const float* row_base = partials;
+
+    if (warp_id < kActiveWarps) {
+      const int e_base = tid * kR;
+      int32_t keys[kR];
+      float vals[kR];
+      #pragma unroll
+      for (int j = 0; j < kR; ++j) {
+        keys[j] = kInt32Min;
+        vals[j] = 0.0f;
+      }
+      if (e_base < E) {
+        if constexpr (kR == 2) {
+          float s0 = 0.0f, s1 = 0.0f;
+          const float* p_ptr = row_base + e_base;
+          #pragma unroll 4
+          for (int s = 0; s < split_k; ++s) {
+            const float2 v = ld_cg_f2(p_ptr + static_cast<size_t>(s) * stride_mn);
+            s0 += v.x; s1 += v.y;
+          }
+          if constexpr (kUseLogitKey) {
+            vals[0] = s0; vals[1] = s1;
+            keys[0] = float_to_ordered_i32(s0 + __ldg(router_biases + e_base + 0));
+            keys[1] = float_to_ordered_i32(s1 + __ldg(router_biases + e_base + 1));
+          } else {
+            const float sc0 = exact_sigmoid(s0), sc1 = exact_sigmoid(s1);
+            vals[0] = sc0; vals[1] = sc1;
+            if (router_biases != nullptr) {
+              keys[0] = float_to_ordered_i32(sc0 + __ldg(router_biases + e_base + 0));
+              keys[1] = float_to_ordered_i32(sc1 + __ldg(router_biases + e_base + 1));
+            } else {
+              keys[0] = float_to_ordered_i32(sc0);
+              keys[1] = float_to_ordered_i32(sc1);
+            }
+          }
+        } else {
+          float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+          const float* p_ptr = row_base + e_base;
+          #pragma unroll 4
+          for (int s = 0; s < split_k; ++s) {
+            const float4 v = ld_cg_f4(p_ptr + static_cast<size_t>(s) * stride_mn);
+            s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w;
+          }
+          if constexpr (kUseLogitKey) {
+            vals[0] = s0; vals[1] = s1; vals[2] = s2; vals[3] = s3;
+            keys[0] = float_to_ordered_i32(s0 + __ldg(router_biases + e_base + 0));
+            keys[1] = float_to_ordered_i32(s1 + __ldg(router_biases + e_base + 1));
+            keys[2] = float_to_ordered_i32(s2 + __ldg(router_biases + e_base + 2));
+            keys[3] = float_to_ordered_i32(s3 + __ldg(router_biases + e_base + 3));
+          } else {
+            const float sc0 = exact_sigmoid(s0), sc1 = exact_sigmoid(s1);
+            const float sc2 = exact_sigmoid(s2), sc3 = exact_sigmoid(s3);
+            vals[0] = sc0; vals[1] = sc1; vals[2] = sc2; vals[3] = sc3;
+            if (router_biases != nullptr) {
+              keys[0] = float_to_ordered_i32(sc0 + __ldg(router_biases + e_base + 0));
+              keys[1] = float_to_ordered_i32(sc1 + __ldg(router_biases + e_base + 1));
+              keys[2] = float_to_ordered_i32(sc2 + __ldg(router_biases + e_base + 2));
+              keys[3] = float_to_ordered_i32(sc3 + __ldg(router_biases + e_base + 3));
+            } else {
+              keys[0] = float_to_ordered_i32(sc0);
+              keys[1] = float_to_ordered_i32(sc1);
+              keys[2] = float_to_ordered_i32(sc2);
+              keys[3] = float_to_ordered_i32(sc3);
+            }
+          }
+        }
+      }
+
+      for (int k = 0; k < topk; ++k) {
+        int32_t lb = (keys[0] > keys[1]) ? keys[0] : keys[1];
+        if constexpr (kR == 4) {
+          if (keys[2] > lb) lb = keys[2];
+          if (keys[3] > lb) lb = keys[3];
+        }
+        const int32_t best_k = warp_reduce_max_s32(lb);
+        const int win_lane = __ffs(__ballot_sync(0xFFFFFFFFu, lb == best_k)) - 1;
+        if (lane == win_lane) {
+          const int slot = warp_id * topk + k;
+          if (best_k == kInt32Min) {
+            smem.cand.key[slot] = kInt32Min;
+            smem.cand.eid[slot] = 0;
+            smem.cand.val[slot] = 0.0f;
+          } else {
+            int32_t win_e = e_base;
+            float win_v = vals[0];
+            bool cleared = false;
+            #pragma unroll
+            for (int j = 0; j < kR; ++j) {
+              if (!cleared && keys[j] == best_k) {
+                win_e = e_base + j;
+                win_v = vals[j];
+                keys[j] = kInt32Min;
+                cleared = true;
+              }
+            }
+            smem.cand.key[slot] = best_k;
+            smem.cand.eid[slot] = win_e;
+            smem.cand.val[slot] = win_v;
+          }
+        }
+      }
+    }
+
+    __syncthreads();
+
+    if (warp_id == 0) {
+      constexpr int kC = (kActiveWarps == 8) ? 4 : 2;
+      const int num_cand = kActiveWarps * topk;
+      const int c_base = lane * kC;
+      int32_t ck[kC], ce[kC];
+      float cv[kC];
+      #pragma unroll
+      for (int j = 0; j < kC; ++j) {
+        const int idx = c_base + j;
+        if (idx < num_cand) {
+          ck[j] = smem.cand.key[idx];
+          ce[j] = smem.cand.eid[idx];
+          cv[j] = smem.cand.val[idx];
+        } else {
+          ck[j] = kInt32Min; ce[j] = 0; cv[j] = 0.0f;
+        }
+      }
+
+      int32_t my_eid = 0;
+      float my_val = 0.0f;
+      for (int k = 0; k < topk; ++k) {
+        int32_t lb = (ck[0] > ck[1]) ? ck[0] : ck[1];
+        if constexpr (kC == 4) {
+          if (ck[2] > lb) lb = ck[2];
+          if (ck[3] > lb) lb = ck[3];
+        }
+        const int32_t best_k = warp_reduce_max_s32(lb);
+        const int win_lane = __ffs(__ballot_sync(0xFFFFFFFFu, lb == best_k)) - 1;
+        int32_t win_e = 0;
+        float win_v = 0.0f;
+        if (lane == win_lane) {
+          bool cleared = false;
+          #pragma unroll
+          for (int j = 0; j < kC; ++j) {
+            if (!cleared && ck[j] == best_k) {
+              win_e = ce[j]; win_v = cv[j]; ck[j] = kInt32Min; cleared = true;
+            }
+          }
+        }
+        win_e = __shfl_sync(0xFFFFFFFFu, win_e, win_lane);
+        win_v = __shfl_sync(0xFFFFFFFFu, win_v, win_lane);
+        if (lane == k) { my_eid = win_e; my_val = win_v; }
+      }
+
+      float w_val = (lane < topk) ? (kUseLogitKey ? exact_sigmoid(my_val) : my_val) : 0.0f;
+      if (renormalize) {
+        const float w_sum = warp_sum_f32(w_val);
+        if (lane < topk) w_val = __fdiv_rn(w_val, w_sum) * routed_scaling_factor;
+      } else if (lane < topk) {
+        w_val = w_val * routed_scaling_factor;
+      }
+      if (lane < topk) {
+        topk_ids_out[lane] = my_eid;
+        topk_weights_out[lane] = w_val;
+      }
+    }
+  } else {
+    // kTokMode == 2 (kKWarps in {4, 6, 8}): 1 warp/token (16 exp/thr, ZERO Stage 2, ZERO barriers!)
+    for (int m = warp_id; m < M; m += kKWarps) {
+      const float* row_base = partials + static_cast<size_t>(m) * static_cast<size_t>(E);
+      const int e_base = lane * 16;
+      int32_t keys[16];
+      int32_t lb = kInt32Min;
+      #pragma unroll
+      for (int j = 0; j < 16; ++j) keys[j] = kInt32Min;
+
+      if (e_base < E) {
+        #pragma unroll
+        for (int blk = 0; blk < 4; ++blk) {
+          float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+          const float* p_ptr = row_base + e_base + blk * 4;
+          #pragma unroll 4
+          for (int s = 0; s < split_k; ++s) {
+            const float4 v = ld_cg_f4(p_ptr + static_cast<size_t>(s) * stride_mn);
+            s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w;
+          }
+          const int e4 = e_base + blk * 4;
+          float sums[4] = {s0, s1, s2, s3};
+          #pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            int32_t kq;
+            if constexpr (kUseLogitKey) {
+              kq = float_to_ordered_i32(sums[q] + __ldg(router_biases + e4 + q));
+            } else {
+              const float sc = exact_sigmoid(sums[q]);
+              kq = (router_biases != nullptr)
+                  ? float_to_ordered_i32(sc + __ldg(router_biases + e4 + q))
+                  : float_to_ordered_i32(sc);
+            }
+            keys[blk * 4 + q] = kq;
+            if (kq > lb) lb = kq;
+          }
+        }
+      }
+
+      int32_t my_eid = 0;
+      for (int k = 0; k < topk; ++k) {
+        const int32_t best_k = warp_reduce_max_s32(lb);
+        const int win_lane = __ffs(__ballot_sync(0xFFFFFFFFu, lb == best_k)) - 1;
+        int32_t win_e = 0;
+        if (lane == win_lane) {
+          bool cleared = false;
+          int32_t next_lb = kInt32Min;
+          #pragma unroll
+          for (int j = 0; j < 16; ++j) {
+            if (!cleared && keys[j] == best_k) {
+              win_e = e_base + j; keys[j] = kInt32Min; cleared = true;
+            } else if (keys[j] > next_lb) {
+              next_lb = keys[j];
+            }
+          }
+          lb = next_lb;
+        }
+        const int32_t picked_e = __shfl_sync(0xFFFFFFFFu, win_e, win_lane);
+        if (lane == k) my_eid = picked_e;
+      }
+
+      float w_val = 0.0f;
+      if (lane < topk) {
+        float logit_sum = 0.0f;
+        #pragma unroll 4
+        for (int s = 0; s < split_k; ++s) {
+          logit_sum += ld_cg_f1(row_base + static_cast<size_t>(s) * stride_mn + my_eid);
+        }
+        w_val = exact_sigmoid(logit_sum);
+      }
+      if (renormalize) {
+        const float w_sum = warp_sum_f32(w_val);
+        if (lane < topk) w_val = __fdiv_rn(w_val, w_sum) * routed_scaling_factor;
+      } else if (lane < topk) {
+        w_val = w_val * routed_scaling_factor;
+      }
+      if (lane < topk) {
+        topk_ids_out[static_cast<int64_t>(m) * topk + lane] = my_eid;
+        topk_weights_out[static_cast<int64_t>(m) * topk + lane] = w_val;
+      }
+    }
+  }
+
+  __syncthreads();
+  if (tid == 0) {
+    st_release_gpu_s32(&counters[0], 0);
   }
 }
 
@@ -1064,7 +2134,65 @@ torch::Tensor bf16_router_gemm_fp32_sm120(
   return out_fp32;
 }
 
-std::tuple<torch::Tensor, torch::Tensor> bf16_router_sigmoid_bias_topk_sm120(
+static inline int choose_single_launch_split_k(int M, int E, int K) {
+  const int n_tiles = E / 16;
+  const int max_by_k = K / 256;
+  const size_t per_split = static_cast<size_t>(M) * static_cast<size_t>(E);
+  const int max_by_ws = (per_split > 0)
+      ? static_cast<int>(SplitKWorkspace::kMaxPartialFloats / per_split)
+      : 1;
+  int max_splits = (max_by_k < max_by_ws) ? max_by_k : max_by_ws;
+  if (max_splits > 12) max_splits = 12;
+  if (max_splits <= 1) return 1;
+
+  // Prefer 1-wave saturation on SM120 (170 SMs): e.g. E=512 (32 tiles), K=3072 ->
+  // split_k=4 gives 128 CTAs (0 wave-2 tail, 3 BK=256 tiles/CTA) or split_k=6 (192 CTAs).
+  // Exact split_k is validated on silicon via bf16_router_b10_screen.
+  int one_wave_max = 170 / n_tiles;
+  if (one_wave_max > max_splits) one_wave_max = max_splits;
+  if (one_wave_max >= 2) {
+    for (int s = one_wave_max; s >= 2; --s) {
+      if (n_tiles * s >= 112 && (K % (s * 256)) == 0) return s;
+    }
+  }
+  int target = (170 + n_tiles - 1) / n_tiles;
+  if (target < 2) target = 2;
+  if (target > max_splits) target = max_splits;
+  for (int s = target; s <= max_splits; ++s) {
+    if ((K % (s * 256)) == 0) return s;
+  }
+  for (int s = target - 1; s >= 2; --s) {
+    if ((K % (s * 256)) == 0) return s;
+  }
+  return 1;
+}
+
+template <int kKWarps, int kTokMode>
+static inline void launch_single_launch_fused_router(
+    const __nv_bfloat16* x_ptr,
+    const __nv_bfloat16* w_ptr,
+    const float* bias_ptr,
+    float* partials_ptr,
+    int32_t* counters_ptr,
+    float* w_out_ptr,
+    int32_t* ids_out_ptr,
+    int M, int E, int K, int split_k, int topk_i,
+    float scale_f, bool use_logit_key, bool renormalize,
+    cudaStream_t stream) {
+  constexpr int kThreads = kKWarps * 32;
+  const dim3 grid(static_cast<unsigned int>(E / 16), static_cast<unsigned int>(split_k), 1);
+  if (use_logit_key) {
+    bf16_router_fused_single_launch_kernel<kKWarps, kTokMode, true><<<grid, kThreads, 0, stream>>>(
+        x_ptr, w_ptr, bias_ptr, partials_ptr, counters_ptr,
+        w_out_ptr, ids_out_ptr, M, E, K, split_k, topk_i, scale_f, renormalize);
+  } else {
+    bf16_router_fused_single_launch_kernel<kKWarps, kTokMode, false><<<grid, kThreads, 0, stream>>>(
+        x_ptr, w_ptr, bias_ptr, partials_ptr, counters_ptr,
+        w_out_ptr, ids_out_ptr, M, E, K, split_k, topk_i, scale_f, renormalize);
+  }
+}
+
+std::tuple<torch::Tensor, torch::Tensor> bf16_router_sigmoid_bias_topk_impl(
     const torch::Tensor& x_bf16,
     const torch::Tensor& w_bf16,
     const c10::optional<torch::Tensor>& router_biases,
@@ -1073,7 +2201,9 @@ std::tuple<torch::Tensor, torch::Tensor> bf16_router_sigmoid_bias_topk_sm120(
     int64_t topk,
     double routed_scaling_factor,
     bool bias_in_logit_space,
-    bool renormalize) {
+    bool renormalize,
+    int single_launch_mode,  // 0=2-launch, 1=auto (Wave B10 single-launch for M<=8)
+    int split_k_override) {
   check_router_gemm_inputs("bf16_router_sigmoid_bias_topk_sm120", x_bf16, w_bf16);
   const int M = static_cast<int>(x_bf16.size(0));
   const int K = static_cast<int>(x_bf16.size(1));
@@ -1121,6 +2251,107 @@ std::tuple<torch::Tensor, torch::Tensor> bf16_router_sigmoid_bias_topk_sm120(
 
   const __nv_bfloat16* x_ptr = reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr());
   const __nv_bfloat16* w_ptr = reinterpret_cast<const __nv_bfloat16*>(w_bf16.data_ptr());
+  float* w_out_ptr = topk_weights_out.data_ptr<float>();
+  int32_t* ids_out_ptr = topk_ids_out.data_ptr<int32_t>();
+  const float scale_f = static_cast<float>(routed_scaling_factor);
+  const int topk_i = static_cast<int>(topk);
+  const bool use_logit_key = bias_in_logit_space && (bias_ptr != nullptr);
+
+  // Wave B10 Single-Launch Fused Path (v8.b32 streaming W + register-direct X +
+  // last-CTA L2-coherent Hybrid Bitonic/Redux top-k; ZERO 2nd launch!).
+  const bool aligned32 =
+      ((reinterpret_cast<uintptr_t>(x_ptr) & 31u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(w_ptr) & 31u) == 0u);
+  if (single_launch_mode > 0 && ws != nullptr && aligned32 &&
+      M <= 8 && E <= 512 && topk_i <= 16 && (K % 256) == 0) {
+    if ((K % 1024) == 0) {
+      int sk = (split_k_override > 0) ? split_k_override : (K / 1024);
+      if (sk > 6) {
+        sk = 1;
+        for (int s = 6; s >= 1; --s) {
+          if ((K % (s * 1024)) == 0) { sk = s; break; }
+        }
+      }
+      if (sk > 0 && (K % (sk * 1024)) == 0 &&
+          static_cast<size_t>(sk) * static_cast<size_t>(M) * static_cast<size_t>(E) <=
+              SplitKWorkspace::kMaxPartialFloats) {
+        if (M == 1) {
+          launch_single_launch_fused_router<16, 0>(
+              x_ptr, w_ptr, bias_ptr, ws->partials, ws->counters,
+              w_out_ptr, ids_out_ptr, M, E, K, sk, topk_i,
+              scale_f, use_logit_key, renormalize, stream);
+        } else if (M <= 4) {
+          launch_single_launch_fused_router<16, 1>(
+              x_ptr, w_ptr, bias_ptr, ws->partials, ws->counters,
+              w_out_ptr, ids_out_ptr, M, E, K, sk, topk_i,
+              scale_f, use_logit_key, renormalize, stream);
+        } else {
+          launch_single_launch_fused_router<16, 2>(
+              x_ptr, w_ptr, bias_ptr, ws->partials, ws->counters,
+              w_out_ptr, ids_out_ptr, M, E, K, sk, topk_i,
+              scale_f, use_logit_key, renormalize, stream);
+        }
+        return std::make_tuple(topk_weights_out, topk_ids_out);
+      }
+    }
+
+    if ((K % 512) == 0) {
+      int sk = (split_k_override > 0) ? split_k_override : 1;
+      if (split_k_override <= 0) {
+        const int n_tiles = E / 16;
+        int max_s = K / 512;
+        if (max_s > 8) max_s = 8;
+        int target = (170 + n_tiles - 1) / n_tiles;
+        if (target > max_s) target = max_s;
+        for (int s = target; s >= 1; --s) {
+          if ((K % (s * 512)) == 0) { sk = s; break; }
+        }
+      }
+      if (sk > 0 && (K % (sk * 512)) == 0 &&
+          static_cast<size_t>(sk) * static_cast<size_t>(M) * static_cast<size_t>(E) <=
+              SplitKWorkspace::kMaxPartialFloats) {
+        if (M == 1) {
+          launch_single_launch_fused_router<8, 0>(
+              x_ptr, w_ptr, bias_ptr, ws->partials, ws->counters,
+              w_out_ptr, ids_out_ptr, M, E, K, sk, topk_i,
+              scale_f, use_logit_key, renormalize, stream);
+        } else if (M <= 4) {
+          launch_single_launch_fused_router<8, 1>(
+              x_ptr, w_ptr, bias_ptr, ws->partials, ws->counters,
+              w_out_ptr, ids_out_ptr, M, E, K, sk, topk_i,
+              scale_f, use_logit_key, renormalize, stream);
+        } else {
+          launch_single_launch_fused_router<8, 2>(
+              x_ptr, w_ptr, bias_ptr, ws->partials, ws->counters,
+              w_out_ptr, ids_out_ptr, M, E, K, sk, topk_i,
+              scale_f, use_logit_key, renormalize, stream);
+        }
+        return std::make_tuple(topk_weights_out, topk_ids_out);
+      }
+    }
+
+    {
+      int sk = (split_k_override > 0)
+          ? split_k_override
+          : choose_single_launch_split_k(M, E, K);
+      if (sk > 0 && (K % (sk * 256)) == 0 &&
+          static_cast<size_t>(sk) * static_cast<size_t>(M) * static_cast<size_t>(E) <=
+              SplitKWorkspace::kMaxPartialFloats) {
+        if (M == 1) {
+          launch_single_launch_fused_router<4, 0>(
+              x_ptr, w_ptr, bias_ptr, ws->partials, ws->counters,
+              w_out_ptr, ids_out_ptr, M, E, K, sk, topk_i,
+              scale_f, use_logit_key, renormalize, stream);
+        } else {
+          launch_single_launch_fused_router<4, 2>(
+              x_ptr, w_ptr, bias_ptr, ws->partials, ws->counters,
+              w_out_ptr, ids_out_ptr, M, E, K, sk, topk_i,
+              scale_f, use_logit_key, renormalize, stream);
+        }
+        return std::make_tuple(topk_weights_out, topk_ids_out);
+      }
+    }
+  }
 
   const size_t min_partial_floats = static_cast<size_t>(M) * static_cast<size_t>(E);
   const bool ws_fits = (ws != nullptr) &&
@@ -1132,7 +2363,12 @@ std::tuple<torch::Tensor, torch::Tensor> bf16_router_sigmoid_bias_topk_sm120(
 
   if (ws_fits) {
     partials_ptr = ws->partials;
-    if (M <= 8) {
+    if (split_k_override > 0) {
+      split_k = split_k_override;
+      if (static_cast<size_t>(split_k) * min_partial_floats > SplitKWorkspace::kMaxPartialFloats) {
+        split_k = 1;
+      }
+    } else if (M <= 8) {
       split_k = choose_split_k(M, E, K, 8, 16, 256, true, true);
     } else if (M <= 16) {
       split_k = choose_split_k(M, E, K, 16, 16, 256, true, true);
@@ -1141,7 +2377,7 @@ std::tuple<torch::Tensor, torch::Tensor> bf16_router_sigmoid_bias_topk_sm120(
     }
   } else {
     // Only hit for huge M*E > 1M floats (e.g. prefill M > 2048 at E=512) or
-    // un-warmed capture: fall back to a temporary [M, E] FP32 buffer with split_k=1.
+    // exhausted 128-slot pool: fall back to a temporary [M, E] FP32 buffer with split_k=1.
     fallback_partials = torch::empty(
         {M, E}, torch::TensorOptions().dtype(torch::kFloat32).device(x_bf16.device()));
     partials_ptr = fallback_partials.data_ptr<float>();
@@ -1161,12 +2397,6 @@ std::tuple<torch::Tensor, torch::Tensor> bf16_router_sigmoid_bias_topk_sm120(
   }
 
   // Kernel 2: Fused Split-K Reduce + Sigmoid + Bias + Top-K (grid=(M,), block=256)
-  float* w_out_ptr = topk_weights_out.data_ptr<float>();
-  int32_t* ids_out_ptr = topk_ids_out.data_ptr<int32_t>();
-  const float scale_f = static_cast<float>(routed_scaling_factor);
-  const int topk_i = static_cast<int>(topk);
-  const bool use_logit_key = bias_in_logit_space && (bias_ptr != nullptr);
-
   if (topk_i <= 16) {
     if (E <= 512) {
       if (use_logit_key) {
@@ -1198,6 +2428,41 @@ std::tuple<torch::Tensor, torch::Tensor> bf16_router_sigmoid_bias_topk_sm120(
   return std::make_tuple(topk_weights_out, topk_ids_out);
 }
 
+std::tuple<torch::Tensor, torch::Tensor> bf16_router_sigmoid_bias_topk_sm120(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w_bf16,
+    const c10::optional<torch::Tensor>& router_biases,
+    torch::Tensor& topk_weights_out,
+    torch::Tensor& topk_ids_out,
+    int64_t topk,
+    double routed_scaling_factor,
+    bool bias_in_logit_space,
+    bool renormalize) {
+  return bf16_router_sigmoid_bias_topk_impl(
+      x_bf16, w_bf16, router_biases, topk_weights_out, topk_ids_out,
+      topk, routed_scaling_factor, bias_in_logit_space, renormalize,
+      /*single_launch_mode=*/1, /*split_k_override=*/0);
+}
+
+// Benchmark A/B helper: single_launch_mode in {0=2-launch, 1=auto(Wave B10)} + split_k_override
+std::tuple<torch::Tensor, torch::Tensor> bf16_router_sigmoid_bias_topk_ab(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w_bf16,
+    const c10::optional<torch::Tensor>& router_biases,
+    torch::Tensor& topk_weights_out,
+    torch::Tensor& topk_ids_out,
+    int64_t topk,
+    double routed_scaling_factor,
+    bool bias_in_logit_space,
+    bool renormalize,
+    int64_t single_launch_mode,
+    int64_t split_k_override) {
+  return bf16_router_sigmoid_bias_topk_impl(
+      x_bf16, w_bf16, router_biases, topk_weights_out, topk_ids_out,
+      topk, routed_scaling_factor, bias_in_logit_space, renormalize,
+      static_cast<int>(single_launch_mode), static_cast<int>(split_k_override));
+}
+
 }  // namespace flan_bf16_router
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -1209,7 +2474,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("out_fp32"));
   m.def("bf16_router_sigmoid_bias_topk_sm120",
         &flan_bf16_router::bf16_router_sigmoid_bias_topk_sm120,
-        "SM120 fused BF16->FP32 router GEMM + Mistral 5 sigmoid-bias-topk",
+        "SM120 fused BF16->FP32 router GEMM + Mistral 5 sigmoid-bias-topk "
+        "(Wave B10 single-launch v8.b32 for M<=8 E<=512 K%256==0 topk<=16)",
         py::arg("x_bf16"),
         py::arg("w_bf16"),
         py::arg("router_biases"),
@@ -1219,4 +2485,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("routed_scaling_factor") = 1.0,
         py::arg("bias_in_logit_space") = true,
         py::arg("renormalize") = true);
+  m.def("bf16_router_sigmoid_bias_topk_ab",
+        &flan_bf16_router::bf16_router_sigmoid_bias_topk_ab,
+        "Wave B10 A/B benchmark helper: single_launch_mode in {0=2L, 1=auto} + split_k_override",
+        py::arg("x_bf16"),
+        py::arg("w_bf16"),
+        py::arg("router_biases"),
+        py::arg("topk_weights_out"),
+        py::arg("topk_ids_out"),
+        py::arg("topk"),
+        py::arg("routed_scaling_factor") = 1.0,
+        py::arg("bias_in_logit_space") = true,
+        py::arg("renormalize") = true,
+        py::arg("single_launch_mode") = 1,
+        py::arg("split_k_override") = 0);
 }

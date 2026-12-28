@@ -1,0 +1,262 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r16-waveb10-cold",
+  "candidate_image_digest": "sha256:da9a21ebf965518fda62bead1456216bebb5e6be1f67d05d775c32bd9ce6a45c",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.01883426446573059,
+  "p95_kl": 0.08147207761730293,
+  "max_kl": 0.899986524139991,
+  "top1_agreement": 0.9518879415347138,
+  "top5_agreement": 0.8873325213154573,
+  "high_conf_positions": 923,
+  "high_conf_flips": 0,
+  "high_conf_flip_rate": 0.0,
+  "reference_ppl": 2.4118774057548165,
+  "candidate_ppl": 2.401962638999568,
+  "delta_ppl_pct": -0.4110808754869312,
+  "mean_abs_delta_logprob": 0.1033843446484116,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.00969373100263015,
+      "top1_agreement": 0.975517890772128,
+      "high_conf_positions": 394,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.020563973032418623,
+      "top1_agreement": 0.9641943734015346,
+      "high_conf_positions": 208,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.03214962524629223,
+      "top1_agreement": 0.896551724137931,
+      "high_conf_positions": 86,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.018658970526409382,
+      "top1_agreement": 0.9526184538653366,
+      "high_conf_positions": 235,
+      "high_conf_flips": 0
+    }
+  ],
+  "worst": [
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 140,
+      "kl": 0.899986524139991,
+      "token": " Every",
+      "context": " Ben has the dog, and Chloe has the cat.",
+      "reference_top": [
+        {
+          "token": "</s>",
+          "prob": 0.472
+        },
+        {
+          "token": "[/THINK]",
+          "prob": 0.291
+        },
+        {
+          "token": " The",
+          "prob": 0.047
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "[/THINK]",
+          "prob": 0.725
+        },
+        {
+          "token": " The",
+          "prob": 0.048
+        },
+        {
+          "token": "</s>",
+          "prob": 0.04
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 27,
+      "kl": 0.5524431480030889,
+      "token": " Ana",
+      "context": " pet: a cat, a dog or a parrot.",
+      "reference_top": [
+        {
+          "token": " Each",
+          "prob": 0.465
+        },
+        {
+          "token": " The",
+          "prob": 0.135
+        },
+        {
+          "token": " Ben",
+          "prob": 0.083
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ana",
+          "prob": 0.255
+        },
+        {
+          "token": " The",
+          "prob": 0.188
+        },
+        {
+          "token": " Each",
+          "prob": 0.087
+        }
+      ]
+    },
+    {
+      "item": "structured-tools",
+      "category": "structured",
+      "position": 22,
+      "kl": 0.3206265327751618,
+      "token": "_calls",
+      "context": ", and should I take an umbrella?\nAssistant: {\"tool",
+      "reference_top": [
+        {
+          "token": "_calls",
+          "prob": 0.371
+        },
+        {
+          "token": "\":",
+          "prob": 0.18
+        },
+        {
+          "token": "_name",
+          "prob": 0.105
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "_calls",
+          "prob": 0.616
+        },
+        {
+          "token": "_code",
+          "prob": 0.138
+        },
+        {
+          "token": "\":",
+          "prob": 0.072
+        }
+      ]
+    },
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 180,
+      "kl": 0.3054399725205671,
+      "token": "_re",
+      "context": " = available - quantity\n        return True\n\n    def to",
+      "reference_top": [
+        {
+          "token": "_re",
+          "prob": 0.398
+        },
+        {
+          "token": "_r",
+          "prob": 0.304
+        },
+        {
+          "token": "_order",
+          "prob": 0.055
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "_re",
+          "prob": 0.751
+        },
+        {
+          "token": "_r",
+          "prob": 0.132
+        },
+        {
+          "token": "_order",
+          "prob": 0.035
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 106,
+      "kl": 0.29010072755478544,
+      "token": " Checking",
+      "context": " Chloe owns the cat, and Ben owns the dog.",
+      "reference_top": [
+        {
+          "token": " Ben",
+          "prob": 0.363
+        },
+        {
+          "token": "</s>",
+          "prob": 0.127
+        },
+        {
+          "token": " However",
+          "prob": 0.077
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ben",
+          "prob": 0.436
+        },
+        {
+          "token": "</s>",
+          "prob": 0.202
+        },
+        {
+          "token": " This",
+          "prob": 0.064
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}

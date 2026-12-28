@@ -1,33 +1,33 @@
 # Configuration
 
-This page documents served release `r15-waveb9` (`ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:4f6c42e8f9578ccb504c2a81056f232a85094fa5a268653b6d3bb3e6b9ffb1bc`, tags `:2026-12-27-r15-waveb9` and `:latest`; [publish record](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/publish.json)), launched by [scripts/serve.sh](../scripts/serve.sh) and validated offline by [scripts/profile.json](../scripts/profile.json).
+This page documents served release `r16-waveb10` (`ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:da9a21ebf965518fda62bead1456216bebb5e6be1f67d05d775c32bd9ce6a45c`, tags `:2026-12-28-r16-waveb10` and `:latest`), launched by [scripts/serve.sh](../scripts/serve.sh) and validated offline by [scripts/profile.json](../scripts/profile.json).
 
 ## Served vLLM CLI flags
 
 | Flag | Served value | Reason | Evidence |
 | --- | --- | --- | --- |
-| `--served-model-name` | `nemochonk-nano-95b-a7b` | Public OpenAI model identifier | [Gate](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/gate.json) |
-| `--tokenizer-mode` / `--config-format` / `--load-format` | `mistral` | Loads native Mistral Tekken tokenizer, `params.json`, and consolidated safetensors trunk | [Boot audit](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/boot-audit.json) |
-| `--tensor-parallel-size` | `2` | Splits weights and KV cache across two 32 GB RTX 5090 cards | [Boot audit](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/boot-audit.json) |
-| `--max-model-len` | `1048576` | Full 1M context window (`1,032,192` advertised to clients + `16,384` margin) | [Qualify](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/qualify.json) |
-| `--max-num-seqs` | `16` | Caps concurrent active sequences at 16 agents | [Qualify](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/qualify.json) |
-| `--kv-cache-memory-bytes` | `6800000000` | Fixes KV allocation at `6.33 GiB`/GPU (`1,756,794` NVFP4 KV tokens) so 1M prefills retain `1,342 / 1,344 MiB` free VRAM per GPU | [Gate](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/gate.json) |
-| `--no-enable-extensible-kv-cache` | enabled | Required alongside fixed KV allocation and pointer-preserving Level 2 sleep/wake | [Boot audit](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/boot-audit.json) |
-| `--max-num-batched-tokens` | `3072` | Raises prefill chunk size alongside Green-96/128 while keeping 15 decode streams at `160 ms` p99/max gap beside a 33.3K cold prefill | [Gate](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/gate.json) |
-| `--kernel-config` | `{"sparse_indexer_topk_backend":"per_row"}` | Routes sparse-indexer top-k through TP=2 query-sharded SM120 4H MQA + hybrid Split-K/streaming per-row top-k (`_flan_topk_per_row_C`), reaching `17,011 tok/s` at 128K and `11,857 tok/s` at 1M | [Qualify](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/qualify.json) |
-| `--compilation-config` | `{"cudagraph_capture_sizes":[1,2,4,8,16,32,64]}` | Captures CUDA graphs up to `16 × (1 + 3) = 64` verify tokens (`0.50 GiB`/GPU, `1 s` capture) | [Boot audit](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/boot-audit.json) |
-| `--speculative-config` | `{"method":"mtp","num_speculative_tokens":3}` | Native 3-step MTP speculative decoding (mean `2.09–2.55` tokens/step across floor cells at `T=1.0, top_p=0.95`) | [Qualify](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/qualify.json) |
-| `--limit-mm-per-prompt` | `{"image":256}` | Enables Pixtral vision up to 256 images per prompt (33-screenshot history and 16-image ingest verified) | [Gate](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/gate.json) |
-| `--reasoning-parser` / `--tool-call-parser` / `--enable-auto-tool-choice` | `mistral` | Separates `[THINK]` reasoning blocks and parses Mistral tool calls | [Gate](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/gate.json) |
-| `--disable-custom-all-reduce` | enabled | Routes TP=2 collectives through FlashInfer PCIe IPC, custom SM120 4-subslot pipelined bulk IPC, and Copy-Engine DMA BF12-wire AllReduce instead of vLLM custom all-reduce | [Qualify](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/qualify.json) |
-| `--enable-prefix-caching` / `--enable-prompt-tokens-details` | enabled | Reuses prefix KV blocks and reports `cached_tokens` in OpenAI usage | [Gate](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/gate.json) |
-| `--async-scheduling` / `--enable-chunked-prefill` | enabled | Overlaps scheduler prep with GPU steps and interleaves prefills with decodes | [Qualify](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/qualify.json) |
-| `--enable-sleep-mode` | enabled | Enables `/sleep?level=2` (`0.25 s`, `~2.26 GiB`/GPU residual) and `/wake_up` (`9.1 s` reload) | [KL post-wake](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/kl-postwake.json) |
-| `--enable-batch-sharded-sampling` | enabled | Shards vocabulary sampling across TP=2 ranks using zero-fallback 256-bin distributed radix `top_p`/`min_p`/`top_k` sampling with delta-hist tail | [Qualify](../bench/results/20261227T213952Z-nemochonk-r15-waveb9/qualify.json) |
+| `--served-model-name` | `nemochonk-nano-95b-a7b` | Public OpenAI model identifier | [Gate](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/gate.json) |
+| `--tokenizer-mode` / `--config-format` / `--load-format` | `mistral` | Loads native Mistral Tekken tokenizer, `params.json`, and consolidated safetensors trunk | [Boot audit](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/boot-audit.json) |
+| `--tensor-parallel-size` | `2` | Splits weights and KV cache across two 32 GB RTX 5090 cards | [Boot audit](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/boot-audit.json) |
+| `--max-model-len` | `1048576` | Full 1M context window (`1,032,192` advertised to clients + `16,384` margin) | [Qualify](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/qualify.json) |
+| `--max-num-seqs` | `16` | Caps concurrent active sequences at 16 agents | [Qualify](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/qualify.json) |
+| `--kv-cache-memory-bytes` | `6800000000` | Fixes KV allocation at `6.33 GiB`/GPU (`1,756,794` NVFP4 KV tokens) so 1M prefills retain `1,460 / 1,460 MiB` free VRAM per GPU | [Gate](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/gate.json) |
+| `--no-enable-extensible-kv-cache` | enabled | Required alongside fixed KV allocation and pointer-preserving Level 2 sleep/wake | [Boot audit](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/boot-audit.json) |
+| `--max-num-batched-tokens` | `3072` | Unified prefill chunk size matching FITQ2 prefill `chunk=3072` and Green-96/128 while keeping 15 decode streams at `147 ms` p99 gap beside a 33.1K cold prefill | [Gate](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/gate.json) |
+| `--kernel-config` | `{"sparse_indexer_topk_backend":"per_row"}` | Routes sparse-indexer top-k through 1-pass streaming fused SM120 4H MQA + exact top-2048 (`>=49,152` KV) and hybrid per-row top-k (`_flan_fp8_mqa_4h_C` / `_flan_topk_per_row_C`), reaching `17,803 tok/s` at 128K and `15,403 tok/s` at 1M | [Qualify](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/qualify.json) |
+| `--compilation-config` | `{"cudagraph_capture_sizes":[1,2,4,8,16,32,64]}` | Captures CUDA graphs up to `16 × (1 + 3) = 64` verify tokens (`0.52 GiB`/GPU, `1 s` capture) | [Boot audit](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/boot-audit.json) |
+| `--speculative-config` | `{"method":"mtp","num_speculative_tokens":3}` | Native 3-step MTP speculative decoding (mean `2.03–2.64` tokens/step across floor cells at `T=1.0, top_p=0.95`) | [Qualify](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/qualify.json) |
+| `--limit-mm-per-prompt` | `{"image":256}` | Enables Pixtral vision up to 256 images per prompt (33-screenshot history and 16-image ingest verified) | [Gate](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/gate.json) |
+| `--reasoning-parser` / `--tool-call-parser` / `--enable-auto-tool-choice` | `mistral` | Separates `[THINK]` reasoning blocks and parses Mistral tool calls | [Gate](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/gate.json) |
+| `--disable-custom-all-reduce` | enabled | Routes TP=2 collectives through SM120 fused PCIe-IPC & CE-DMA BF12-wire AllReduce + wide-residual kernels instead of vLLM custom all-reduce | [Qualify](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/qualify.json) |
+| `--enable-prefix-caching` / `--enable-prompt-tokens-details` | enabled | Reuses prefix KV blocks and reports `cached_tokens` in OpenAI usage | [Gate](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/gate.json) |
+| `--async-scheduling` / `--enable-chunked-prefill` | enabled | Overlaps scheduler prep with GPU steps and interleaves prefills with decodes | [Qualify](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/qualify.json) |
+| `--enable-sleep-mode` | enabled | Enables `/sleep?level=2` (`0.23 s`, `~2.26 GiB`/GPU residual) and `/wake_up` (`10.7 s` reload) | [KL post-wake](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/kl-postwake.json) |
+| `--enable-batch-sharded-sampling` | enabled | Shards vocabulary sampling across TP=2 ranks using zero-fallback 256-bin distributed radix `top_p`/`min_p`/`top_k` sampling with delta-hist tail | [Qualify](../bench/results/20261228T010311Z-nemochonk-r16-waveb10/qualify.json) |
 
 ## Environment variables
 
-The measured overlay image (`r15-waveb9`) keeps the `FLAN_ML5_*` environment variable names compiled into `docker/flan_ml5_1m.py` and `docker/patches/*.py` so the build matches the qualified digest byte for byte.
+The measured overlay image (`r16-waveb10`) keeps the `FLAN_ML5_*` environment variable names compiled into `docker/flan_ml5_1m.py` and `docker/patches/*.py` so the build matches the qualified digest byte for byte.
 
 ### Precision, memory layout, and KV cache
 
@@ -40,7 +40,7 @@ The measured overlay image (`r15-waveb9`) keeps the `FLAN_ML5_*` environment var
 | `FLAN_ML5_ONLINE_MXFP8_LM_HEAD` / `BF12_LM_HEAD` | `0` / `1` | Replaces raw BF16 `lm_head` with 100% bit-exact lossless SM120 BF12+CSR (`_flan_bf12_csr_lm_head_C`: `-191.2 MiB`/GPU, `1.35–1.41×` faster vs cuBLAS, pointer-preserving L2 wake; avoids MXFP8 `lm_head` KL regression to `0.0201`) |
 | `FLAN_ML5_CPU_EMBED` | `1` | Places `embed_tokens` in pinned host RAM (`~2.0 GiB`, zero-copy CUDA UVA lookup) |
 | `FLAN_ML5_NVFP4_KV` | `1` | Enables 288-byte NVFP4 sparse-MQA KV cache with FP8 indexer |
-| `FLAN_ML5_NVFP4_PREFILL_WS_ROWS` | `32768` | Caps the NVFP4 KV prefill scratch workspace to 32,768 rows (`32 MiB`) |
+| `FLAN_ML5_NVFP4_PREFILL_WS_ROWS` | `1` | Routes 100% of prefill and mixed tokens through native SM120 NVFP4 Sparse-MQA CUDA (`-32 MiB`/GPU, zero Triton fallback) |
 | `FLAN_ML5_NVFP4_PTX_DEQUANT` | `1` | Uses SM120 inline PTX `cvt.rn.f16x2.e2m1x2` for bit-exact NVFP4 KV dequantization |
 | `FLAN_ML5_SPARSE_MQA_NVFP4_CUDA` / `NVFP4_PREFILL_COMPACT` | `1` / `0` | Native SM120 NVFP4 Sparse-MQA CUDA kernel (`_flan_sparse_mqa_nvfp4_C`), eliminating Triton prefill compaction and all 21 DtoH syncs |
 | `FLAN_ML5_SKIP_VISION_WS_LINEAR` | `1` | Frees unused vision workspace allocations during text steps |
@@ -52,11 +52,11 @@ The measured overlay image (`r15-waveb9`) keeps the `FLAN_ML5_*` environment var
 
 | Variable | Served value | Purpose |
 | --- | --- | --- |
-| `FLAN_ML5_FITQ2_V3` / `V3_MIN_M` / `V3_TC_MIN_M` | `1` / `8` / `8` | Enables persistent swap-AB `m16n8k16` SM120 FITQ 2.0 v3 decode TC kernels (`_flan_fitq2_ml5_v3_C`) |
+| `FLAN_ML5_FITQ2_V3` / `V3_MIN_M` / `V3_TC_MIN_M` | `1` / `4` / `4` | Enables 4-CTA/SM non-persistent swap-AB `m16n8k16` SM120 FITQ 2.0 v3 decode TC kernels from `M>=4` (`_flan_fitq2_ml5_v3_C`; v2 8-way unrolled handles `M=1` MTP draft) |
 | `FLAN_ML5_FITQ2_V3_SIDE_MAX_CTAS` | `0` | Uncapped side-stream CTAs (Green Context handles SM partitioning) |
-| `FLAN_ML5_FITQ2_PREFILL_TC` | `1` | Zero-materialization 3-CTA/SM 3-stage `cp.async` 4-tile prefetch + 16-CTA parallel-routing SM120 TC FITQ 2.0 prefill (`_flan_fitq2_prefill_tc_C`) |
-| `FLAN_ML5_FAST_MXFP8_GEMV` / `MXFP8_TC` / `TC_MODE` / `SAFE_SCALES` / `MAX_M` / `LARGE_M_MAX_ELEMS` | `1` / `1` / `w8a16` / `1` / `64` / `18874368` | Lossless transpose-free SM120 W8A16 small-M MXFP8 TC (`_flan_mxfp8_smallm_C`) with `kSafeScale` certification, `M<=4` reg-direct streaming GEMV, `N>=256` guard, XOR-swizzled `BM=32/64`, and 8 MiB Split-K pool |
-| `FLAN_ML5_INDEXER_NATIVE_NEXT_N` / `4H_SM120` / `PREFILL_SM120` / `TP2_SHARD` / `PREFILL_MIN` / `DECODE_MIN` | `1` / `1` / `1` / `1` / `64` / `16` | Persistent work-balanced SM120 4-head FP8 MQA sparse indexer (`_flan_fp8_mqa_4h_C`) with native `next_n` and TP=2 query sharding over pipelined PCIe IPC `all_gather_i32` (`>=64` prefill tokens, `>=16` uniform decode tokens) |
+| `FLAN_ML5_FITQ2_PREFILL_TC` / `PREFILL_CHUNK` | `1` / `3072` | Zero-materialization 3-CTA/SM 3-stage `cp.async` 4-tile prefetch + 16-CTA parallel-routing SM120 TC FITQ 2.0 prefill (`_flan_fitq2_prefill_tc_C`) with unified `3072`-token chunking |
+| `FLAN_ML5_FAST_MXFP8_GEMV` / `MXFP8_TC` / `TC_MODE` / `SAFE_SCALES` / `MAX_M` / `LARGE_M_MAX_ELEMS` | `1` / `1` / `w8a16` / `1` / `64` / `18874368` | Lossless transpose-free 256-bit `v8.b32` SM120 W8A16 small-M MXFP8 TC (`_flan_mxfp8_smallm_C`) with `kSafeScale` certification, `M<=4` reg-direct streaming GEMV, `N>=256` guard, XOR-swizzled `BM=32/64`, and 8 MiB Split-K pool |
+| `FLAN_ML5_INDEXER_NATIVE_NEXT_N` / `4H_SM120` / `PREFILL_SM120` / `FUSED_TOPK` / `MIN_KV` / `TP2_SHARD` | `1` / `1` / `1` / `1` / `49152` / `1` | Persistent 4-head FP8 MQA sparse indexer (`_flan_fp8_mqa_4h_C`) with 1-pass streaming fused indexer + exact top-2048 prefill (`>=49,152` KV, zero `out_logits` allocation, `-209.5 MiB`/GPU) and TP=2 query sharding over pipelined PCIe IPC `all_gather_i32` |
 | `FLAN_ML5_TOPK_SM120` | `1` | Hybrid Split-K/streaming SM120 per-row sparse top-k (`_flan_topk_per_row_C`) with persistent raw `cudaMalloc` Split-K workspace and self-resetting `arrived[]` |
 | `FLAN_ML5_FAST_FP32_GATE` / `BF16_GATE_SM120` / `FUSED_ROUTER_TOPK` | `1` / `1` / `1` | Native SM120 BF16 router GEMM + fused sigmoid-bias top-k (`_flan_bf16_router_C`) |
 | `FLAN_ML5_FUSED_MTP_GRAPH` / `MTP_CACHE_ONLY_PREFILL` / `MTP_PREFILL_REUSE_EMBED` / `MTP_REUSE_DRAFT_TOPK` | `1` / `1` / `1` / `1` | Captures all 3 MTP drafts in one CUDA graph, skips attention/MoE on `skip_sample=True` prefill chunks on layer 40, reuses target HBM embeddings, and reuses step-0 draft top-k on MTP draft steps 1 & 2 |
@@ -67,11 +67,11 @@ The measured overlay image (`r15-waveb9`) keeps the `FLAN_ML5_*` environment var
 | `FLAN_ML5_LOCAL_GRAMMAR_MASK` | `1` | Coalesced 256-word local-shard grammar bitmask without all-gathering full logits |
 | `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC` / `NCCL_P2P_LEVEL` | `1` / `SYS` | Enables FlashInfer PCIe IPC collectives on RTX 5090 (no NVLink) |
 | `FLAN_ML5_PCIE_BULK_AR` / `MIN_ELEMS` / `PREFER_OVER_FI` / `PREFER_OVER_FI_ELEMS` / `PREFILL_BLOCKS` | `1` / `49152` / `1` / `49152` / auto (`26/48/64`) | Custom SM120 4-subslot chunk-pipelined bit-exact TP=2 PCIe Gen5 bulk IPC collectives + `all_gather_i32` (`_flan_pcie_tp2_bulk_C`), preferred over FlashInfer from `49,152` elements |
-| `FLAN_ML5_PCIE_BULK_AR_DMA_BF12` / `DMA_BF12_MIN_ELEMS` / `DMA` / `EXP12` / `INT8_PREFILL` / `PDL` / `AG` / `A2A` | `1` / `786432` / `0` / `0` / `0` / `1` / `1` / `1` | Zero-SM Copy-Engine PCIe DMA + lossless BF12-wire AllReduce (`32.4 GB/s` effective over Gen5 x8 PCIe) above `786,432` elements |
+| `FLAN_ML5_PCIE_BULK_AR_DMA_BF12` / `DMA_BF12_MIN_ELEMS` / `PCIE_FUSED_AR_WIDE` / `PDL` / `AG` / `A2A` | `1` / `786432` / `1` / `1` / `1` / `1` | Zero-SM Copy-Engine PCIe DMA + lossless BF12-wire AllReduce (`32.4 GB/s` effective) and fused TP=2 PCIe-IPC & CE-DMA BF12 AllReduce + native BF16 `S=3` wide-residual write/read + RMSNorm (+ MXFP8 quant) across all 72/72 decode & prefill sites |
 | `VLLM_MISTRAL_ROUTED_MOE_OVERLAP` / `FLAN_ML5_PREFILL_MOE_OVERLAP` | `1` / `1` | Overlaps routed MoE execution with dense projections during decode and prefill |
 | `FLAN_ML5_MOE_OVERLAP_HIGH_PRIO_SIDE` / `MAX_TOKENS` / `SIDE_AR_MAX_TOKENS` | `1` / `64` / `16` | High-priority side stream for overlapped routed MoE up to 64 tokens |
 | `FLAN_ML5_MOE_OVERLAP_GREEN_SM_COUNT` / `PREFILL_GREEN_SM_COUNT` / `GREEN_MIN_TOKENS` / `PREFILL_GREEN_MIN_TOKENS` / `PREFILL_SIDE_EPILOGUE` | `128` / `96` / `16` / `129` / `0` | Rebalanced CUDA Green Context SM split (`128` side SMs on decode, `96` side SMs on eager prefill `>=129` tokens) |
-| `FLAN_ML5_GDP_ZERO_COPY` / `MAX_GEMV_BATCH` / `PREFILL_FUSED` / `PREFILL_ODD_O` | `1` / `4` / `1` / `1` | Fused SM120 GDP prefill (`_flan_gdp_prefill_C`: Householder-2 expand + `compute_log_decay` + `sigmoid` + Q/K L2-norm), odd-row `chunk_fwd_kernel_o_odd`, eager `gate_out` skip, and decode GEMV through `M=4` |
+| `FLAN_ML5_GDP_ZERO_COPY` / `MAX_GEMV_BATCH` / `PREFILL_FUSED` / `PREFILL_ODD_O` | `1` / `4` / `1` / `1` | Fused SM120 GDP prefill (`_flan_gdp_prefill_C`: Householder `NH=3` `compact_q` expand + `compute_log_decay` + `sigmoid` + Q/K L2-norm), generalized `chunk_fwd_kernel_o_last_step`, eager `gate_out` skip, and decode GEMV through `M=4` |
 | `VLLM_SERVER_DEV_MODE` | `1` | Exposes `/sleep`, `/wake_up`, and `/is_sleeping` on loopback `127.0.0.1:18022` |
 | `DO_NOT_TRACK` / `VLLM_NO_USAGE_STATS` / `VLLM_DO_NOT_TRACK` / `HF_HUB_DISABLE_TELEMETRY` | `1` | Disables all telemetry in vLLM and Hugging Face Hub |
 

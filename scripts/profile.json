@@ -1,5 +1,5 @@
 {
-  "notes": "Served release r15-waveb9 (Wave B9+): FITQ 2.0 3.15 bpw + BreadChonk v3 rsLoRA + MTP s125 fq3 + Pixtral Vision (online MXFP8) + 1,756,794 GPU KV pool (6.80 GB, 1M window) + 9 SM120 CUDA exts (0 spills): 100% bit-exact lossless BF12+CSR target lm_head (-191.2 MiB/GPU, 1.35-1.41x vs cuBLAS, L2 wake safe), zero-SM Copy-Engine PCIe DMA + lossless BF12-wire AllReduce (32.4 GB/s effective over Gen5 x8 PCIe, auto-blocks 26/48/64, min 49,152) + 256-bin distributed radix top_p/min_p/top_k sampler w/ delta-hist tail, native SM120 NVFP4 Sparse-MQA CUDA (0 DtoH syncs, no prefill compaction), 3-CTA/SM 4-tile prefetch 16-CTA-routing FITQ 2.0 prefill TC + v3 decode, transpose-free MXFP8 W8A16 kSafeScale + M<=4 reg-direct GEMV + BM=32/64, BF16 fused router+topk, TP=2 query-sharded persistent 4H FP8 MQA indexer, hybrid Split-K/streaming per-row top-k, fused SM120 GDP prefill + odd-row chunk_fwd_o + chunk=3072 + Green-96/128 + MTP draft steps 1-2 top-k reuse + Level 2 sleep/wake on two RTX 5090s (TP=2, SM120).",
+  "notes": "Served release r16-waveb10 (Wave B10): FITQ 2.0 3.15 bpw + BreadChonk v3 rsLoRA + MTP s125 fq3 + Pixtral Vision (online MXFP8) + 1,756,794 GPU KV pool (6.80 GB, 1M window) + 9 SM120 CUDA exts (0 spills across 301 entries): 1-pass streaming fused 4H FP8 indexer + exact top-2048 prefill (Sinks+Recency+RTL geometric slabs + 4-row/CTA pipelined fixup, zero out_logits alloc, -209.5 MiB/GPU), SM120 PCIe-IPC & CE-DMA BF12 fused AllReduce + native BF16 S=3 wide-residual write/read + RMSNorm (+ MXFP8 quant) across all 72/72 decode & prefill sites, 4-CTA/SM FITQ 2.0 v3-TC decode (M>=4) + v2 M=1 8-way unroll + unified FITQ2 prefill chunk=3072, 100% native NVFP4 Sparse-MQA prefill (WS_ROWS=1, -32 MiB/GPU), 256-bit v8.b32 MXFP8 small-M TC + single-launch v8.b32 BF16 router+topk, GDP NH=3 compact_q prefill + chunk_fwd_kernel_o_last_step, lossless BF12+CSR target lm_head, 256-bin distributed radix sampler + Level 2 sleep/wake on two RTX 5090s (TP=2, SM120).",
   "model": "nemochonk-nano-95b-a7b",
   "vision": true,
   "context_window": 1032192,
@@ -13,7 +13,7 @@
   "efforts": ["low", "high", "max"],
   "interconnect": "pcie",
   "day0_accept": {
-    "day0-allreduce": "serve.sh sets VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1, FLAN_ML5_PCIE_BULK_AR=1, and FLAN_ML5_PCIE_BULK_AR_DMA_BF12=1: TP2 all-reduces run over FlashInfer PCIe IPC, SM120 4-subslot pipelined PCIe IPC bulk kernels, and Copy-Engine PCIe DMA BF12-wire AllReduce, not NCCL.",
+    "day0-allreduce": "serve.sh sets VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1, FLAN_ML5_PCIE_BULK_AR=1, FLAN_ML5_PCIE_BULK_AR_DMA_BF12=1, and FLAN_ML5_PCIE_FUSED_AR_WIDE=1: TP2 all-reduces run through SM120 fused PCIe-IPC & CE-DMA BF12-wire AllReduce + wide-residual kernels, not NCCL.",
     "day0-kv-dtype": "Mistral 5 sparse-MQA uses custom 288B NVFP4 KV cache (FLAN_ML5_NVFP4_KV=1) + FP8 indexer rather than standard --kv-cache-dtype."
   },
   "telemetry": {
@@ -39,8 +39,8 @@
     "determinism_advisory": "Mistral 5 GDN linear-attention kernels are not batch-invariant across concurrent batch shapes; identical greedy requests may fork at near-tie tokens."
   },
   "env": {
-    "NEMOCHONK_IMAGE_DIGEST": "sha256:4f6c42e8f9578ccb504c2a81056f232a85094fa5a268653b6d3bb3e6b9ffb1bc",
-    "NEMOCHONK_IMAGE": "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:4f6c42e8f9578ccb504c2a81056f232a85094fa5a268653b6d3bb3e6b9ffb1bc",
+    "NEMOCHONK_IMAGE_DIGEST": "sha256:da9a21ebf965518fda62bead1456216bebb5e6be1f67d05d775c32bd9ce6a45c",
+    "NEMOCHONK_IMAGE": "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:da9a21ebf965518fda62bead1456216bebb5e6be1f67d05d775c32bd9ce6a45c",
     "CACHE_ROOT": "/var/cache/nemochonk-nano-95b-a7b",
     "MODEL_DIR": "/models/nemochonk-nano-fitq2-breadchonk",
     "FITQ_DIR": "/models/nemochonk-nano-fitq2-breadchonk/fitq2-shards"

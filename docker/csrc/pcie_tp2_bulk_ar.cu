@@ -7488,7 +7488,7 @@ __device__ __forceinline__ void bf12_store_pair_masked(
   }
 }
 
-template <bool kAligned, bool kCheckPreCopy, bool kCheckSmEpoch>
+template <bool kAligned>
 __global__ __launch_bounds__(512, 2) void dma2_bf12_pack_kernel(
     const __nv_bfloat16* __restrict__ inp,
     uint8_t* __restrict__ pack_base,
@@ -7501,14 +7501,7 @@ __global__ __launch_bounds__(512, 2) void dma2_bf12_pack_kernel(
     size_t off_nib,
     size_t off_emax,
     size_t off_outliers,
-    uint64_t* __restrict__ overflow_count_ptr,
-    const uint64_t* __restrict__ local_tx_seq,
-    const uint64_t* __restrict__ local_consumed,
-    const uint64_t* __restrict__ local_call_epoch,
-    uint64_t* __restrict__ local_seen_sm_epoch,
-    const uint64_t* __restrict__ local_rendez_flag,
-    uint64_t* __restrict__ peer_rendez_flag,
-    uint64_t* __restrict__ local_rendez_epoch) {
+    uint64_t* __restrict__ overflow_count_ptr) {
   static_assert(sizeof(unsigned long long) == sizeof(uint64_t), "64-bit ULL required");
   const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
   const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
@@ -7591,27 +7584,6 @@ __global__ __launch_bounds__(512, 2) void dma2_bf12_pack_kernel(
     const uint32_t nib_out = nib0 | (nib1 << 8) | (nib2 << 16) | (nib3 << 24);
     dense_sm_u2[lane_idx] = sm_out;
     dense_nib_u32[lane_idx] = nib_out;
-  }
-
-  if constexpr (kCheckPreCopy) {
-    if (bid == 0u && tid == 0u) {
-      if constexpr (kCheckSmEpoch) {
-        const uint64_t cur_sm = ld_cg_u64(local_call_epoch);
-        if (cur_sm != ld_cg_u64(local_seen_sm_epoch)) {
-          st_cg_u64(local_seen_sm_epoch, cur_sm);
-          const uint64_t re = ld_cg_u64(local_rendez_epoch) + 1ull;
-          st_cg_u64(local_rendez_epoch, re);
-          st_rel_sys_u64(peer_rendez_flag, re);
-          while (ld_acq_sys_u64(local_rendez_flag) < re) {
-          }
-        }
-      }
-      const uint64_t prev = ld_cg_u64(local_tx_seq);
-      if (prev > 0ull) {
-        while (ld_acq_sys_u64(local_consumed) < prev) {
-        }
-      }
-    }
   }
 }
 
@@ -7699,6 +7671,1395 @@ __global__ __launch_bounds__(512, 2) void dma2_bf12_unpack_reduce_ack_kernel(
       memcpy(&pv, &raw_u16, sizeof(uint16_t));
       out[eidx] = __hadd(inp[eidx], pv);
     }
+  }
+
+  __syncthreads();
+  if (tid == 0u) {
+    __threadfence();
+    const unsigned int prev = atomicAdd(cta_done_ptr, 1u);
+    if (prev == gdim - 1u) {
+      st_cg_u32(cta_done_ptr, 0u);
+      const uint64_t seq = ld_cg_u64(local_rx_seq);
+      __threadfence_system();
+      st_rel_sys_u64(peer_consumed, seq);
+      if constexpr (kWaitExit) {
+        while (ld_acq_sys_u64(local_consumed) < seq) {
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Wave B10: Fused TP=2 PCIe-IPC & CE-DMA BF12 AllReduce + Wide-Residual
+// Write/Read + RMSNorm (+ OCP/FlashInfer F8_128x4 Swizzled MXFP8 Quant)
+// ============================================================================
+
+struct WideNormParams {
+  const void* streams;
+  const __nv_bfloat16* update;
+  const __nv_bfloat16* extra_update;
+  const float* write_logit;
+  const float* retention_logit;
+  const float* read_logit1;
+  const __nv_bfloat16* weight1;
+  const float* read_logit2;
+  const __nv_bfloat16* weight2;
+  void* new_streams;
+  __nv_bfloat16* out1;
+  uint8_t* q1;
+  uint8_t* scales1;
+  __nv_bfloat16* out2;
+  uint8_t* q2;
+  uint8_t* scales2;
+  size_t streams_row_stride_vec;  // 16B vector stride: stride(0)/4 (FP32) or stride(0)/8 (BF16)
+  size_t extra_row_stride_u4;
+  size_t out1_row_stride_u4;
+  size_t out2_row_stride_u4;
+  float max_forget;
+  float eps1;
+  float eps2;
+  uint32_t M;
+  uint32_t H;
+  uint32_t num_streams;
+  uint8_t store_normed1;
+  uint8_t quantize1;
+  uint8_t store_normed2;
+  uint8_t quantize2;
+};
+
+__device__ __forceinline__ void prefetch_l1(const void* ptr) {
+  asm volatile("prefetch.global.L1 [%0];" :: "l"(ptr));
+}
+
+__device__ __forceinline__ float wide_sigmoid_rn(float z) {
+  return __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-z)));
+}
+
+template <bool kStreamsBf16>
+__device__ __forceinline__ float wide_read_factor(float logit) {
+  const float f = wide_sigmoid_rn(logit);
+  if constexpr (kStreamsBf16) {
+    return __bfloat162float(__float2bfloat16_rn(f));
+  }
+  return f;
+}
+
+__device__ __forceinline__ uint16_t f32x2_to_e4m3x2_rn(float a, float b) {
+#if __CUDA_ARCH__ >= 890
+  uint16_t d;
+  // PTX: cvt.rn.satfinite.e4m3x2.f32 d, src_hi, src_lo -> d[7:0]=src_lo, d[15:8]=src_hi.
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(d) : "f"(b), "f"(a));
+  return d;
+#else
+  (void)a;
+  (void)b;
+  return 0u;
+#endif
+}
+
+__device__ __forceinline__ void unpack_bf16_u4_to_f32x8(
+    uint4 v,
+    float& f0, float& f1, float& f2, float& f3,
+    float& f4, float& f5, float& f6, float& f7) {
+  __nv_bfloat162 h0, h1, h2, h3;
+  memcpy(&h0, &v.x, sizeof(uint32_t));
+  memcpy(&h1, &v.y, sizeof(uint32_t));
+  memcpy(&h2, &v.z, sizeof(uint32_t));
+  memcpy(&h3, &v.w, sizeof(uint32_t));
+  const float2 p0 = __bfloat1622float2(h0);
+  const float2 p1 = __bfloat1622float2(h1);
+  const float2 p2 = __bfloat1622float2(h2);
+  const float2 p3 = __bfloat1622float2(h3);
+  f0 = p0.x; f1 = p0.y;
+  f2 = p1.x; f3 = p1.y;
+  f4 = p2.x; f5 = p2.y;
+  f6 = p3.x; f7 = p3.y;
+}
+
+__device__ __forceinline__ uint4 pack_f32x8_to_bf16_u4(
+    float f0, float f1, float f2, float f3,
+    float f4, float f5, float f6, float f7) {
+  const __nv_bfloat162 h0 = __floats2bfloat162_rn(f0, f1);
+  const __nv_bfloat162 h1 = __floats2bfloat162_rn(f2, f3);
+  const __nv_bfloat162 h2 = __floats2bfloat162_rn(f4, f5);
+  const __nv_bfloat162 h3 = __floats2bfloat162_rn(f6, f7);
+  uint4 v;
+  memcpy(&v.x, &h0, sizeof(uint32_t));
+  memcpy(&v.y, &h1, sizeof(uint32_t));
+  memcpy(&v.z, &h2, sizeof(uint32_t));
+  memcpy(&v.w, &h3, sizeof(uint32_t));
+  return v;
+}
+
+template <bool kStreamsBf16, bool kRead2>
+__device__ __forceinline__ void wide_stream_update_mix_vec8(
+    const void* __restrict__ st_row_ptr,
+    void* __restrict__ nst_row_ptr,
+    uint32_t s,
+    uint32_t col_u4,
+    uint32_t h_u4,
+    float ws,
+    float rs,
+    float f1,
+    float f2,
+    bool do_read2,
+    float u0, float u1, float u2, float u3,
+    float u4, float u5, float u6, float u7,
+    float& m1_0, float& m1_1, float& m1_2, float& m1_3,
+    float& m1_4, float& m1_5, float& m1_6, float& m1_7,
+    float& m2_0, float& m2_1, float& m2_2, float& m2_3,
+    float& m2_4, float& m2_5, float& m2_6, float& m2_7) {
+  if constexpr (kStreamsBf16) {
+    const uint4* st_row = reinterpret_cast<const uint4*>(st_row_ptr);
+    uint4* nst_row = reinterpret_cast<uint4*>(nst_row_ptr);
+    const size_t idx = static_cast<size_t>(s) * static_cast<size_t>(h_u4) + col_u4;
+    float x0, x1, x2, x3, x4, x5, x6, x7;
+    unpack_bf16_u4_to_f32x8(st_row[idx], x0, x1, x2, x3, x4, x5, x6, x7);
+    x0 = fmaf(u0, ws, __fmul_rn(x0, rs));
+    x1 = fmaf(u1, ws, __fmul_rn(x1, rs));
+    x2 = fmaf(u2, ws, __fmul_rn(x2, rs));
+    x3 = fmaf(u3, ws, __fmul_rn(x3, rs));
+    x4 = fmaf(u4, ws, __fmul_rn(x4, rs));
+    x5 = fmaf(u5, ws, __fmul_rn(x5, rs));
+    x6 = fmaf(u6, ws, __fmul_rn(x6, rs));
+    x7 = fmaf(u7, ws, __fmul_rn(x7, rs));
+    const uint4 nx_u4 = pack_f32x8_to_bf16_u4(x0, x1, x2, x3, x4, x5, x6, x7);
+    nst_row[idx] = nx_u4;
+    unpack_bf16_u4_to_f32x8(nx_u4, x0, x1, x2, x3, x4, x5, x6, x7);
+    m1_0 = fmaf(f1, x0, m1_0); m1_1 = fmaf(f1, x1, m1_1);
+    m1_2 = fmaf(f1, x2, m1_2); m1_3 = fmaf(f1, x3, m1_3);
+    m1_4 = fmaf(f1, x4, m1_4); m1_5 = fmaf(f1, x5, m1_5);
+    m1_6 = fmaf(f1, x6, m1_6); m1_7 = fmaf(f1, x7, m1_7);
+    if constexpr (kRead2) {
+      if (do_read2) {
+        m2_0 = fmaf(f2, x0, m2_0); m2_1 = fmaf(f2, x1, m2_1);
+        m2_2 = fmaf(f2, x2, m2_2); m2_3 = fmaf(f2, x3, m2_3);
+        m2_4 = fmaf(f2, x4, m2_4); m2_5 = fmaf(f2, x5, m2_5);
+        m2_6 = fmaf(f2, x6, m2_6); m2_7 = fmaf(f2, x7, m2_7);
+      }
+    }
+  } else {
+    const float4* st_row = reinterpret_cast<const float4*>(st_row_ptr);
+    float4* nst_row = reinterpret_cast<float4*>(nst_row_ptr);
+    const size_t h_f4 = static_cast<size_t>(h_u4) * 2u;
+    const size_t idx = static_cast<size_t>(s) * h_f4 + static_cast<size_t>(col_u4) * 2u;
+    float4 sa = st_row[idx];
+    float4 sb = st_row[idx + 1u];
+    sa.x = fmaf(u0, ws, __fmul_rn(sa.x, rs));
+    sa.y = fmaf(u1, ws, __fmul_rn(sa.y, rs));
+    sa.z = fmaf(u2, ws, __fmul_rn(sa.z, rs));
+    sa.w = fmaf(u3, ws, __fmul_rn(sa.w, rs));
+    sb.x = fmaf(u4, ws, __fmul_rn(sb.x, rs));
+    sb.y = fmaf(u5, ws, __fmul_rn(sb.y, rs));
+    sb.z = fmaf(u6, ws, __fmul_rn(sb.z, rs));
+    sb.w = fmaf(u7, ws, __fmul_rn(sb.w, rs));
+    nst_row[idx] = sa;
+    nst_row[idx + 1u] = sb;
+    m1_0 = fmaf(f1, sa.x, m1_0); m1_1 = fmaf(f1, sa.y, m1_1);
+    m1_2 = fmaf(f1, sa.z, m1_2); m1_3 = fmaf(f1, sa.w, m1_3);
+    m1_4 = fmaf(f1, sb.x, m1_4); m1_5 = fmaf(f1, sb.y, m1_5);
+    m1_6 = fmaf(f1, sb.z, m1_6); m1_7 = fmaf(f1, sb.w, m1_7);
+    if constexpr (kRead2) {
+      if (do_read2) {
+        m2_0 = fmaf(f2, sa.x, m2_0); m2_1 = fmaf(f2, sa.y, m2_1);
+        m2_2 = fmaf(f2, sa.z, m2_2); m2_3 = fmaf(f2, sa.w, m2_3);
+        m2_4 = fmaf(f2, sb.x, m2_4); m2_5 = fmaf(f2, sb.y, m2_5);
+        m2_6 = fmaf(f2, sb.z, m2_6); m2_7 = fmaf(f2, sb.w, m2_7);
+      }
+    }
+  }
+}
+
+template <bool kRead2>
+__device__ __forceinline__ void wide_zero_scale_padding(
+    const WideNormParams& p,
+    uint32_t bid,
+    uint32_t tid,
+    uint32_t bdim,
+    uint32_t gdim) {
+  const uint32_t m_in_tile = p.M & 127u;
+  if (m_in_tile == 0u) return;
+  const uint32_t tile_base = p.M & ~127u;
+  const uint32_t num_groups = p.H >> 5;
+  const uint32_t num_g4 = num_groups >> 2;
+  const size_t tile_byte_off = static_cast<size_t>(tile_base) * static_cast<size_t>(num_groups);
+  // Coalesced F8_128x4 layout: each g4 block is 32 contiguous 16B uint4s (r32 = 0..31),
+  // where lane q in {0,1,2,3} of the uint4 corresponds to row = tile_base + q*32 + r32.
+  // Adjacent threads hit adjacent r32 inside the same g4 -> 100% coalesced 512B stores!
+  const uint32_t total_u4 = num_g4 * 32u;
+  const uint32_t gtid = bid * bdim + tid;
+  const uint32_t gstride = gdim * bdim;
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+  for (uint32_t idx = gtid; idx < total_u4; idx += gstride) {
+    const uint32_t g4 = idx >> 5;
+    const uint32_t r32 = idx & 31u;
+    const size_t off = tile_byte_off + static_cast<size_t>(g4) * 512u + static_cast<size_t>(r32) * 16u;
+    if (r32 >= m_in_tile) {
+      if (p.quantize1) {
+        *reinterpret_cast<uint4*>(p.scales1 + off) = z4;
+      }
+      if constexpr (kRead2) {
+        if (p.quantize2) {
+          *reinterpret_cast<uint4*>(p.scales2 + off) = z4;
+        }
+      }
+    } else {
+      if (p.quantize1) {
+        uint32_t* s1_u32 = reinterpret_cast<uint32_t*>(p.scales1 + off);
+        if (r32 + 32u >= m_in_tile) s1_u32[1] = 0u;
+        if (r32 + 64u >= m_in_tile) s1_u32[2] = 0u;
+        if (r32 + 96u >= m_in_tile) s1_u32[3] = 0u;
+      }
+      if constexpr (kRead2) {
+        if (p.quantize2) {
+          uint32_t* s2_u32 = reinterpret_cast<uint32_t*>(p.scales2 + off);
+          if (r32 + 32u >= m_in_tile) s2_u32[1] = 0u;
+          if (r32 + 64u >= m_in_tile) s2_u32[2] = 0u;
+          if (r32 + 96u >= m_in_tile) s2_u32[3] = 0u;
+        }
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ void wide_mxfp8_store_vec8(
+    uint4 out_bf16_u4,
+    uint2* q_row_u2,
+    uint8_t* scales,
+    uint32_t global_row,
+    uint32_t col_u4,
+    uint32_t num_groups,
+    uint32_t lane,
+    bool valid_col) {
+  float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
+  float y4 = 0.0f, y5 = 0.0f, y6 = 0.0f, y7 = 0.0f;
+  if (valid_col) {
+    unpack_bf16_u4_to_f32x8(out_bf16_u4, y0, y1, y2, y3, y4, y5, y6, y7);
+  }
+  float amax = fmaxf(
+      fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))),
+      fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
+  // 4 consecutive lanes = 32 contiguous elements = 1 MXFP8 group!
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2u, 4));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u, 4));
+
+  const float scaled = __fmul_rn(amax, 1.0f / 448.0f);
+  const uint32_t bits = __float_as_uint(scaled);
+  const uint32_t exponent = (bits >> 23) & 0xFFu;
+  const uint32_t mantissa = bits & 0x7FFFFFu;
+  const uint32_t round_up =
+      ((mantissa != 0u) && ((exponent != 0u) || (mantissa > 0x400000u))) ? 1u : 0u;
+  uint32_t e8m0 = exponent + round_up;
+  if (e8m0 > 254u) e8m0 = 254u;
+  const float inv_scale =
+      (e8m0 == 0u) ? 0.0f : __uint_as_float((254u - e8m0) << 23);
+
+  if (valid_col) {
+    auto clamp_q = [inv_scale](float y) -> float {
+      return fmaxf(fminf(__fmul_rn(y, inv_scale), 448.0f), -448.0f);
+    };
+    const uint16_t p0 = f32x2_to_e4m3x2_rn(clamp_q(y0), clamp_q(y1));
+    const uint16_t p1 = f32x2_to_e4m3x2_rn(clamp_q(y2), clamp_q(y3));
+    const uint16_t p2 = f32x2_to_e4m3x2_rn(clamp_q(y4), clamp_q(y5));
+    const uint16_t p3 = f32x2_to_e4m3x2_rn(clamp_q(y6), clamp_q(y7));
+    uint2 q_val;
+    q_val.x = static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+    q_val.y = static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16);
+    q_row_u2[col_u4] = q_val;
+  }
+
+  // Pack 4 consecutive group scales (g=4k..4k+3) via warp shuffle into 1 aligned uint32_t store.
+  const uint32_t e1 = __shfl_down_sync(0xFFFFFFFFu, e8m0, 4u);
+  const uint32_t e2 = __shfl_down_sync(0xFFFFFFFFu, e8m0, 8u);
+  const uint32_t e3 = __shfl_down_sync(0xFFFFFFFFu, e8m0, 12u);
+  if ((lane & 15u) == 0u && valid_col) {
+    const uint32_t g4 = col_u4 >> 4;
+    const uint32_t packed_sf =
+        (e8m0 & 0xFFu) | ((e1 & 0xFFu) << 8) | ((e2 & 0xFFu) << 16) | ((e3 & 0xFFu) << 24);
+    const size_t sf_base =
+        static_cast<size_t>(g4) * 512u +
+        static_cast<size_t>(global_row & 31u) * 16u +
+        static_cast<size_t>((global_row & 127u) >> 5) * 4u +
+        static_cast<size_t>(global_row >> 7) * 128u * static_cast<size_t>(num_groups);
+    *reinterpret_cast<uint32_t*>(scales + sf_base) = packed_sf;
+  }
+}
+
+// Fused single-pass dual-read RMSNorm + optional MXFP8 quant:
+// Reduces BOTH mix1 (lanes 0..15) and mix2 (lanes 16..31) in ONE single pair of barriers!
+// s_reduce requires 34 floats: [0..15]=ss1 warps, [16..31]=ss2 warps, [32]=inv_rms1, [33]=inv_rms2.
+// Optional cta_done_ptr/call_epoch_ptr allows retiring SM IPC call_epoch right after barrier 2
+// (once all IPC reads are complete) in parallel with output stores, avoiding an extra exit barrier!
+template <bool kRead2, bool kAnyQuant>
+__device__ __forceinline__ void wide_rms_norm_store_dual_single_pass(
+    float m1_0, float m1_1, float m1_2, float m1_3,
+    float m1_4, float m1_5, float m1_6, float m1_7,
+    float m2_0, float m2_1, float m2_2, float m2_3,
+    float m2_4, float m2_5, float m2_6, float m2_7,
+    const WideNormParams& p,
+    float* __restrict__ s_reduce,
+    uint32_t global_row,
+    uint32_t tid,
+    uint32_t bdim,
+    uint32_t gdim,
+    bool do_retire_epoch,
+    uint32_t* __restrict__ cta_done_ptr,
+    uint64_t* __restrict__ call_epoch_ptr,
+    uint64_t retire_epoch) {
+  const uint32_t lane = tid & 31u;
+  const uint32_t warp_id = tid >> 5;
+  const uint32_t num_warps = bdim >> 5;
+
+  // Exact match to wide_residual.py line 71: x = mix.to(w.dtype).to(tl.float32)
+  const uint4 x1_bf16 = pack_f32x8_to_bf16_u4(m1_0, m1_1, m1_2, m1_3, m1_4, m1_5, m1_6, m1_7);
+  float x1_0, x1_1, x1_2, x1_3, x1_4, x1_5, x1_6, x1_7;
+  unpack_bf16_u4_to_f32x8(x1_bf16, x1_0, x1_1, x1_2, x1_3, x1_4, x1_5, x1_6, x1_7);
+
+  float ss1 = __fadd_rn(
+      __fadd_rn(__fadd_rn(__fmul_rn(x1_0, x1_0), __fmul_rn(x1_1, x1_1)),
+                __fadd_rn(__fmul_rn(x1_2, x1_2), __fmul_rn(x1_3, x1_3))),
+      __fadd_rn(__fadd_rn(__fmul_rn(x1_4, x1_4), __fmul_rn(x1_5, x1_5)),
+                __fadd_rn(__fmul_rn(x1_6, x1_6), __fmul_rn(x1_7, x1_7))));
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    ss1 = __fadd_rn(ss1, __shfl_xor_sync(0xFFFFFFFFu, ss1, mask));
+  }
+  if (lane == 0u) {
+    s_reduce[warp_id] = ss1;
+  }
+
+  uint4 x2_bf16{};
+  if constexpr (kRead2) {
+    x2_bf16 = pack_f32x8_to_bf16_u4(m2_0, m2_1, m2_2, m2_3, m2_4, m2_5, m2_6, m2_7);
+    float x2_0, x2_1, x2_2, x2_3, x2_4, x2_5, x2_6, x2_7;
+    unpack_bf16_u4_to_f32x8(x2_bf16, x2_0, x2_1, x2_2, x2_3, x2_4, x2_5, x2_6, x2_7);
+    float ss2 = __fadd_rn(
+        __fadd_rn(__fadd_rn(__fmul_rn(x2_0, x2_0), __fmul_rn(x2_1, x2_1)),
+                  __fadd_rn(__fmul_rn(x2_2, x2_2), __fmul_rn(x2_3, x2_3))),
+        __fadd_rn(__fadd_rn(__fmul_rn(x2_4, x2_4), __fmul_rn(x2_5, x2_5)),
+                  __fadd_rn(__fmul_rn(x2_6, x2_6), __fmul_rn(x2_7, x2_7))));
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      ss2 = __fadd_rn(ss2, __shfl_xor_sync(0xFFFFFFFFu, ss2, mask));
+    }
+    if (lane == 0u) {
+      s_reduce[16u + warp_id] = ss2;
+    }
+  }
+
+  // Overlap L2-resident weight load(s) with block reduction barriers!
+  const uint4 w1_u4 = reinterpret_cast<const uint4*>(p.weight1)[tid];
+  uint4 w2_u4{};
+  if constexpr (kRead2) {
+    w2_u4 = reinterpret_cast<const uint4*>(p.weight2)[tid];
+  }
+
+  __syncthreads();
+
+  if (warp_id == 0u) {
+    if constexpr (kRead2) {
+      // Lanes 0..15 reduce mix1, lanes 16..31 reduce mix2 in parallel!
+      const uint32_t half_lane = lane & 15u;
+      const uint32_t base_off = (lane >= 16u) ? 16u : 0u;
+      float v = (half_lane < num_warps) ? s_reduce[base_off + half_lane] : 0.0f;
+#pragma unroll
+      for (int mask = 8; mask > 0; mask >>= 1) {
+        v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, mask, 16));
+      }
+      if (lane == 0u) {
+        s_reduce[32u] = rsqrtf(__fadd_rn(__fdiv_rn(v, static_cast<float>(p.H)), p.eps1));
+      } else if (lane == 16u) {
+        s_reduce[33u] = rsqrtf(__fadd_rn(__fdiv_rn(v, static_cast<float>(p.H)), p.eps2));
+      }
+    } else {
+      float v = (lane < num_warps) ? s_reduce[lane] : 0.0f;
+#pragma unroll
+      for (int mask = 8; mask > 0; mask >>= 1) {
+        v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, mask));
+      }
+      if (lane == 0u) {
+        s_reduce[32u] = rsqrtf(__fadd_rn(__fdiv_rn(v, static_cast<float>(p.H)), p.eps1));
+      }
+    }
+  }
+
+  __syncthreads();
+
+  // All IPC slot/epoch reads finished prior to the reduction barriers; retire call_epoch
+  // in parallel with output stores (no extra exit __syncthreads() or __threadfence()!).
+  if (do_retire_epoch && tid == 0u) {
+    const unsigned int prev = atomicAdd(cta_done_ptr, 1u);
+    if (prev == gdim - 1u) {
+      st_cg_u32(cta_done_ptr, 0u);
+      st_cg_u64(call_epoch_ptr, retire_epoch);
+      __threadfence();
+    }
+  }
+
+  const float inv_rms1 = s_reduce[32u];
+  const size_t q_row_off = static_cast<size_t>(global_row) * static_cast<size_t>(bdim);
+  {
+    float w0, w1, w2, w3, w4, w5, w6, w7;
+    unpack_bf16_u4_to_f32x8(w1_u4, w0, w1, w2, w3, w4, w5, w6, w7);
+    const uint4 out1_val = pack_f32x8_to_bf16_u4(
+        __fmul_rn(__fmul_rn(x1_0, inv_rms1), w0),
+        __fmul_rn(__fmul_rn(x1_1, inv_rms1), w1),
+        __fmul_rn(__fmul_rn(x1_2, inv_rms1), w2),
+        __fmul_rn(__fmul_rn(x1_3, inv_rms1), w3),
+        __fmul_rn(__fmul_rn(x1_4, inv_rms1), w4),
+        __fmul_rn(__fmul_rn(x1_5, inv_rms1), w5),
+        __fmul_rn(__fmul_rn(x1_6, inv_rms1), w6),
+        __fmul_rn(__fmul_rn(x1_7, inv_rms1), w7));
+    if (p.store_normed1) {
+      reinterpret_cast<uint4*>(p.out1)
+          [static_cast<size_t>(global_row) * p.out1_row_stride_u4 + tid] = out1_val;
+    }
+    if constexpr (kAnyQuant) {
+      if (p.quantize1) {
+        wide_mxfp8_store_vec8(
+            out1_val,
+            reinterpret_cast<uint2*>(p.q1) + q_row_off,
+            p.scales1,
+            global_row,
+            tid,
+            p.H >> 5,
+            lane,
+            true);
+      }
+    }
+  }
+
+  if constexpr (kRead2) {
+    const float inv_rms2 = s_reduce[33u];
+    float x2_0, x2_1, x2_2, x2_3, x2_4, x2_5, x2_6, x2_7;
+    float w0, w1, w2, w3, w4, w5, w6, w7;
+    unpack_bf16_u4_to_f32x8(x2_bf16, x2_0, x2_1, x2_2, x2_3, x2_4, x2_5, x2_6, x2_7);
+    unpack_bf16_u4_to_f32x8(w2_u4, w0, w1, w2, w3, w4, w5, w6, w7);
+    const uint4 out2_val = pack_f32x8_to_bf16_u4(
+        __fmul_rn(__fmul_rn(x2_0, inv_rms2), w0),
+        __fmul_rn(__fmul_rn(x2_1, inv_rms2), w1),
+        __fmul_rn(__fmul_rn(x2_2, inv_rms2), w2),
+        __fmul_rn(__fmul_rn(x2_3, inv_rms2), w3),
+        __fmul_rn(__fmul_rn(x2_4, inv_rms2), w4),
+        __fmul_rn(__fmul_rn(x2_5, inv_rms2), w5),
+        __fmul_rn(__fmul_rn(x2_6, inv_rms2), w6),
+        __fmul_rn(__fmul_rn(x2_7, inv_rms2), w7));
+    if (p.store_normed2) {
+      reinterpret_cast<uint4*>(p.out2)
+          [static_cast<size_t>(global_row) * p.out2_row_stride_u4 + tid] = out2_val;
+    }
+    if constexpr (kAnyQuant) {
+      if (p.quantize2) {
+        wide_mxfp8_store_vec8(
+            out2_val,
+            reinterpret_cast<uint2*>(p.q2) + q_row_off,
+            p.scales2,
+            global_row,
+            tid,
+            p.H >> 5,
+            lane,
+            true);
+      }
+    }
+  }
+}
+
+// Helper for general multi-pass RMSNorm pass 2 from BF16 SMEM s_mix_u4[H/8].
+template <bool kAnyQuant>
+__device__ __forceinline__ void wide_rms_norm_store_from_smem(
+    const uint4* __restrict__ s_mix_u4,
+    const uint4* __restrict__ weight_u4,
+    uint4* __restrict__ out_row_u4,
+    uint2* __restrict__ q_row_u2,
+    uint8_t* __restrict__ scales,
+    float* __restrict__ s_reduce,
+    float local_ss,
+    uint32_t global_row,
+    uint32_t H,
+    uint32_t h_u4,
+    float eps,
+    bool store_normed,
+    bool quantize,
+    uint32_t tid,
+    uint32_t bdim) {
+  float ss = local_ss;
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    ss = __fadd_rn(ss, __shfl_xor_sync(0xFFFFFFFFu, ss, mask));
+  }
+  const uint32_t lane = tid & 31u;
+  const uint32_t warp_id = tid >> 5;
+  const uint32_t num_warps = bdim >> 5;
+  if (lane == 0u) {
+    s_reduce[warp_id] = ss;
+  }
+  __syncthreads();
+  if (warp_id == 0u) {
+    float v = (lane < num_warps) ? s_reduce[lane] : 0.0f;
+#pragma unroll
+    for (int mask = 8; mask > 0; mask >>= 1) {
+      v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, mask));
+    }
+    if (lane == 0u) {
+      const float var = __fdiv_rn(v, static_cast<float>(H));
+      s_reduce[16] = rsqrtf(__fadd_rn(var, eps));
+    }
+  }
+  __syncthreads();
+  const float inv_rms = s_reduce[16];
+  const uint32_t num_groups = H >> 5;
+
+  for (uint32_t base = 0u; base < h_u4; base += bdim) {
+    const uint32_t col_u4 = base + tid;
+    const bool valid = (col_u4 < h_u4);
+    uint4 out_u4_val{};
+    if (valid) {
+      float x0, x1, x2, x3, x4, x5, x6, x7;
+      float w0, w1, w2, w3, w4, w5, w6, w7;
+      unpack_bf16_u4_to_f32x8(s_mix_u4[col_u4], x0, x1, x2, x3, x4, x5, x6, x7);
+      unpack_bf16_u4_to_f32x8(weight_u4[col_u4], w0, w1, w2, w3, w4, w5, w6, w7);
+      out_u4_val = pack_f32x8_to_bf16_u4(
+          __fmul_rn(__fmul_rn(x0, inv_rms), w0),
+          __fmul_rn(__fmul_rn(x1, inv_rms), w1),
+          __fmul_rn(__fmul_rn(x2, inv_rms), w2),
+          __fmul_rn(__fmul_rn(x3, inv_rms), w3),
+          __fmul_rn(__fmul_rn(x4, inv_rms), w4),
+          __fmul_rn(__fmul_rn(x5, inv_rms), w5),
+          __fmul_rn(__fmul_rn(x6, inv_rms), w6),
+          __fmul_rn(__fmul_rn(x7, inv_rms), w7));
+      if (store_normed) {
+        out_row_u4[col_u4] = out_u4_val;
+      }
+    }
+    if constexpr (kAnyQuant) {
+      if (quantize) {
+        wide_mxfp8_store_vec8(
+            out_u4_val, q_row_u2, scales, global_row, col_u4, num_groups, lane, valid);
+      }
+    }
+  }
+}
+
+// ---- Kernel B1: 1-Shot Decode Fast Path (H % 256 == 0, H <= 4096, NUM_STREAMS in {3, 4}) ----
+// Supports both BF16 streams (kStreamsBf16=true, 1x uint4/thread -> 2x less HBM traffic) and
+// FP32 streams (kStreamsBf16=false, 2x float4/thread).
+// blockDim.x = H / 8 (384 threads for H = 3072), only 4 CTA barriers total for M <= gdim:
+//   Phase 1: Broadcast-load call_epoch (no barrier), push update row(s) via st.global.wt.v4.u32,
+//            BARRIER 1, release per-CTA flag.
+//   Phase 2: OVERLAPPED WITH PCIe WIRE LATENCY — Warp 1 computes parallel logit sigmoids,
+//            non-blocking 1-inst/thread L1 prefetch of streams[0..kNumStreams-1] & extra_update (0 extra regs,
+//            0 stall on tid==0!), coalesced 16B scale-pad zeroing.
+//   Phase 3: tid==0 acquires peer flag + BARRIER 2 + ld.global.cv.v4.u32 + IEEE BF16 __hadd2 +
+//            stream-by-stream write/store + fused dual-read RMSNorm (BARRIERS 3 & 4) + epoch retire.
+template <bool kStreamsBf16, bool kRead2, bool kAnyQuant, bool kUsePdl, int kNumStreams = 4>
+__global__ __launch_bounds__(512, 1) void tp2_ar_wide_norm_1shot_fast_kernel(
+    WideNormParams p,
+    uint4* __restrict__ local_buf,
+    uint4* __restrict__ peer_buf,
+    uint8_t* __restrict__ local_flags,
+    uint8_t* __restrict__ peer_flags,
+    uint64_t* __restrict__ call_epoch_ptr,
+    uint32_t* __restrict__ cta_done_ptr,
+    uint32_t slot_stride_packs) {
+  const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t bdim = static_cast<uint32_t>(blockDim.x);  // == H / 8
+  const uint32_t gdim = static_cast<uint32_t>(gridDim.x);
+  const uint32_t h_u4 = bdim;
+  const uint32_t h_f4 = h_u4 * 2u;
+
+  uint64_t* const local_flag = flag_ptr_for_cta(local_flags, static_cast<int>(bid));
+  uint64_t* const peer_flag = flag_ptr_for_cta(peer_flags, static_cast<int>(bid));
+
+  __shared__ float s_w[4];
+  __shared__ float s_r[4];
+  __shared__ float s_f1[4];
+  __shared__ float s_f2[4];
+  __shared__ float s_reduce[34];
+
+#if __CUDA_ARCH__ >= 900
+  if constexpr (kUsePdl) {
+    asm volatile("griddepcontrol.wait;");
+  }
+#endif
+
+  // ---- Phase 1: Immediate PCIe push of update row(s) + release CTA flag (0 pre-push barriers!) ----
+  const uint64_t e = ld_cg_u64(call_epoch_ptr) + 1ull;
+  const size_t slot_off =
+      (e & 1ull) ? static_cast<size_t>(slot_stride_packs) : static_cast<size_t>(0);
+  const uint4* upd_all = reinterpret_cast<const uint4*>(p.update);
+
+  const size_t row0_pack_off = static_cast<size_t>(bid) * static_cast<size_t>(h_u4);
+  const uint4 local_u0 = upd_all[row0_pack_off + tid];
+  st_wt_u4(peer_buf + slot_off + row0_pack_off + tid, local_u0);
+  for (uint32_t row = bid + gdim; row < p.M; row += gdim) {
+    const size_t r_off = static_cast<size_t>(row) * static_cast<size_t>(h_u4);
+    st_wt_u4(peer_buf + slot_off + r_off + tid, upd_all[r_off + tid]);
+  }
+  __syncthreads();
+  if (tid == 0u) {
+    st_rel_sys_u64(peer_flag, e);
+  }
+
+  // ---- Phase 2 (OVERLAPPED WITH PCIe WIRE LATENCY): Warp-1 sigmoids + L1 prefetch + pad zero ----
+  // Keep Warp 0 (tid == 0) completely free to poll local_flag immediately!
+  const uint32_t sig_base = (bdim >= 64u) ? 32u : 0u;
+  if (tid >= sig_base && tid < sig_base + 16u) {
+    const uint32_t idx = tid - sig_base;
+    const uint32_t s = idx & 3u;
+    const uint32_t kind = idx >> 2;
+    if (s < static_cast<uint32_t>(kNumStreams)) {
+      if (kind == 0u) {
+        s_w[s] = __fmul_rn(wide_sigmoid_rn(p.write_logit[s]), 2.0f);
+      } else if (kind == 1u) {
+        s_r[s] = fmaf(wide_sigmoid_rn(-p.retention_logit[s]), -p.max_forget, 1.0f);
+      } else if (kind == 2u) {
+        s_f1[s] = wide_read_factor<kStreamsBf16>(p.read_logit1[s]);
+      } else if constexpr (kRead2) {
+        s_f2[s] = wide_read_factor<kStreamsBf16>(p.read_logit2[s]);
+      }
+    }
+  }
+
+  if (tid != 0u) {
+    if constexpr (kStreamsBf16) {
+      // 1 non-blocking L1 prefetch per thread covers all kNumStreams BF16 streams (128B lines)
+      // plus extra_update with zero duplicate cache-line prefetches and 0 extra regs!
+      const uint4* st_row0 =
+          reinterpret_cast<const uint4*>(p.streams) +
+          static_cast<size_t>(bid) * p.streams_row_stride_vec;
+      const uint32_t lane8 = tid & 7u;
+      const uint32_t pf_c = tid & ~7u;
+      if (lane8 < static_cast<uint32_t>(kNumStreams)) {
+        prefetch_l1(st_row0 + static_cast<size_t>(lane8) * h_u4 + pf_c);
+      } else if (tid == 4u) {
+        prefetch_l1(st_row0);  // stream 0 cache line 0 skipped by tid == 0
+      } else if (p.extra_update != nullptr && lane8 == 7u) {
+        prefetch_l1(reinterpret_cast<const uint4*>(p.extra_update) +
+                    static_cast<size_t>(bid) * p.extra_row_stride_u4 + pf_c);
+      }
+    } else {
+      // 1 non-blocking L1 prefetch per thread covers all kNumStreams FP32 streams (128B lines, 0 regs)!
+      const float4* st_row0 =
+          reinterpret_cast<const float4*>(p.streams) +
+          static_cast<size_t>(bid) * p.streams_row_stride_vec;
+      const uint32_t pf_s = tid & 3u;
+      const uint32_t pf_c = (tid & ~3u) * 2u;
+      if (pf_s < static_cast<uint32_t>(kNumStreams)) {
+        prefetch_l1(st_row0 + pf_s * h_f4 + pf_c);
+      }
+      if (tid == 4u) {
+        prefetch_l1(st_row0);  // stream 0 cache line 0 skipped by tid == 0
+      }
+      if (p.extra_update != nullptr && (tid & 7u) == 1u) {
+        prefetch_l1(reinterpret_cast<const uint4*>(p.extra_update) +
+                    static_cast<size_t>(bid) * p.extra_row_stride_u4 + (tid & ~7u));
+      }
+    }
+  }
+
+  if constexpr (kAnyQuant) {
+    if (tid >= 32u || bdim < 64u) {
+      const uint32_t eff_bdim = (bdim >= 64u) ? (bdim - 32u) : bdim;
+      const uint32_t eff_tid = (bdim >= 64u) ? (tid - 32u) : tid;
+      wide_zero_scale_padding<kRead2>(p, bid, eff_tid, eff_bdim, gdim);
+    }
+  }
+
+  // ---- Phase 3: Acquire peer flag + exact BF16 reduce + WideNorm (+ MXFP8) ----
+  if (tid == 0u) {
+    while (ld_acq_sys_u64(local_flag) < e) {
+    }
+  }
+  __syncthreads();
+
+  const size_t nst_h_vec =
+      static_cast<size_t>(kNumStreams) * static_cast<size_t>(kStreamsBf16 ? h_u4 : h_f4);
+  for (uint32_t row = bid; row < p.M; row += gdim) {
+    const size_t row_pack_off = static_cast<size_t>(row) * static_cast<size_t>(h_u4);
+    const uint4 local_u = (row == bid) ? local_u0 : upd_all[row_pack_off + tid];
+    const uint4 peer_u = ld_cv_u4(local_buf + slot_off + row_pack_off + tid);
+    const uint4 red_u = add_bf16_u4(local_u, peer_u);
+
+    float u0, u1, u2, u3, u4, u5, u6, u7;
+    unpack_bf16_u4_to_f32x8(red_u, u0, u1, u2, u3, u4, u5, u6, u7);
+    if (p.extra_update != nullptr) {
+      const uint4 extra_u = reinterpret_cast<const uint4*>(p.extra_update)
+          [static_cast<size_t>(row) * p.extra_row_stride_u4 + tid];
+      float e0, e1, e2, e3, e4, e5, e6, e7;
+      unpack_bf16_u4_to_f32x8(extra_u, e0, e1, e2, e3, e4, e5, e6, e7);
+      u0 = __fadd_rn(u0, e0); u1 = __fadd_rn(u1, e1);
+      u2 = __fadd_rn(u2, e2); u3 = __fadd_rn(u3, e3);
+      u4 = __fadd_rn(u4, e4); u5 = __fadd_rn(u5, e5);
+      u6 = __fadd_rn(u6, e6); u7 = __fadd_rn(u7, e7);
+    }
+
+    const void* st_row_ptr =
+        reinterpret_cast<const uint4*>(p.streams) +
+        static_cast<size_t>(row) * p.streams_row_stride_vec;
+    void* nst_row_ptr =
+        reinterpret_cast<uint4*>(p.new_streams) + static_cast<size_t>(row) * nst_h_vec;
+
+    float m1_0 = 0.0f, m1_1 = 0.0f, m1_2 = 0.0f, m1_3 = 0.0f;
+    float m1_4 = 0.0f, m1_5 = 0.0f, m1_6 = 0.0f, m1_7 = 0.0f;
+    float m2_0 = 0.0f, m2_1 = 0.0f, m2_2 = 0.0f, m2_3 = 0.0f;
+    float m2_4 = 0.0f, m2_5 = 0.0f, m2_6 = 0.0f, m2_7 = 0.0f;
+
+#pragma unroll
+    for (uint32_t s = 0u; s < static_cast<uint32_t>(kNumStreams); ++s) {
+      wide_stream_update_mix_vec8<kStreamsBf16, kRead2>(
+          st_row_ptr, nst_row_ptr, s, tid, h_u4,
+          s_w[s], s_r[s], s_f1[s], kRead2 ? s_f2[s] : 0.0f,
+          kRead2,
+          u0, u1, u2, u3, u4, u5, u6, u7,
+          m1_0, m1_1, m1_2, m1_3, m1_4, m1_5, m1_6, m1_7,
+          m2_0, m2_1, m2_2, m2_3, m2_4, m2_5, m2_6, m2_7);
+    }
+
+    const bool is_last_row = (row + gdim >= p.M);
+    wide_rms_norm_store_dual_single_pass<kRead2, kAnyQuant>(
+        m1_0, m1_1, m1_2, m1_3, m1_4, m1_5, m1_6, m1_7,
+        m2_0, m2_1, m2_2, m2_3, m2_4, m2_5, m2_6, m2_7,
+        p,
+        s_reduce,
+        row,
+        tid,
+        bdim,
+        gdim,
+        is_last_row,
+        cta_done_ptr,
+        call_epoch_ptr,
+        e);
+  }
+
+#if __CUDA_ARCH__ >= 900
+  if constexpr (kUsePdl) {
+    asm volatile("griddepcontrol.launch_dependents;");
+  }
+#endif
+}
+
+// ---- Kernel B2: General SM PCIe-IPC Fused AllReduce + WideNorm (arbitrary M, H%32==0, S<=8) ----
+template <bool kStreamsBf16, bool kUsePdl>
+__global__ __launch_bounds__(256, 2) void tp2_ar_wide_norm_sm_general_kernel(
+    WideNormParams p,
+    uint4* __restrict__ local_buf,
+    uint4* __restrict__ peer_buf,
+    uint8_t* __restrict__ local_flags,
+    uint8_t* __restrict__ peer_flags,
+    uint64_t* __restrict__ call_epoch_ptr,
+    uint32_t* __restrict__ cta_done_ptr,
+    uint32_t slot_stride_packs,
+    uint32_t row_offset,
+    uint32_t chunk_rows,
+    bool is_last_chunk) {
+  extern __shared__ uint4 s_dyn[];
+  const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t bdim = static_cast<uint32_t>(blockDim.x);  // 256
+  const uint32_t gdim = static_cast<uint32_t>(gridDim.x);
+  const uint32_t h_u4 = p.H >> 3;
+  const uint32_t h_f4 = p.H >> 2;
+  const uint32_t nst = p.num_streams;
+  const bool read2 = (p.read_logit2 != nullptr);
+
+  uint4* const s_mix1_u4 = s_dyn;
+  uint4* const s_mix2_u4 = s_dyn + h_u4;
+
+  uint64_t* const local_flag = flag_ptr_for_cta(local_flags, static_cast<int>(bid));
+  uint64_t* const peer_flag = flag_ptr_for_cta(peer_flags, static_cast<int>(bid));
+
+  __shared__ uint64_t s_epoch;
+  __shared__ float s_w[8];
+  __shared__ float s_r[8];
+  __shared__ float s_f1[8];
+  __shared__ float s_f2[8];
+  __shared__ float s_reduce[17];
+
+  if (tid < nst) {
+    s_w[tid] = __fmul_rn(wide_sigmoid_rn(p.write_logit[tid]), 2.0f);
+    s_r[tid] = fmaf(wide_sigmoid_rn(-p.retention_logit[tid]), -p.max_forget, 1.0f);
+    s_f1[tid] = wide_read_factor<kStreamsBf16>(p.read_logit1[tid]);
+    if (read2) {
+      s_f2[tid] = wide_read_factor<kStreamsBf16>(p.read_logit2[tid]);
+    }
+  }
+
+#if __CUDA_ARCH__ >= 900
+  if constexpr (kUsePdl) {
+    asm volatile("griddepcontrol.wait;");
+  }
+#endif
+
+  if (tid == 0u) {
+    s_epoch = ld_cg_u64(call_epoch_ptr) + 1ull;
+  }
+  __syncthreads();
+
+  const uint64_t e = s_epoch;
+  const size_t slot_off =
+      (e & 1ull) ? static_cast<size_t>(slot_stride_packs) : static_cast<size_t>(0);
+
+  // Phase 1: Push all rows owned by this CTA.
+  const uint4* upd_all = reinterpret_cast<const uint4*>(p.update);
+  for (uint32_t lr = bid; lr < chunk_rows; lr += gdim) {
+    const uint32_t gr = row_offset + lr;
+    const uint4* src_row = upd_all + static_cast<size_t>(gr) * h_u4;
+    uint4* dst_row = peer_buf + slot_off + static_cast<size_t>(lr) * h_u4;
+    for (uint32_t c = tid; c < h_u4; c += bdim) {
+      st_wt_u4(dst_row + c, src_row[c]);
+    }
+  }
+  __syncthreads();
+  if (tid == 0u) {
+    st_rel_sys_u64(peer_flag, e);
+  }
+
+  // Phase 2: Zero trailing scale padding rows while peer push is in flight.
+  if (is_last_chunk && (p.quantize1 || (read2 && p.quantize2))) {
+    wide_zero_scale_padding<true>(p, bid, tid, bdim, gdim);
+  }
+
+  // Phase 3: Acquire peer flag + row-by-row WideNorm (+ MXFP8).
+  if (tid == 0u) {
+    while (ld_acq_sys_u64(local_flag) < e) {
+    }
+  }
+  __syncthreads();
+
+  const size_t nst_h_vec =
+      static_cast<size_t>(nst) * static_cast<size_t>(kStreamsBf16 ? h_u4 : h_f4);
+  for (uint32_t lr = bid; lr < chunk_rows; lr += gdim) {
+    const uint32_t gr = row_offset + lr;
+    const uint4* loc_row = upd_all + static_cast<size_t>(gr) * h_u4;
+    const uint4* peer_row = local_buf + slot_off + static_cast<size_t>(lr) * h_u4;
+    const uint4* ext_row =
+        (p.extra_update != nullptr)
+            ? reinterpret_cast<const uint4*>(p.extra_update) +
+                  static_cast<size_t>(gr) * p.extra_row_stride_u4
+            : nullptr;
+    const void* st_row_ptr =
+        reinterpret_cast<const uint4*>(p.streams) +
+        static_cast<size_t>(gr) * p.streams_row_stride_vec;
+    void* nst_row_ptr =
+        reinterpret_cast<uint4*>(p.new_streams) + static_cast<size_t>(gr) * nst_h_vec;
+
+    float ss1 = 0.0f;
+    float ss2 = 0.0f;
+    for (uint32_t c = tid; c < h_u4; c += bdim) {
+      const uint4 red_u = add_bf16_u4(loc_row[c], ld_cv_u4(peer_row + c));
+      float u0, u1, u2, u3, u4, u5, u6, u7;
+      unpack_bf16_u4_to_f32x8(red_u, u0, u1, u2, u3, u4, u5, u6, u7);
+      if (ext_row != nullptr) {
+        float e0, e1, e2, e3, e4, e5, e6, e7;
+        unpack_bf16_u4_to_f32x8(ext_row[c], e0, e1, e2, e3, e4, e5, e6, e7);
+        u0 = __fadd_rn(u0, e0); u1 = __fadd_rn(u1, e1);
+        u2 = __fadd_rn(u2, e2); u3 = __fadd_rn(u3, e3);
+        u4 = __fadd_rn(u4, e4); u5 = __fadd_rn(u5, e5);
+        u6 = __fadd_rn(u6, e6); u7 = __fadd_rn(u7, e7);
+      }
+
+      float m1_0 = 0.0f, m1_1 = 0.0f, m1_2 = 0.0f, m1_3 = 0.0f;
+      float m1_4 = 0.0f, m1_5 = 0.0f, m1_6 = 0.0f, m1_7 = 0.0f;
+      float m2_0 = 0.0f, m2_1 = 0.0f, m2_2 = 0.0f, m2_3 = 0.0f;
+      float m2_4 = 0.0f, m2_5 = 0.0f, m2_6 = 0.0f, m2_7 = 0.0f;
+      for (uint32_t s = 0u; s < nst; ++s) {
+        wide_stream_update_mix_vec8<kStreamsBf16, true>(
+            st_row_ptr, nst_row_ptr, s, c, h_u4,
+            s_w[s], s_r[s], s_f1[s], read2 ? s_f2[s] : 0.0f,
+            read2,
+            u0, u1, u2, u3, u4, u5, u6, u7,
+            m1_0, m1_1, m1_2, m1_3, m1_4, m1_5, m1_6, m1_7,
+            m2_0, m2_1, m2_2, m2_3, m2_4, m2_5, m2_6, m2_7);
+      }
+
+      const uint4 x1_bf16 = pack_f32x8_to_bf16_u4(
+          m1_0, m1_1, m1_2, m1_3, m1_4, m1_5, m1_6, m1_7);
+      s_mix1_u4[c] = x1_bf16;
+      float x0, x1, x2, x3, x4, x5, x6, x7;
+      unpack_bf16_u4_to_f32x8(x1_bf16, x0, x1, x2, x3, x4, x5, x6, x7);
+      ss1 = __fadd_rn(
+          ss1,
+          __fadd_rn(
+              __fadd_rn(__fadd_rn(__fmul_rn(x0, x0), __fmul_rn(x1, x1)),
+                        __fadd_rn(__fmul_rn(x2, x2), __fmul_rn(x3, x3))),
+              __fadd_rn(__fadd_rn(__fmul_rn(x4, x4), __fmul_rn(x5, x5)),
+                        __fadd_rn(__fmul_rn(x6, x6), __fmul_rn(x7, x7)))));
+      if (read2) {
+        const uint4 x2_bf16 = pack_f32x8_to_bf16_u4(
+            m2_0, m2_1, m2_2, m2_3, m2_4, m2_5, m2_6, m2_7);
+        s_mix2_u4[c] = x2_bf16;
+        unpack_bf16_u4_to_f32x8(x2_bf16, x0, x1, x2, x3, x4, x5, x6, x7);
+        ss2 = __fadd_rn(
+            ss2,
+            __fadd_rn(
+                __fadd_rn(__fadd_rn(__fmul_rn(x0, x0), __fmul_rn(x1, x1)),
+                          __fadd_rn(__fmul_rn(x2, x2), __fmul_rn(x3, x3))),
+                __fadd_rn(__fadd_rn(__fmul_rn(x4, x4), __fmul_rn(x5, x5)),
+                          __fadd_rn(__fmul_rn(x6, x6), __fmul_rn(x7, x7)))));
+      }
+    }
+
+    const size_t q_row_off = static_cast<size_t>(gr) * h_u4;
+    wide_rms_norm_store_from_smem<true>(
+        s_mix1_u4,
+        reinterpret_cast<const uint4*>(p.weight1),
+        p.store_normed1
+            ? reinterpret_cast<uint4*>(p.out1) + static_cast<size_t>(gr) * p.out1_row_stride_u4
+            : nullptr,
+        p.quantize1 ? reinterpret_cast<uint2*>(p.q1) + q_row_off : nullptr,
+        p.scales1,
+        s_reduce,
+        ss1,
+        gr,
+        p.H,
+        h_u4,
+        p.eps1,
+        p.store_normed1 != 0u,
+        p.quantize1 != 0u,
+        tid,
+        bdim);
+
+    if (read2) {
+      wide_rms_norm_store_from_smem<true>(
+          s_mix2_u4,
+          reinterpret_cast<const uint4*>(p.weight2),
+          p.store_normed2
+              ? reinterpret_cast<uint4*>(p.out2) + static_cast<size_t>(gr) * p.out2_row_stride_u4
+              : nullptr,
+          p.quantize2 ? reinterpret_cast<uint2*>(p.q2) + q_row_off : nullptr,
+          p.scales2,
+          s_reduce,
+          ss2,
+          gr,
+          p.H,
+          h_u4,
+          p.eps2,
+          p.store_normed2 != 0u,
+          p.quantize2 != 0u,
+          tid,
+          bdim);
+    }
+    __syncthreads();
+  }
+
+  __syncthreads();
+  if (tid == 0u) {
+    __threadfence();
+    const unsigned int prev = atomicAdd(cta_done_ptr, 1u);
+    if (prev == gdim - 1u) {
+      st_cg_u32(cta_done_ptr, 0u);
+      st_cg_u64(call_epoch_ptr, e);
+      __threadfence();
+    }
+  }
+#if __CUDA_ARCH__ >= 900
+  if constexpr (kUsePdl) {
+    __syncthreads();
+    asm volatile("griddepcontrol.launch_dependents;");
+  }
+#endif
+}
+
+// ---- Kernel C1: Fused Prefill CE-DMA BF12 Unpack + WideNorm Fast Path ----
+// For H % 256 == 0, H <= 4096, NUM_STREAMS in {3, 4}, blockDim.x = H / 8 (384 for H = 3072).
+// Fast path (no outliers in row): 0 SMEM traffic, 0 staging VRAM, pure registers!
+// Outlier row path: patches matching outliers in 6 KiB SMEM s_peer_u16[H] -> 100% bit-exact!
+template <bool kStreamsBf16, bool kRead2, bool kAnyQuant, bool kWaitExit, int kNumStreams = 4>
+__global__ __launch_bounds__(512, 1) void dma2_bf12_unpack_wide_norm_fast_ack_kernel(
+    WideNormParams p,
+    const uint8_t* __restrict__ peer_packed_base,
+    uint32_t row_offset,
+    uint32_t chunk_rows,
+    uint32_t outlier_cap,
+    size_t off_sm,
+    size_t off_nib,
+    size_t off_emax,
+    size_t off_outliers,
+    bool is_last_chunk,
+    const uint64_t* __restrict__ local_rx_seq,
+    uint32_t* __restrict__ cta_done_ptr,
+    uint64_t* __restrict__ peer_consumed,
+    const uint64_t* __restrict__ local_consumed) {
+  extern __shared__ uint16_t s_peer_u16[];
+  const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t bdim = static_cast<uint32_t>(blockDim.x);  // == H / 8
+  const uint32_t gdim = static_cast<uint32_t>(gridDim.x);
+  const uint32_t h_u4 = bdim;
+  const uint32_t h_f4 = h_u4 * 2u;
+  const uint32_t sub_l = tid & 3u;
+
+  __shared__ float s_w[4];
+  __shared__ float s_r[4];
+  __shared__ float s_f1[4];
+  __shared__ float s_f2[4];
+  __shared__ float s_reduce[34];
+
+  if (tid < 16u) {
+    const uint32_t s = tid & 3u;
+    const uint32_t kind = tid >> 2;
+    if (s < static_cast<uint32_t>(kNumStreams)) {
+      if (kind == 0u) {
+        s_w[s] = __fmul_rn(wide_sigmoid_rn(p.write_logit[s]), 2.0f);
+      } else if (kind == 1u) {
+        s_r[s] = fmaf(wide_sigmoid_rn(-p.retention_logit[s]), -p.max_forget, 1.0f);
+      } else if (kind == 2u) {
+        s_f1[s] = wide_read_factor<kStreamsBf16>(p.read_logit1[s]);
+      } else if constexpr (kRead2) {
+        s_f2[s] = wide_read_factor<kStreamsBf16>(p.read_logit2[s]);
+      }
+    }
+  }
+  __syncthreads();
+
+  const uint2* dense_sm_u2 = reinterpret_cast<const uint2*>(peer_packed_base + off_sm);
+  const uint32_t* dense_nib_u32 = reinterpret_cast<const uint32_t*>(peer_packed_base + off_nib);
+  const uint8_t* emax_in = peer_packed_base + off_emax;
+  const uint64_t* outliers_ptr =
+      reinterpret_cast<const uint64_t*>(peer_packed_base + off_outliers);
+  const uint4* upd_all = reinterpret_cast<const uint4*>(p.update);
+  const size_t nst_h_vec =
+      static_cast<size_t>(kNumStreams) * static_cast<size_t>(kStreamsBf16 ? h_u4 : h_f4);
+
+  for (uint32_t lr = bid; lr < chunk_rows; lr += gdim) {
+    const uint32_t gr = row_offset + lr;
+    const uint32_t e_row_start = lr * p.H;
+    const uint32_t g = (e_row_start + tid * 8u) >> 5;
+    uint32_t emax = (sub_l == 0u) ? ld_cv_u8(emax_in + g) : 0u;
+    emax = __shfl_sync(0xFFFFFFFFu, emax, 0, 4);
+
+    const size_t lane_idx = static_cast<size_t>(e_row_start >> 3) + tid;
+    const uint2 sm_in = ld_cv_u2(dense_sm_u2 + lane_idx);
+    const uint32_t nib_in = ld_cv_u32(dense_nib_u32 + lane_idx);
+
+    uint32_t ob0, ob1, ob2, ob3;
+    uint4 peer_u;
+    peer_u.x = bf12_decode_pair(sm_in.x & 0xFFFFu, nib_in & 0xFFu, emax, ob0);
+    peer_u.y = bf12_decode_pair(sm_in.x >> 16, (nib_in >> 8) & 0xFFu, emax, ob1);
+    peer_u.z = bf12_decode_pair(sm_in.y & 0xFFFFu, (nib_in >> 16) & 0xFFu, emax, ob2);
+    peer_u.w = bf12_decode_pair(sm_in.y >> 16, nib_in >> 24, emax, ob3);
+
+    if (__syncthreads_or((ob0 | ob1 | ob2 | ob3) != 0u)) {
+      reinterpret_cast<uint4*>(s_peer_u16)[tid] = peer_u;
+      __syncthreads();
+      const uint32_t raw_cnt =
+          ld_cv_u32(reinterpret_cast<const uint32_t*>(peer_packed_base));
+      const uint32_t cnt = (raw_cnt < outlier_cap) ? raw_cnt : outlier_cap;
+      const uint32_t e_row_end = e_row_start + p.H;
+      for (uint32_t k = tid; k < cnt; k += bdim) {
+        const uint64_t entry = ld_cv_u64(outliers_ptr + k);
+        const uint32_t eidx = static_cast<uint32_t>(entry >> 16);
+        if (eidx >= e_row_start && eidx < e_row_end) {
+          s_peer_u16[eidx - e_row_start] = static_cast<uint16_t>(entry & 0xFFFFu);
+        }
+      }
+      __syncthreads();
+      peer_u = reinterpret_cast<const uint4*>(s_peer_u16)[tid];
+    }
+
+    const size_t row_pack_off = static_cast<size_t>(gr) * h_u4;
+    const uint4 local_u = upd_all[row_pack_off + tid];
+    const uint4 red_u = add_bf16_u4(local_u, peer_u);
+
+    float u0, u1, u2, u3, u4, u5, u6, u7;
+    unpack_bf16_u4_to_f32x8(red_u, u0, u1, u2, u3, u4, u5, u6, u7);
+    if (p.extra_update != nullptr) {
+      const uint4 extra_u = reinterpret_cast<const uint4*>(p.extra_update)
+          [static_cast<size_t>(gr) * p.extra_row_stride_u4 + tid];
+      float e0, e1, e2, e3, e4, e5, e6, e7;
+      unpack_bf16_u4_to_f32x8(extra_u, e0, e1, e2, e3, e4, e5, e6, e7);
+      u0 = __fadd_rn(u0, e0); u1 = __fadd_rn(u1, e1);
+      u2 = __fadd_rn(u2, e2); u3 = __fadd_rn(u3, e3);
+      u4 = __fadd_rn(u4, e4); u5 = __fadd_rn(u5, e5);
+      u6 = __fadd_rn(u6, e6); u7 = __fadd_rn(u7, e7);
+    }
+
+    const void* st_row_ptr =
+        reinterpret_cast<const uint4*>(p.streams) +
+        static_cast<size_t>(gr) * p.streams_row_stride_vec;
+    void* nst_row_ptr =
+        reinterpret_cast<uint4*>(p.new_streams) + static_cast<size_t>(gr) * nst_h_vec;
+
+    float m1_0 = 0.0f, m1_1 = 0.0f, m1_2 = 0.0f, m1_3 = 0.0f;
+    float m1_4 = 0.0f, m1_5 = 0.0f, m1_6 = 0.0f, m1_7 = 0.0f;
+    float m2_0 = 0.0f, m2_1 = 0.0f, m2_2 = 0.0f, m2_3 = 0.0f;
+    float m2_4 = 0.0f, m2_5 = 0.0f, m2_6 = 0.0f, m2_7 = 0.0f;
+
+#pragma unroll
+    for (uint32_t s = 0u; s < static_cast<uint32_t>(kNumStreams); ++s) {
+      wide_stream_update_mix_vec8<kStreamsBf16, kRead2>(
+          st_row_ptr, nst_row_ptr, s, tid, h_u4,
+          s_w[s], s_r[s], s_f1[s], kRead2 ? s_f2[s] : 0.0f,
+          kRead2,
+          u0, u1, u2, u3, u4, u5, u6, u7,
+          m1_0, m1_1, m1_2, m1_3, m1_4, m1_5, m1_6, m1_7,
+          m2_0, m2_1, m2_2, m2_3, m2_4, m2_5, m2_6, m2_7);
+    }
+
+    wide_rms_norm_store_dual_single_pass<kRead2, kAnyQuant>(
+        m1_0, m1_1, m1_2, m1_3, m1_4, m1_5, m1_6, m1_7,
+        m2_0, m2_1, m2_2, m2_3, m2_4, m2_5, m2_6, m2_7,
+        p,
+        s_reduce,
+        gr,
+        tid,
+        bdim,
+        gdim,
+        false,
+        nullptr,
+        nullptr,
+        0ull);
+  }
+
+  if constexpr (kAnyQuant) {
+    if (is_last_chunk) {
+      wide_zero_scale_padding<kRead2>(p, bid, tid, bdim, gdim);
+    }
+  }
+
+  __syncthreads();
+  if (tid == 0u) {
+    __threadfence();
+    const unsigned int prev = atomicAdd(cta_done_ptr, 1u);
+    if (prev == gdim - 1u) {
+      st_cg_u32(cta_done_ptr, 0u);
+      const uint64_t seq = ld_cg_u64(local_rx_seq);
+      __threadfence_system();
+      st_rel_sys_u64(peer_consumed, seq);
+      if constexpr (kWaitExit) {
+        while (ld_acq_sys_u64(local_consumed) < seq) {
+        }
+      }
+    }
+  }
+}
+
+// ---- Kernel C2: Fused Prefill CE-DMA BF12 Unpack + WideNorm General Path (H%32==0, S<=8) ----
+template <bool kStreamsBf16, bool kWaitExit>
+__global__ __launch_bounds__(256, 2) void dma2_bf12_unpack_wide_norm_general_ack_kernel(
+    WideNormParams p,
+    const uint8_t* __restrict__ peer_packed_base,
+    uint32_t row_offset,
+    uint32_t chunk_rows,
+    uint32_t outlier_cap,
+    size_t off_sm,
+    size_t off_nib,
+    size_t off_emax,
+    size_t off_outliers,
+    bool is_last_chunk,
+    const uint64_t* __restrict__ local_rx_seq,
+    uint32_t* __restrict__ cta_done_ptr,
+    uint64_t* __restrict__ peer_consumed,
+    const uint64_t* __restrict__ local_consumed) {
+  extern __shared__ uint4 s_dyn[];
+  const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t bdim = static_cast<uint32_t>(blockDim.x);  // 256
+  const uint32_t gdim = static_cast<uint32_t>(gridDim.x);
+  const uint32_t h_u4 = p.H >> 3;
+  const uint32_t h_f4 = p.H >> 2;
+  const uint32_t nst = p.num_streams;
+  const uint32_t sub_l = tid & 3u;
+  const bool read2 = (p.read_logit2 != nullptr);
+
+  // Dynamic SMEM layout: s_peer_u4[256] (4 KiB) + s_mix1_u4[h_u4] + [s_mix2_u4[h_u4]]
+  uint4* const s_peer_u4 = s_dyn;
+  uint16_t* const s_peer_u16 = reinterpret_cast<uint16_t*>(s_peer_u4);
+  uint4* const s_mix1_u4 = s_dyn + 256u;
+  uint4* const s_mix2_u4 = s_mix1_u4 + h_u4;
+
+  __shared__ float s_w[8];
+  __shared__ float s_r[8];
+  __shared__ float s_f1[8];
+  __shared__ float s_f2[8];
+  __shared__ float s_reduce[17];
+
+  if (tid < nst) {
+    s_w[tid] = __fmul_rn(wide_sigmoid_rn(p.write_logit[tid]), 2.0f);
+    s_r[tid] = fmaf(wide_sigmoid_rn(-p.retention_logit[tid]), -p.max_forget, 1.0f);
+    s_f1[tid] = wide_read_factor<kStreamsBf16>(p.read_logit1[tid]);
+    if (read2) {
+      s_f2[tid] = wide_read_factor<kStreamsBf16>(p.read_logit2[tid]);
+    }
+  }
+  __syncthreads();
+
+  const uint2* dense_sm_u2 = reinterpret_cast<const uint2*>(peer_packed_base + off_sm);
+  const uint32_t* dense_nib_u32 = reinterpret_cast<const uint32_t*>(peer_packed_base + off_nib);
+  const uint8_t* emax_in = peer_packed_base + off_emax;
+  const uint64_t* outliers_ptr =
+      reinterpret_cast<const uint64_t*>(peer_packed_base + off_outliers);
+  const uint4* upd_all = reinterpret_cast<const uint4*>(p.update);
+  const size_t nst_h_vec =
+      static_cast<size_t>(nst) * static_cast<size_t>(kStreamsBf16 ? h_u4 : h_f4);
+
+  for (uint32_t lr = bid; lr < chunk_rows; lr += gdim) {
+    const uint32_t gr = row_offset + lr;
+    const uint32_t e_row_start = lr * p.H;
+    const uint4* loc_row = upd_all + static_cast<size_t>(gr) * h_u4;
+    const uint4* ext_row =
+        (p.extra_update != nullptr)
+            ? reinterpret_cast<const uint4*>(p.extra_update) +
+                  static_cast<size_t>(gr) * p.extra_row_stride_u4
+            : nullptr;
+    const void* st_row_ptr =
+        reinterpret_cast<const uint4*>(p.streams) +
+        static_cast<size_t>(gr) * p.streams_row_stride_vec;
+    void* nst_row_ptr =
+        reinterpret_cast<uint4*>(p.new_streams) + static_cast<size_t>(gr) * nst_h_vec;
+
+    float ss1 = 0.0f;
+    float ss2 = 0.0f;
+    for (uint32_t base = 0u; base < h_u4; base += bdim) {
+      const uint32_t c = base + tid;
+      const bool valid = (c < h_u4);
+      const uint32_t tile_e_start = e_row_start + base * 8u;
+      const uint32_t tile_e_end = e_row_start + min(h_u4, base + bdim) * 8u;
+
+      uint32_t emax = 0u;
+      if (valid && sub_l == 0u) {
+        const uint32_t g = (e_row_start + c * 8u) >> 5;
+        emax = ld_cv_u8(emax_in + g);
+      }
+      emax = __shfl_sync(0xFFFFFFFFu, emax, 0, 4);
+
+      uint4 peer_u{};
+      uint32_t any_out = 0u;
+      if (valid) {
+        const size_t lane_idx = static_cast<size_t>(e_row_start >> 3) + c;
+        const uint2 sm_in = ld_cv_u2(dense_sm_u2 + lane_idx);
+        const uint32_t nib_in = ld_cv_u32(dense_nib_u32 + lane_idx);
+        uint32_t ob0, ob1, ob2, ob3;
+        peer_u.x = bf12_decode_pair(sm_in.x & 0xFFFFu, nib_in & 0xFFu, emax, ob0);
+        peer_u.y = bf12_decode_pair(sm_in.x >> 16, (nib_in >> 8) & 0xFFu, emax, ob1);
+        peer_u.z = bf12_decode_pair(sm_in.y & 0xFFFFu, (nib_in >> 16) & 0xFFu, emax, ob2);
+        peer_u.w = bf12_decode_pair(sm_in.y >> 16, nib_in >> 24, emax, ob3);
+        any_out = ob0 | ob1 | ob2 | ob3;
+      }
+
+      if (__syncthreads_or(any_out != 0u)) {
+        if (valid) {
+          s_peer_u4[tid] = peer_u;
+        }
+        __syncthreads();
+        const uint32_t raw_cnt =
+            ld_cv_u32(reinterpret_cast<const uint32_t*>(peer_packed_base));
+        const uint32_t cnt = (raw_cnt < outlier_cap) ? raw_cnt : outlier_cap;
+        for (uint32_t k = tid; k < cnt; k += bdim) {
+          const uint64_t entry = ld_cv_u64(outliers_ptr + k);
+          const uint32_t eidx = static_cast<uint32_t>(entry >> 16);
+          if (eidx >= tile_e_start && eidx < tile_e_end) {
+            s_peer_u16[eidx - tile_e_start] = static_cast<uint16_t>(entry & 0xFFFFu);
+          }
+        }
+        __syncthreads();
+        if (valid) {
+          peer_u = s_peer_u4[tid];
+        }
+      }
+
+      if (valid) {
+        const uint4 red_u = add_bf16_u4(loc_row[c], peer_u);
+        float u0, u1, u2, u3, u4, u5, u6, u7;
+        unpack_bf16_u4_to_f32x8(red_u, u0, u1, u2, u3, u4, u5, u6, u7);
+        if (ext_row != nullptr) {
+          float e0, e1, e2, e3, e4, e5, e6, e7;
+          unpack_bf16_u4_to_f32x8(ext_row[c], e0, e1, e2, e3, e4, e5, e6, e7);
+          u0 = __fadd_rn(u0, e0); u1 = __fadd_rn(u1, e1);
+          u2 = __fadd_rn(u2, e2); u3 = __fadd_rn(u3, e3);
+          u4 = __fadd_rn(u4, e4); u5 = __fadd_rn(u5, e5);
+          u6 = __fadd_rn(u6, e6); u7 = __fadd_rn(u7, e7);
+        }
+
+        float m1_0 = 0.0f, m1_1 = 0.0f, m1_2 = 0.0f, m1_3 = 0.0f;
+        float m1_4 = 0.0f, m1_5 = 0.0f, m1_6 = 0.0f, m1_7 = 0.0f;
+        float m2_0 = 0.0f, m2_1 = 0.0f, m2_2 = 0.0f, m2_3 = 0.0f;
+        float m2_4 = 0.0f, m2_5 = 0.0f, m2_6 = 0.0f, m2_7 = 0.0f;
+        for (uint32_t s = 0u; s < nst; ++s) {
+          wide_stream_update_mix_vec8<kStreamsBf16, true>(
+              st_row_ptr, nst_row_ptr, s, c, h_u4,
+              s_w[s], s_r[s], s_f1[s], read2 ? s_f2[s] : 0.0f,
+              read2,
+              u0, u1, u2, u3, u4, u5, u6, u7,
+              m1_0, m1_1, m1_2, m1_3, m1_4, m1_5, m1_6, m1_7,
+              m2_0, m2_1, m2_2, m2_3, m2_4, m2_5, m2_6, m2_7);
+        }
+
+        const uint4 x1_bf16 = pack_f32x8_to_bf16_u4(
+            m1_0, m1_1, m1_2, m1_3, m1_4, m1_5, m1_6, m1_7);
+        s_mix1_u4[c] = x1_bf16;
+        float x0, x1, x2, x3, x4, x5, x6, x7;
+        unpack_bf16_u4_to_f32x8(x1_bf16, x0, x1, x2, x3, x4, x5, x6, x7);
+        ss1 = __fadd_rn(
+            ss1,
+            __fadd_rn(
+                __fadd_rn(__fadd_rn(__fmul_rn(x0, x0), __fmul_rn(x1, x1)),
+                          __fadd_rn(__fmul_rn(x2, x2), __fmul_rn(x3, x3))),
+                __fadd_rn(__fadd_rn(__fmul_rn(x4, x4), __fmul_rn(x5, x5)),
+                          __fadd_rn(__fmul_rn(x6, x6), __fmul_rn(x7, x7)))));
+        if (read2) {
+          const uint4 x2_bf16 = pack_f32x8_to_bf16_u4(
+              m2_0, m2_1, m2_2, m2_3, m2_4, m2_5, m2_6, m2_7);
+          s_mix2_u4[c] = x2_bf16;
+          unpack_bf16_u4_to_f32x8(x2_bf16, x0, x1, x2, x3, x4, x5, x6, x7);
+          ss2 = __fadd_rn(
+              ss2,
+              __fadd_rn(
+                  __fadd_rn(__fadd_rn(__fmul_rn(x0, x0), __fmul_rn(x1, x1)),
+                            __fadd_rn(__fmul_rn(x2, x2), __fmul_rn(x3, x3))),
+                  __fadd_rn(__fadd_rn(__fmul_rn(x4, x4), __fmul_rn(x5, x5)),
+                            __fadd_rn(__fmul_rn(x6, x6), __fmul_rn(x7, x7)))));
+        }
+      }
+    }
+
+    const size_t q_row_off = static_cast<size_t>(gr) * h_u4;
+    wide_rms_norm_store_from_smem<true>(
+        s_mix1_u4,
+        reinterpret_cast<const uint4*>(p.weight1),
+        p.store_normed1
+            ? reinterpret_cast<uint4*>(p.out1) + static_cast<size_t>(gr) * p.out1_row_stride_u4
+            : nullptr,
+        p.quantize1 ? reinterpret_cast<uint2*>(p.q1) + q_row_off : nullptr,
+        p.scales1,
+        s_reduce,
+        ss1,
+        gr,
+        p.H,
+        h_u4,
+        p.eps1,
+        p.store_normed1 != 0u,
+        p.quantize1 != 0u,
+        tid,
+        bdim);
+
+    if (read2) {
+      wide_rms_norm_store_from_smem<true>(
+          s_mix2_u4,
+          reinterpret_cast<const uint4*>(p.weight2),
+          p.store_normed2
+              ? reinterpret_cast<uint4*>(p.out2) + static_cast<size_t>(gr) * p.out2_row_stride_u4
+              : nullptr,
+          p.quantize2 ? reinterpret_cast<uint2*>(p.q2) + q_row_off : nullptr,
+          p.scales2,
+          s_reduce,
+          ss2,
+          gr,
+          p.H,
+          h_u4,
+          p.eps2,
+          p.store_normed2 != 0u,
+          p.quantize2 != 0u,
+          tid,
+          bdim);
+    }
+    __syncthreads();
+  }
+
+  if (is_last_chunk && (p.quantize1 || (read2 && p.quantize2))) {
+    wide_zero_scale_padding<true>(p, bid, tid, bdim, gdim);
   }
 
   __syncthreads();
@@ -7889,13 +9250,24 @@ static inline int validate_threads(int threads) {
 }
 
 template <typename KernelFn, typename... Args>
-static inline void launch_maybe_pdl(
+static inline void launch_maybe_pdl_smem(
     KernelFn kernel,
     int blocks,
     int threads,
+    size_t dynamic_smem_bytes,
     cudaStream_t stream,
     bool enable_pdl,
     Args... args) {
+  if (dynamic_smem_bytes > 48u * 1024u) {
+    cudaError_t attr_err = cudaFuncSetAttribute(
+        kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(dynamic_smem_bytes));
+    TORCH_CHECK(
+        attr_err == cudaSuccess,
+        "cudaFuncSetAttribute(MaxDynamicSharedMemorySize) failed: ",
+        cudaGetErrorString(attr_err));
+  }
 #if CUDART_VERSION >= 12000
   if (enable_pdl) {
     cudaLaunchAttribute attr[1];
@@ -7904,7 +9276,7 @@ static inline void launch_maybe_pdl(
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(static_cast<unsigned int>(blocks));
     cfg.blockDim = dim3(static_cast<unsigned int>(threads));
-    cfg.dynamicSmemBytes = 0;
+    cfg.dynamicSmemBytes = dynamic_smem_bytes;
     cfg.stream = stream;
     cfg.attrs = attr;
     cfg.numAttrs = 1;
@@ -7913,9 +9285,23 @@ static inline void launch_maybe_pdl(
     return;
   }
 #endif
-  kernel<<<static_cast<unsigned int>(blocks), static_cast<unsigned int>(threads), 0, stream>>>(
-      args...);
+  kernel<<<
+      static_cast<unsigned int>(blocks),
+      static_cast<unsigned int>(threads),
+      dynamic_smem_bytes,
+      stream>>>(args...);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename KernelFn, typename... Args>
+static inline void launch_maybe_pdl(
+    KernelFn kernel,
+    int blocks,
+    int threads,
+    cudaStream_t stream,
+    bool enable_pdl,
+    Args... args) {
+  launch_maybe_pdl_smem(kernel, blocks, threads, 0u, stream, enable_pdl, args...);
 }
 
 // ============================================================================
@@ -8013,6 +9399,12 @@ class PcieTp2Workspace {
       close_noexcept();
       TORCH_CHECK(
           false, "cudaEventCreateWithFlags(ev_dma_to_compute) failed: ", cudaGetErrorString(err));
+    }
+    err = cudaEventCreateWithFlags(&ev_pre_pack_, cudaEventDisableTiming);
+    if (err != cudaSuccess) {
+      close_noexcept();
+      TORCH_CHECK(
+          false, "cudaEventCreateWithFlags(ev_pre_pack) failed: ", cudaGetErrorString(err));
     }
 
     // Local-only (non-IPC) double-buffered staging for BF12-Wire pack (capped at 24 MiB/slot;
@@ -9636,7 +11028,9 @@ class PcieTp2Workspace {
     TORCH_CHECK(max_chunk_elems >= 256, "slot_bytes too small for all_reduce_bf16_dma_bf12");
 
     if (numel <= max_chunk_elems) {
-      // Single-chunk fast path on compute_stream (zero event/memset overhead; pre-copy fused into pack).
+      // Single-chunk fast path on compute_stream: pack releases all SMs immediately;
+      // tiny <<<1, 1>>> pre-copy wait handles SM epoch rendezvous + slot consume without
+      // pinning 128 CTAs during rank skew!
       const int s = host_dma_slot_;
       host_dma_slot_ ^= 1;
       const Bf12ChunkLayout lay = compute_bf12_layout(static_cast<uint32_t>(numel));
@@ -9645,9 +11039,17 @@ class PcieTp2Workspace {
           std::max<int64_t>(1ll, (static_cast<int64_t>(lay.num_warp_tiles) + warps_per_cta - 1) / warps_per_cta);
       const int gdim = choose_dma_sm_blocks(numel * 2ll, work_ctas, blocks);
 
-      launch_dma2_bf12_pack(
-          aligned, /*check_pre_copy=*/true, /*check_sm_epoch=*/true,
-          gdim, threads, stream, inp_ptr, local_pack_slot(s), lay, s);
+      launch_dma2_bf12_pack(aligned, gdim, threads, stream, inp_ptr, local_pack_slot(s), lay);
+
+      dma2_pre_copy_wait_kernel<true><<<1, 1, 0, stream>>>(
+          local_dma2_tx_seq(s),
+          local_dma2_consumed(s),
+          local_call_epoch(),
+          local_dma2_seen_sm_epoch(),
+          local_dma2_rendez_flag(),
+          peer_dma2_rendez_flag(),
+          local_dma2_rendez_epoch());
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
 
       cudaError_t err = cudaMemcpyAsync(
           peer_slot_bytes_ptr(s), local_pack_slot(s), lay.total_bytes,
@@ -9669,10 +11071,10 @@ class PcieTp2Workspace {
       return out;
     }
 
-    // Zero-bubble, zero-memset 2-stream overlapped pipeline:
-    //   compute_stream runs pack(0) [fused pre-copy/SM check], pack(1), then alternates
-    //   [wait(c) -> unpack(c) -> pack(c+2) [fused pre-copy check]], while dma_stream_
-    //   streams back-to-back CE cudaMemcpyAsync + post_copy_signal [fused hdr zero]!
+    // Zero-bubble, zero-SM-stall 2-stream overlapped pipeline:
+    //   compute_stream runs pure-compute pack(c) (releasing all SMs immediately) and
+    //   unpack(c), while dma_stream_ overlaps <<<1, 1>>> pre_copy_wait with pack(c)
+    //   and streams back-to-back CE cudaMemcpyAsync + post_copy_signal [fused hdr zero]!
     int64_t num_chunks = (numel + max_chunk_elems - 1ll) / max_chunk_elems;
     int64_t chunk_step = (((numel + num_chunks - 1ll) / num_chunks) + 255ll) & ~255ll;
     chunk_step = std::min(chunk_step, max_chunk_elems);
@@ -9691,12 +11093,41 @@ class PcieTp2Workspace {
           std::max<int64_t>(1ll, (static_cast<int64_t>(lay.num_warp_tiles) + warps_per_cta - 1) / warps_per_cta);
       const int gdim = choose_dma_sm_blocks(static_cast<int64_t>(celems) * 2ll, work_ctas, blocks);
 
-      launch_dma2_bf12_pack(
-          aligned, /*check_pre_copy=*/(c != 1), /*check_sm_epoch=*/(c == 0),
-          gdim, threads, stream, inp_ptr + off, local_pack_slot(s), lay, s);
+      cudaError_t err = cudaSuccess;
+      if (c == 0) {
+        err = cudaEventRecord(ev_pre_pack_, stream);
+        TORCH_CHECK(err == cudaSuccess, "cudaEventRecord(bf12 pre_pack) failed: ", cudaGetErrorString(err));
+      }
 
-      cudaError_t err = cudaEventRecord(ev_compute_to_dma_, stream);
+      launch_dma2_bf12_pack(aligned, gdim, threads, stream, inp_ptr + off, local_pack_slot(s), lay);
+
+      err = cudaEventRecord(ev_compute_to_dma_, stream);
       TORCH_CHECK(err == cudaSuccess, "cudaEventRecord(bf12 pack->dma) failed: ", cudaGetErrorString(err));
+
+      if (c == 0) {
+        err = cudaStreamWaitEvent(dma_stream_, ev_pre_pack_, 0);
+        TORCH_CHECK(err == cudaSuccess, "cudaStreamWaitEvent(bf12 pre_pack) failed: ", cudaGetErrorString(err));
+        dma2_pre_copy_wait_kernel<true><<<1, 1, 0, dma_stream_>>>(
+            local_dma2_tx_seq(s),
+            local_dma2_consumed(s),
+            local_call_epoch(),
+            local_dma2_seen_sm_epoch(),
+            local_dma2_rendez_flag(),
+            peer_dma2_rendez_flag(),
+            local_dma2_rendez_epoch());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+      } else if (c >= 2) {
+        dma2_pre_copy_wait_kernel<false><<<1, 1, 0, dma_stream_>>>(
+            local_dma2_tx_seq(s),
+            local_dma2_consumed(s),
+            local_call_epoch(),
+            local_dma2_seen_sm_epoch(),
+            local_dma2_rendez_flag(),
+            peer_dma2_rendez_flag(),
+            local_dma2_rendez_epoch());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+      }
+
       err = cudaStreamWaitEvent(dma_stream_, ev_compute_to_dma_, 0);
       TORCH_CHECK(err == cudaSuccess, "cudaStreamWaitEvent(bf12 pack->dma) failed: ", cudaGetErrorString(err));
 
@@ -9747,6 +11178,474 @@ class PcieTp2Workspace {
     err = cudaStreamWaitEvent(stream, ev_dma_to_compute_, 0);
     TORCH_CHECK(err == cudaSuccess, "cudaStreamWaitEvent(compute_stream) failed: ", cudaGetErrorString(err));
     return out;
+  }
+
+  // ---- Collective 1e: Fused AllReduce + Wide-Residual Write/Read + RMSNorm (+ MXFP8 Quant) ----
+  void all_reduce_wide_write_read_rms_norm(
+      const torch::Tensor& streams,
+      const torch::Tensor& update,
+      const c10::optional<torch::Tensor>& extra_update,
+      const torch::Tensor& write_logit,
+      const torch::Tensor& retention_logit,
+      double max_forget,
+      const torch::Tensor& read_logit1,
+      const torch::Tensor& weight1,
+      double eps1,
+      bool store_normed1,
+      bool quantize1,
+      const c10::optional<torch::Tensor>& read_logit2,
+      const c10::optional<torch::Tensor>& weight2,
+      double eps2,
+      bool store_normed2,
+      bool quantize2,
+      torch::Tensor& new_streams,
+      const c10::optional<torch::Tensor>& out1,
+      const c10::optional<torch::Tensor>& q1,
+      const c10::optional<torch::Tensor>& scales1,
+      const c10::optional<torch::Tensor>& out2,
+      const c10::optional<torch::Tensor>& q2,
+      const c10::optional<torch::Tensor>& scales2,
+      bool enable_pdl = true) {
+    check_ready();
+    TORCH_CHECK(
+        streams.is_cuda() && update.is_cuda() && write_logit.is_cuda() &&
+            retention_logit.is_cuda() && read_logit1.is_cuda() &&
+            weight1.is_cuda() && new_streams.is_cuda(),
+        "all_reduce_wide_write_read_rms_norm: core tensors must be on CUDA");
+    TORCH_CHECK(
+        streams.get_device() == device_ && update.get_device() == device_ &&
+            write_logit.get_device() == device_ && retention_logit.get_device() == device_ &&
+            read_logit1.get_device() == device_ && weight1.get_device() == device_ &&
+            new_streams.get_device() == device_,
+        "all_reduce_wide_write_read_rms_norm: all tensors must live on workspace device ",
+        device_);
+    const bool streams_bf16 = (streams.scalar_type() == torch::kBFloat16);
+    TORCH_CHECK(
+        (streams_bf16 || streams.scalar_type() == torch::kFloat32) &&
+            new_streams.scalar_type() == streams.scalar_type(),
+        "all_reduce_wide_write_read_rms_norm: streams and new_streams must both be bfloat16 or float32");
+    TORCH_CHECK(
+        write_logit.scalar_type() == torch::kFloat32 &&
+            retention_logit.scalar_type() == torch::kFloat32 &&
+            read_logit1.scalar_type() == torch::kFloat32,
+        "all_reduce_wide_write_read_rms_norm: logits must be float32");
+    TORCH_CHECK(
+        update.scalar_type() == torch::kBFloat16 && weight1.scalar_type() == torch::kBFloat16,
+        "all_reduce_wide_write_read_rms_norm: update and weight1 must be bfloat16");
+    TORCH_CHECK(
+        streams.dim() == 2 && update.dim() == 2 && new_streams.dim() == 2 &&
+            weight1.dim() == 1 && write_logit.dim() == 1 &&
+            retention_logit.dim() == 1 && read_logit1.dim() == 1,
+        "all_reduce_wide_write_read_rms_norm: unexpected tensor rank");
+
+    const int64_t M = streams.size(0);
+    const int64_t width = streams.size(1);
+    const int64_t H = weight1.size(0);
+    TORCH_CHECK(H > 0 && (H % 32ll) == 0ll, "hidden_size must be positive and divisible by 32, got ", H);
+    TORCH_CHECK(width > 0 && (width % H) == 0ll, "streams.size(1) must be a multiple of hidden_size");
+    const int64_t num_streams = width / H;
+    TORCH_CHECK(
+        num_streams >= 1 && num_streams <= 8,
+        "num_streams must be in [1, 8], got ", num_streams);
+    TORCH_CHECK(
+        update.size(0) == M && update.size(1) == H && update.is_contiguous(),
+        "update must be contiguous [M, H]");
+    const int64_t streams_vec_elems = streams_bf16 ? 8ll : 4ll;
+    TORCH_CHECK(
+        streams.stride(1) == 1 && (streams.stride(0) % streams_vec_elems) == 0ll,
+        "streams must have stride(1)==1 and 16B-aligned row stride");
+    TORCH_CHECK(
+        new_streams.size(0) == M && new_streams.size(1) == width && new_streams.is_contiguous(),
+        "new_streams must be contiguous [M, num_streams * H]");
+    TORCH_CHECK(
+        write_logit.is_contiguous() && write_logit.size(0) == num_streams &&
+            retention_logit.is_contiguous() && retention_logit.size(0) == num_streams &&
+            read_logit1.is_contiguous() && read_logit1.size(0) == num_streams &&
+            weight1.is_contiguous(),
+        "logits and weight1 must be contiguous with matching sizes");
+
+    const bool has_extra = extra_update.has_value();
+    if (has_extra) {
+      const torch::Tensor& eu = *extra_update;
+      TORCH_CHECK(
+          eu.is_cuda() && eu.get_device() == device_ &&
+              eu.scalar_type() == torch::kBFloat16 &&
+              eu.dim() == 2 && eu.size(0) == M && eu.size(1) == H &&
+              eu.stride(1) == 1 && (eu.stride(0) % 8ll) == 0ll,
+          "extra_update must be bfloat16 [M, H] on workspace device with 16B-aligned row stride");
+    }
+
+    const bool read2 = read_logit2.has_value();
+    const bool eff_store2 = read2 && store_normed2;
+    const bool eff_quant2 = read2 && quantize2;
+    if (read2) {
+      TORCH_CHECK(weight2.has_value(), "read_logit2 requires weight2");
+      const torch::Tensor& rl2 = *read_logit2;
+      const torch::Tensor& w2 = *weight2;
+      TORCH_CHECK(
+          rl2.is_cuda() && rl2.get_device() == device_ &&
+              rl2.scalar_type() == torch::kFloat32 && rl2.dim() == 1 &&
+              rl2.size(0) == num_streams && rl2.is_contiguous(),
+          "read_logit2 must be contiguous float32 [num_streams]");
+      TORCH_CHECK(
+          w2.is_cuda() && w2.get_device() == device_ &&
+              w2.scalar_type() == torch::kBFloat16 && w2.dim() == 1 &&
+              w2.size(0) == H && w2.is_contiguous(),
+          "weight2 must be contiguous bfloat16 [H]");
+    }
+
+    const bool any_quant = quantize1 || eff_quant2;
+    if (any_quant) {
+      TORCH_CHECK((H % 128ll) == 0ll, "MXFP8 quantization requires hidden_size % 128 == 0, got ", H);
+    }
+
+    if (M == 0) return;
+
+    const int64_t expected_scales = ((M + 127ll) / 128ll) * 128ll * (H / 32ll);
+
+    auto validate_out = [&](const char* name, const c10::optional<torch::Tensor>& t, bool enabled)
+        -> std::pair<__nv_bfloat16*, size_t> {
+      if (!enabled) return {nullptr, 0u};
+      TORCH_CHECK(t.has_value(), name, " must be provided when store_normed is true");
+      const torch::Tensor& x = *t;
+      TORCH_CHECK(
+          x.is_cuda() && x.get_device() == device_ &&
+              x.scalar_type() == torch::kBFloat16 && x.dim() == 2 &&
+              x.size(0) == M && x.size(1) == H && x.stride(1) == 1 &&
+              (x.stride(0) % 8ll) == 0ll,
+          name, " must be bfloat16 [M, H] with 16B-aligned row stride");
+      TORCH_CHECK(
+          (reinterpret_cast<uintptr_t>(x.data_ptr()) & 15u) == 0u,
+          name, " must be 16-byte aligned");
+      return {reinterpret_cast<__nv_bfloat16*>(x.data_ptr()),
+              static_cast<size_t>(x.stride(0) / 8ll)};
+    };
+
+    auto validate_quant = [&](const char* qname, const char* sname,
+                              const c10::optional<torch::Tensor>& qt,
+                              const c10::optional<torch::Tensor>& st,
+                              bool enabled) -> std::pair<uint8_t*, uint8_t*> {
+      if (!enabled) return {nullptr, nullptr};
+      TORCH_CHECK(qt.has_value() && st.has_value(),
+                  qname, " and ", sname, " must be provided when quantize is true");
+      const torch::Tensor& qx = *qt;
+      const torch::Tensor& sx = *st;
+      TORCH_CHECK(
+          qx.is_cuda() && qx.get_device() == device_ &&
+              qx.scalar_type() == torch::kFloat8_e4m3fn && qx.dim() == 2 &&
+              qx.size(0) == M && qx.size(1) == H && qx.is_contiguous(),
+          qname, " must be contiguous float8_e4m3fn [M, H]");
+      TORCH_CHECK(
+          sx.is_cuda() && sx.get_device() == device_ &&
+              sx.scalar_type() == torch::kUInt8 && sx.is_contiguous() &&
+              sx.numel() == expected_scales,
+          sname, " must be contiguous uint8 with numel=", expected_scales);
+      TORCH_CHECK(
+          (reinterpret_cast<uintptr_t>(qx.data_ptr()) & 7u) == 0u &&
+              (reinterpret_cast<uintptr_t>(sx.data_ptr()) & 15u) == 0u,
+          qname, "/", sname, " must be 8B/16B aligned");
+      return {reinterpret_cast<uint8_t*>(qx.data_ptr()),
+              reinterpret_cast<uint8_t*>(sx.data_ptr())};
+    };
+
+    auto [out1_ptr, out1_stride_u4] = validate_out("out1", out1, store_normed1);
+    auto [out2_ptr, out2_stride_u4] = validate_out("out2", out2, eff_store2);
+    auto [q1_ptr, sc1_ptr] = validate_quant("q1", "scales1", q1, scales1, quantize1);
+    auto [q2_ptr, sc2_ptr] = validate_quant("q2", "scales2", q2, scales2, eff_quant2);
+
+    check_storage_overlap(
+        "all_reduce_wide_write_read_rms_norm(streams,new_streams)",
+        streams, new_streams, /*allow_exact_inplace=*/true);
+    check_storage_overlap(
+        "all_reduce_wide_write_read_rms_norm(update,new_streams)",
+        update, new_streams, /*allow_exact_inplace=*/false);
+    if (store_normed1) {
+      check_storage_overlap("all_reduce_wide_write_read_rms_norm(update,out1)", update, *out1, false);
+    }
+    if (eff_store2) {
+      check_storage_overlap("all_reduce_wide_write_read_rms_norm(update,out2)", update, *out2, false);
+    }
+
+    TORCH_CHECK(
+        ((reinterpret_cast<uintptr_t>(streams.data_ptr()) |
+          reinterpret_cast<uintptr_t>(update.data_ptr()) |
+          reinterpret_cast<uintptr_t>(weight1.data_ptr()) |
+          reinterpret_cast<uintptr_t>(new_streams.data_ptr())) & 15u) == 0u,
+        "all_reduce_wide_write_read_rms_norm requires 16-byte aligned core pointers");
+    if (has_extra) {
+      TORCH_CHECK(
+          (reinterpret_cast<uintptr_t>(extra_update->data_ptr()) & 15u) == 0u,
+          "extra_update must be 16-byte aligned");
+    }
+    if (read2) {
+      TORCH_CHECK(
+          (reinterpret_cast<uintptr_t>(weight2->data_ptr()) & 15u) == 0u,
+          "weight2 must be 16-byte aligned");
+    }
+    TORCH_CHECK(M <= 0x7fffffffll && H <= 0x7fffffffll, "M/H exceeds uint32 range");
+
+    WideNormParams params{};
+    params.streams = streams.data_ptr();
+    params.update = reinterpret_cast<const __nv_bfloat16*>(update.data_ptr());
+    params.extra_update =
+        has_extra ? reinterpret_cast<const __nv_bfloat16*>(extra_update->data_ptr()) : nullptr;
+    params.write_logit = write_logit.data_ptr<float>();
+    params.retention_logit = retention_logit.data_ptr<float>();
+    params.read_logit1 = read_logit1.data_ptr<float>();
+    params.weight1 = reinterpret_cast<const __nv_bfloat16*>(weight1.data_ptr());
+    params.read_logit2 = read2 ? read_logit2->data_ptr<float>() : nullptr;
+    params.weight2 = read2 ? reinterpret_cast<const __nv_bfloat16*>(weight2->data_ptr()) : nullptr;
+    params.new_streams = new_streams.data_ptr();
+    params.out1 = out1_ptr;
+    params.q1 = q1_ptr;
+    params.scales1 = sc1_ptr;
+    params.out2 = out2_ptr;
+    params.q2 = q2_ptr;
+    params.scales2 = sc2_ptr;
+    params.streams_row_stride_vec = static_cast<size_t>(streams.stride(0) / streams_vec_elems);
+    params.extra_row_stride_u4 =
+        has_extra ? static_cast<size_t>(extra_update->stride(0) / 8ll) : 0u;
+    params.out1_row_stride_u4 = out1_stride_u4;
+    params.out2_row_stride_u4 = out2_stride_u4;
+    params.max_forget = static_cast<float>(max_forget);
+    params.eps1 = static_cast<float>(eps1);
+    params.eps2 = static_cast<float>(eps2);
+    params.M = static_cast<uint32_t>(M);
+    params.H = static_cast<uint32_t>(H);
+    params.num_streams = static_cast<uint32_t>(num_streams);
+    params.store_normed1 = store_normed1 ? 1u : 0u;
+    params.quantize1 = quantize1 ? 1u : 0u;
+    params.store_normed2 = eff_store2 ? 1u : 0u;
+    params.quantize2 = eff_quant2 ? 1u : 0u;
+
+    const c10::cuda::CUDAGuard device_guard(device_);
+    const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device_).stream();
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_status);
+    const bool is_capturing =
+        (cap_err == cudaSuccess && cap_status != cudaStreamCaptureStatusNone);
+
+    const bool fast_shape =
+        ((streams_bf16 && num_streams == 3) || (!streams_bf16 && num_streams == 4)) &&
+        ((H % 256ll) == 0ll) && (H <= 4096ll);
+    const int64_t numel = M * H;
+
+    // Check if Fused Prefill CE-DMA BF12 should handle large prefill payloads.
+    const char* env_dma_en = std::getenv("FLAN_ML5_PCIE_BULK_AR_DMA_BF12");
+    const bool dma_bf12_enabled = !(env_dma_en != nullptr && std::strcmp(env_dma_en, "0") == 0);
+    const int64_t dma_bf12_min_elems =
+        parse_env_i64("FLAN_ML5_PCIE_BULK_AR_DMA_BF12_MIN_ELEMS", 786432ll);
+    const size_t slot_cap = std::min(slot_bytes_, local_dma_pack_slot_bytes_);
+    const size_t pipe_cap =
+        (numel * 2ll >= 8ll * 1024ll * 1024ll)
+            ? std::min<size_t>(slot_cap, 6u * 1024u * 1024u)
+            : slot_cap;
+    const int64_t max_bf12_elems = static_cast<int64_t>(max_bf12_chunk_elems(pipe_cap));
+    const int64_t max_bf12_rows = max_bf12_elems / H;
+
+    if (!is_capturing && dma_bf12_enabled && M > 64 && numel >= dma_bf12_min_elems &&
+        max_bf12_rows >= 1) {
+      // ---- Part C: Fused Prefill CE-DMA BF12 (whole-row chunked double-buffered pipeline) ----
+      const __nv_bfloat16* upd_ptr = params.update;
+      const int pack_threads = 256;
+      const int pack_warps_per_cta = pack_threads >> 5;
+
+      auto launch_unpack_wide = [&](uint32_t row_off, uint32_t crows,
+                                    const Bf12ChunkLayout& lay, bool is_last,
+                                    bool wait_exit, int slot) {
+        const int gdim = static_cast<int>(std::min<uint32_t>(crows, 128u));
+        if (fast_shape) {
+          const int u_threads = static_cast<int>(H / 8ll);
+          const size_t smem_bytes = static_cast<size_t>(H) * sizeof(uint16_t);
+          launch_dma2_bf12_unpack_wide_fast(
+              streams_bf16, read2, any_quant, wait_exit, gdim, u_threads, smem_bytes, stream,
+              params, local_slot_bytes_ptr(slot), row_off, crows, lay, is_last, slot);
+        } else {
+          const size_t smem_bytes =
+              4096u + static_cast<size_t>(read2 ? 2u : 1u) * static_cast<size_t>(H) * 2u;
+          launch_dma2_bf12_unpack_wide_general(
+              streams_bf16, wait_exit, gdim, 256, smem_bytes, stream,
+              params, local_slot_bytes_ptr(slot), row_off, crows, lay, is_last, slot);
+        }
+      };
+
+      // Double-buffer whenever M >= 256 so chunk 0's unpack+wide_norm overlaps with
+      // chunk 1's CE-DMA PCIe transfer (turns M=512 from 1.0x to ~1.25x!).
+      if (M <= max_bf12_rows && M < 256) {
+        const int s = host_dma_slot_;
+        host_dma_slot_ ^= 1;
+        const Bf12ChunkLayout lay = compute_bf12_layout(static_cast<uint32_t>(numel));
+        const int64_t work_ctas = std::max<int64_t>(
+            1ll, (static_cast<int64_t>(lay.num_warp_tiles) + pack_warps_per_cta - 1) /
+                     pack_warps_per_cta);
+        const int pack_gdim = choose_dma_sm_blocks(numel * 2ll, work_ctas, 0);
+
+        launch_dma2_bf12_pack(true, pack_gdim, pack_threads, stream, upd_ptr, local_pack_slot(s), lay);
+
+        dma2_pre_copy_wait_kernel<true><<<1, 1, 0, stream>>>(
+            local_dma2_tx_seq(s),
+            local_dma2_consumed(s),
+            local_call_epoch(),
+            local_dma2_seen_sm_epoch(),
+            local_dma2_rendez_flag(),
+            peer_dma2_rendez_flag(),
+            local_dma2_rendez_epoch());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        cudaError_t err = cudaMemcpyAsync(
+            peer_slot_bytes_ptr(s), local_pack_slot(s), lay.total_bytes,
+            cudaMemcpyDeviceToDevice, stream);
+        TORCH_CHECK(err == cudaSuccess,
+                    "all_reduce_wide_write_read_rms_norm dma cudaMemcpyAsync failed: ",
+                    cudaGetErrorString(err));
+
+        dma2_signal_and_wait_single_kernel<<<1, 1, 0, stream>>>(
+            local_dma2_tx_seq(s),
+            local_dma2_rx_seq(s),
+            peer_dma2_arrived(s),
+            local_dma2_arrived(s),
+            local_dma2_local_sent(s),
+            reinterpret_cast<uint32_t*>(local_pack_slot(s)));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        launch_unpack_wide(0u, static_cast<uint32_t>(M), lay, /*is_last=*/true, /*wait_exit=*/true, s);
+        return;
+      }
+
+      // Multi-chunk whole-row 2-stream overlapped CE-DMA BF12 pipeline!
+      int64_t num_chunks = std::max<int64_t>(2ll, (M + max_bf12_rows - 1ll) / max_bf12_rows);
+      int64_t chunk_rows_step = (M + num_chunks - 1ll) / num_chunks;
+      chunk_rows_step = std::min(chunk_rows_step, max_bf12_rows);
+      num_chunks = (M + chunk_rows_step - 1ll) / chunk_rows_step;
+
+      const int start_slot = host_dma_slot_;
+      host_dma_slot_ ^= static_cast<int>(num_chunks & 1ll);
+
+      auto issue_pack_and_dma = [&](int64_t c) {
+        const int s = (start_slot + static_cast<int>(c)) & 1;
+        const int64_t roff = c * chunk_rows_step;
+        const int64_t crows = std::min(chunk_rows_step, M - roff);
+        const uint32_t celems = static_cast<uint32_t>(crows * H);
+        const Bf12ChunkLayout lay = compute_bf12_layout(celems);
+        const int64_t work_ctas = std::max<int64_t>(
+            1ll, (static_cast<int64_t>(lay.num_warp_tiles) + pack_warps_per_cta - 1) /
+                     pack_warps_per_cta);
+        const int pack_gdim = choose_dma_sm_blocks(static_cast<int64_t>(celems) * 2ll, work_ctas, 0);
+
+        cudaError_t err = cudaSuccess;
+        if (c == 0) {
+          err = cudaEventRecord(ev_pre_pack_, stream);
+          TORCH_CHECK(err == cudaSuccess, "cudaEventRecord(wide pre_pack) failed: ", cudaGetErrorString(err));
+        }
+
+        launch_dma2_bf12_pack(
+            true, pack_gdim, pack_threads, stream, upd_ptr + roff * H, local_pack_slot(s), lay);
+
+        err = cudaEventRecord(ev_compute_to_dma_, stream);
+        TORCH_CHECK(err == cudaSuccess, "cudaEventRecord(wide pack->dma) failed: ", cudaGetErrorString(err));
+
+        if (c == 0) {
+          err = cudaStreamWaitEvent(dma_stream_, ev_pre_pack_, 0);
+          TORCH_CHECK(err == cudaSuccess, "cudaStreamWaitEvent(wide pre_pack) failed: ", cudaGetErrorString(err));
+          dma2_pre_copy_wait_kernel<true><<<1, 1, 0, dma_stream_>>>(
+              local_dma2_tx_seq(s),
+              local_dma2_consumed(s),
+              local_call_epoch(),
+              local_dma2_seen_sm_epoch(),
+              local_dma2_rendez_flag(),
+              peer_dma2_rendez_flag(),
+              local_dma2_rendez_epoch());
+          C10_CUDA_KERNEL_LAUNCH_CHECK();
+        } else if (c >= 2) {
+          dma2_pre_copy_wait_kernel<false><<<1, 1, 0, dma_stream_>>>(
+              local_dma2_tx_seq(s),
+              local_dma2_consumed(s),
+              local_call_epoch(),
+              local_dma2_seen_sm_epoch(),
+              local_dma2_rendez_flag(),
+              peer_dma2_rendez_flag(),
+              local_dma2_rendez_epoch());
+          C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+
+        err = cudaStreamWaitEvent(dma_stream_, ev_compute_to_dma_, 0);
+        TORCH_CHECK(err == cudaSuccess, "cudaStreamWaitEvent(wide pack->dma) failed: ", cudaGetErrorString(err));
+
+        err = cudaMemcpyAsync(
+            peer_slot_bytes_ptr(s), local_pack_slot(s), lay.total_bytes,
+            cudaMemcpyDeviceToDevice, dma_stream_);
+        TORCH_CHECK(err == cudaSuccess,
+                    "all_reduce_wide_write_read_rms_norm dma cudaMemcpyAsync failed: ",
+                    cudaGetErrorString(err));
+
+        dma2_post_copy_signal_kernel<<<1, 1, 0, dma_stream_>>>(
+            local_dma2_tx_seq(s),
+            peer_dma2_arrived(s),
+            local_dma2_local_sent(s),
+            reinterpret_cast<uint32_t*>(local_pack_slot(s)));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+      };
+
+      auto issue_wait_and_unpack = [&](int64_t c) {
+        const int s = (start_slot + static_cast<int>(c)) & 1;
+        const int64_t roff = c * chunk_rows_step;
+        const int64_t crows = std::min(chunk_rows_step, M - roff);
+        const uint32_t celems = static_cast<uint32_t>(crows * H);
+        const Bf12ChunkLayout lay = compute_bf12_layout(celems);
+
+        dma2_wait_arrived_and_sent_kernel<<<1, 1, 0, stream>>>(
+            local_dma2_rx_seq(s), local_dma2_arrived(s), local_dma2_local_sent(s));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        const bool is_last = (c == num_chunks - 1);
+        launch_unpack_wide(
+            static_cast<uint32_t>(roff), static_cast<uint32_t>(crows),
+            lay, is_last, is_last, s);
+      };
+
+      issue_pack_and_dma(0);
+      issue_pack_and_dma(1);
+      for (int64_t c = 0; c < num_chunks - 2; ++c) {
+        issue_wait_and_unpack(c);
+        issue_pack_and_dma(c + 2);
+      }
+      issue_wait_and_unpack(num_chunks - 2);
+      issue_wait_and_unpack(num_chunks - 1);
+
+      cudaError_t err = cudaEventRecord(ev_dma_to_compute_, dma_stream_);
+      TORCH_CHECK(err == cudaSuccess, "cudaEventRecord(wide dma->compute) failed: ", cudaGetErrorString(err));
+      err = cudaStreamWaitEvent(stream, ev_dma_to_compute_, 0);
+      TORCH_CHECK(err == cudaSuccess, "cudaStreamWaitEvent(wide dma->compute) failed: ", cudaGetErrorString(err));
+      return;
+    }
+
+    // ---- Part B: Single-Kernel SM120 PCIe-IPC Fused Path (Decode M<=64 fast + general) ----
+    const int64_t max_sm_rows = static_cast<int64_t>(slot_bytes_ / (static_cast<size_t>(H) * 2u));
+    TORCH_CHECK(max_sm_rows >= 1, "slot_bytes too small for hidden_size=", H);
+
+    if (fast_shape && M <= max_sm_rows) {
+      // M<=16: 1 CTA/row; 17<=M<=40: cap at 16 CTAs (avoids SM120 PCIe Gen5 x8 write-credit
+      // cliff at 24..32 CTAs, cutting M=32 from 17.6 us to 13.9 us); M>40: min(M, 64).
+      const int64_t default_cap = (M <= 16) ? M : ((M <= 40) ? 16ll : 64ll);
+      const int64_t env_cap = parse_env_i64("FLAN_ML5_AR_WIDE_MAX_CTAS", default_cap);
+      const int64_t cap =
+          std::max<int64_t>(1ll, std::min<int64_t>(env_cap, static_cast<int64_t>(kMaxCTAs)));
+      const int gdim = static_cast<int>(std::min<int64_t>(M, cap));
+      const int threads = static_cast<int>(H / 8ll);
+      launch_ar_wide_1shot_fast(
+          streams_bf16, read2, any_quant, enable_pdl, gdim, threads, stream, params);
+      return;
+    }
+
+    const size_t gen_smem = static_cast<size_t>(read2 ? 2u : 1u) * static_cast<size_t>(H) * 2u;
+    for (int64_t roff = 0; roff < M; roff += max_sm_rows) {
+      const int64_t crows = std::min(max_sm_rows, M - roff);
+      const bool is_last = (roff + crows == M);
+      const int gdim = static_cast<int>(std::min<int64_t>(crows, 128ll));
+      launch_ar_wide_sm_general(
+          streams_bf16, enable_pdl, gdim, 256, gen_smem, stream,
+          params, static_cast<uint32_t>(roff), static_cast<uint32_t>(crows), is_last);
+    }
   }
 
   // ---- Baseline 4a: cudaMemcpyPeerAsync + BF16 Add ----
@@ -10414,41 +12313,202 @@ class PcieTp2Workspace {
 
   void launch_dma2_bf12_pack(
       bool aligned,
-      bool check_pre_copy,
-      bool check_sm_epoch,
       int gdim,
       int threads,
       cudaStream_t stream,
       const __nv_bfloat16* inp_ptr,
       uint8_t* pack_base,
-      const Bf12ChunkLayout& lay,
-      int slot) {
-    auto invoke = [&](auto kfn) {
-      kfn<<<gdim, threads, 0, stream>>>(
+      const Bf12ChunkLayout& lay) {
+    if (aligned) {
+      dma2_bf12_pack_kernel<true><<<gdim, threads, 0, stream>>>(
           inp_ptr, pack_base,
           lay.num_elems, lay.num_groups, lay.num_warp_tiles, lay.full_warp_tiles,
           lay.outlier_cap, lay.off_sm, lay.off_nib, lay.off_emax, lay.off_outliers,
-          local_dma2_bf12_overflow(),
-          local_dma2_tx_seq(slot), local_dma2_consumed(slot),
-          local_call_epoch(), local_dma2_seen_sm_epoch(),
-          local_dma2_rendez_flag(), peer_dma2_rendez_flag(), local_dma2_rendez_epoch());
-    };
-    if (aligned) {
-      if (!check_pre_copy) {
-        invoke(dma2_bf12_pack_kernel<true, false, false>);
-      } else if (check_sm_epoch) {
-        invoke(dma2_bf12_pack_kernel<true, true, true>);
-      } else {
-        invoke(dma2_bf12_pack_kernel<true, true, false>);
-      }
+          local_dma2_bf12_overflow());
     } else {
-      if (!check_pre_copy) {
-        invoke(dma2_bf12_pack_kernel<false, false, false>);
-      } else if (check_sm_epoch) {
-        invoke(dma2_bf12_pack_kernel<false, true, true>);
-      } else {
-        invoke(dma2_bf12_pack_kernel<false, true, false>);
+      dma2_bf12_pack_kernel<false><<<gdim, threads, 0, stream>>>(
+          inp_ptr, pack_base,
+          lay.num_elems, lay.num_groups, lay.num_warp_tiles, lay.full_warp_tiles,
+          lay.outlier_cap, lay.off_sm, lay.off_nib, lay.off_emax, lay.off_outliers,
+          local_dma2_bf12_overflow());
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+
+  template <bool kStreamsBf16, int kS>
+  void launch_ar_wide_1shot_fast_s(
+      bool read2,
+      bool any_quant,
+      bool enable_pdl,
+      int gdim,
+      int threads,
+      cudaStream_t stream,
+      const WideNormParams& p) {
+    auto run = [&](auto kfn, bool pdl) {
+      launch_maybe_pdl(
+          kfn, gdim, threads, stream, pdl,
+          p, local_slot0(), peer_slot0(), local_flags(), peer_flags(),
+          local_call_epoch(), local_cta_done(), slot_stride_packs_);
+    };
+    const int mode = (read2 ? 4 : 0) | (any_quant ? 2 : 0) | (enable_pdl ? 1 : 0);
+    switch (mode) {
+      case 0: run(tp2_ar_wide_norm_1shot_fast_kernel<kStreamsBf16, false, false, false, kS>, false); break;
+      case 1: run(tp2_ar_wide_norm_1shot_fast_kernel<kStreamsBf16, false, false, true, kS>, true); break;
+      case 2: run(tp2_ar_wide_norm_1shot_fast_kernel<kStreamsBf16, false, true, false, kS>, false); break;
+      case 3: run(tp2_ar_wide_norm_1shot_fast_kernel<kStreamsBf16, false, true, true, kS>, true); break;
+      case 4: run(tp2_ar_wide_norm_1shot_fast_kernel<kStreamsBf16, true, false, false, kS>, false); break;
+      case 5: run(tp2_ar_wide_norm_1shot_fast_kernel<kStreamsBf16, true, false, true, kS>, true); break;
+      case 6: run(tp2_ar_wide_norm_1shot_fast_kernel<kStreamsBf16, true, true, false, kS>, false); break;
+      default: run(tp2_ar_wide_norm_1shot_fast_kernel<kStreamsBf16, true, true, true, kS>, true); break;
+    }
+  }
+
+  void launch_ar_wide_1shot_fast(
+      bool streams_bf16,
+      bool read2,
+      bool any_quant,
+      bool enable_pdl,
+      int gdim,
+      int threads,
+      cudaStream_t stream,
+      const WideNormParams& p) {
+    if (streams_bf16) {
+      launch_ar_wide_1shot_fast_s<true, 3>(read2, any_quant, enable_pdl, gdim, threads, stream, p);
+    } else {
+      launch_ar_wide_1shot_fast_s<false, 4>(read2, any_quant, enable_pdl, gdim, threads, stream, p);
+    }
+  }
+
+  void launch_ar_wide_sm_general(
+      bool streams_bf16,
+      bool enable_pdl,
+      int gdim,
+      int threads,
+      size_t smem_bytes,
+      cudaStream_t stream,
+      const WideNormParams& p,
+      uint32_t row_offset,
+      uint32_t chunk_rows,
+      bool is_last_chunk) {
+    auto run = [&](auto kfn, bool pdl) {
+      launch_maybe_pdl_smem(
+          kfn, gdim, threads, smem_bytes, stream, pdl,
+          p, local_slot0(), peer_slot0(), local_flags(), peer_flags(),
+          local_call_epoch(), local_cta_done(), slot_stride_packs_,
+          row_offset, chunk_rows, is_last_chunk);
+    };
+    const int mode = (streams_bf16 ? 2 : 0) | (enable_pdl ? 1 : 0);
+    switch (mode) {
+      case 0: run(tp2_ar_wide_norm_sm_general_kernel<false, false>, false); break;
+      case 1: run(tp2_ar_wide_norm_sm_general_kernel<false, true>, true); break;
+      case 2: run(tp2_ar_wide_norm_sm_general_kernel<true, false>, false); break;
+      default: run(tp2_ar_wide_norm_sm_general_kernel<true, true>, true); break;
+    }
+  }
+
+  template <bool kStreamsBf16, int kS>
+  void launch_dma2_bf12_unpack_wide_fast_s(
+      bool read2,
+      bool any_quant,
+      bool wait_exit,
+      int gdim,
+      int threads,
+      size_t smem_bytes,
+      cudaStream_t stream,
+      const WideNormParams& p,
+      const uint8_t* peer_packed_base,
+      uint32_t row_offset,
+      uint32_t chunk_rows,
+      const Bf12ChunkLayout& lay,
+      bool is_last_chunk,
+      int slot) {
+    auto run = [&](auto kfn) {
+      if (smem_bytes > 48u * 1024u) {
+        cudaError_t attr_err = cudaFuncSetAttribute(
+            kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes));
+        TORCH_CHECK(attr_err == cudaSuccess,
+                    "cudaFuncSetAttribute(wide_fast) failed: ", cudaGetErrorString(attr_err));
       }
+      kfn<<<static_cast<unsigned int>(gdim), static_cast<unsigned int>(threads), smem_bytes, stream>>>(
+          p, peer_packed_base, row_offset, chunk_rows,
+          lay.outlier_cap, lay.off_sm, lay.off_nib, lay.off_emax, lay.off_outliers,
+          is_last_chunk, local_dma2_rx_seq(slot), local_dma2_cta_done(),
+          peer_dma2_consumed(slot), local_dma2_consumed(slot));
+    };
+    const int mode = (read2 ? 4 : 0) | (any_quant ? 2 : 0) | (wait_exit ? 1 : 0);
+    switch (mode) {
+      case 0: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, false, false, false, kS>); break;
+      case 1: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, false, false, true, kS>); break;
+      case 2: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, false, true, false, kS>); break;
+      case 3: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, false, true, true, kS>); break;
+      case 4: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, true, false, false, kS>); break;
+      case 5: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, true, false, true, kS>); break;
+      case 6: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, true, true, false, kS>); break;
+      default: run(dma2_bf12_unpack_wide_norm_fast_ack_kernel<kStreamsBf16, true, true, true, kS>); break;
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+
+  void launch_dma2_bf12_unpack_wide_fast(
+      bool streams_bf16,
+      bool read2,
+      bool any_quant,
+      bool wait_exit,
+      int gdim,
+      int threads,
+      size_t smem_bytes,
+      cudaStream_t stream,
+      const WideNormParams& p,
+      const uint8_t* peer_packed_base,
+      uint32_t row_offset,
+      uint32_t chunk_rows,
+      const Bf12ChunkLayout& lay,
+      bool is_last_chunk,
+      int slot) {
+    if (streams_bf16) {
+      launch_dma2_bf12_unpack_wide_fast_s<true, 3>(
+          read2, any_quant, wait_exit, gdim, threads, smem_bytes, stream,
+          p, peer_packed_base, row_offset, chunk_rows, lay, is_last_chunk, slot);
+    } else {
+      launch_dma2_bf12_unpack_wide_fast_s<false, 4>(
+          read2, any_quant, wait_exit, gdim, threads, smem_bytes, stream,
+          p, peer_packed_base, row_offset, chunk_rows, lay, is_last_chunk, slot);
+    }
+  }
+
+  void launch_dma2_bf12_unpack_wide_general(
+      bool streams_bf16,
+      bool wait_exit,
+      int gdim,
+      int threads,
+      size_t smem_bytes,
+      cudaStream_t stream,
+      const WideNormParams& p,
+      const uint8_t* peer_packed_base,
+      uint32_t row_offset,
+      uint32_t chunk_rows,
+      const Bf12ChunkLayout& lay,
+      bool is_last_chunk,
+      int slot) {
+    auto run = [&](auto kfn) {
+      if (smem_bytes > 48u * 1024u) {
+        cudaError_t attr_err = cudaFuncSetAttribute(
+            kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes));
+        TORCH_CHECK(attr_err == cudaSuccess,
+                    "cudaFuncSetAttribute(wide_general) failed: ", cudaGetErrorString(attr_err));
+      }
+      kfn<<<static_cast<unsigned int>(gdim), static_cast<unsigned int>(threads), smem_bytes, stream>>>(
+          p, peer_packed_base, row_offset, chunk_rows,
+          lay.outlier_cap, lay.off_sm, lay.off_nib, lay.off_emax, lay.off_outliers,
+          is_last_chunk, local_dma2_rx_seq(slot), local_dma2_cta_done(),
+          peer_dma2_consumed(slot), local_dma2_consumed(slot));
+    };
+    const int mode = (streams_bf16 ? 2 : 0) | (wait_exit ? 1 : 0);
+    switch (mode) {
+      case 0: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<false, false>); break;
+      case 1: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<false, true>); break;
+      case 2: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<true, false>); break;
+      default: run(dma2_bf12_unpack_wide_norm_general_ack_kernel<true, true>); break;
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
@@ -10496,7 +12556,8 @@ class PcieTp2Workspace {
   void close_noexcept() {
     if (local_slab_ == nullptr && peer_slab_ == nullptr && sample_scratch_ == nullptr &&
         local_dma_pack_buf_ == nullptr && dma_stream_ == nullptr &&
-        ev_compute_to_dma_ == nullptr && ev_dma_to_compute_ == nullptr) {
+        ev_compute_to_dma_ == nullptr && ev_dma_to_compute_ == nullptr &&
+        ev_pre_pack_ == nullptr) {
       return;
     }
     int prev_dev = -1;
@@ -10504,6 +12565,10 @@ class PcieTp2Workspace {
     if (device_ >= 0 && prev_dev != device_) cudaSetDevice(device_);
     // Quiesce in-flight kernels on this device before releasing peer/local IPC memory.
     (void)cudaDeviceSynchronize();
+    if (ev_pre_pack_ != nullptr) {
+      cudaEventDestroy(ev_pre_pack_);
+      ev_pre_pack_ = nullptr;
+    }
     if (ev_compute_to_dma_ != nullptr) {
       cudaEventDestroy(ev_compute_to_dma_);
       ev_compute_to_dma_ = nullptr;
@@ -10645,6 +12710,7 @@ class PcieTp2Workspace {
   cudaStream_t dma_stream_ = nullptr;
   cudaEvent_t ev_compute_to_dma_ = nullptr;
   cudaEvent_t ev_dma_to_compute_ = nullptr;
+  cudaEvent_t ev_pre_pack_ = nullptr;
   int host_dma_slot_ = 0;
   cudaIpcMemHandle_t local_handle_{};
 };
@@ -10676,6 +12742,39 @@ static torch::Tensor tp2_bulk_all_reduce_bf16_dma_bf12(
     int blocks = 0,
     int threads = 256) {
   return ws.all_reduce_bf16_dma_bf12(inp, out, blocks, threads);
+}
+
+static void tp2_all_reduce_wide_write_read_rms_norm(
+    PcieTp2Workspace& ws,
+    const torch::Tensor& streams,
+    const torch::Tensor& update,
+    const c10::optional<torch::Tensor>& extra_update,
+    const torch::Tensor& write_logit,
+    const torch::Tensor& retention_logit,
+    double max_forget,
+    const torch::Tensor& read_logit1,
+    const torch::Tensor& weight1,
+    double eps1,
+    bool store_normed1,
+    bool quantize1,
+    const c10::optional<torch::Tensor>& read_logit2,
+    const c10::optional<torch::Tensor>& weight2,
+    double eps2,
+    bool store_normed2,
+    bool quantize2,
+    torch::Tensor& new_streams,
+    const c10::optional<torch::Tensor>& out1,
+    const c10::optional<torch::Tensor>& q1,
+    const c10::optional<torch::Tensor>& scales1,
+    const c10::optional<torch::Tensor>& out2,
+    const c10::optional<torch::Tensor>& q2,
+    const c10::optional<torch::Tensor>& scales2,
+    bool enable_pdl = true) {
+  ws.all_reduce_wide_write_read_rms_norm(
+      streams, update, extra_update, write_logit, retention_logit, max_forget,
+      read_logit1, weight1, eps1, store_normed1, quantize1,
+      read_logit2, weight2, eps2, store_normed2, quantize2,
+      new_streams, out1, q1, scales1, out2, q2, scales2, enable_pdl);
 }
 
 static torch::Tensor tp2_bulk_all_reduce_bf16_exp12(
@@ -10959,6 +13058,33 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("blocks") = 0,
           py::arg("threads") = 256)
       .def(
+          "all_reduce_wide_write_read_rms_norm",
+          &flan_pcie_tp2::PcieTp2Workspace::all_reduce_wide_write_read_rms_norm,
+          py::arg("streams"),
+          py::arg("update"),
+          py::arg("extra_update"),
+          py::arg("write_logit"),
+          py::arg("retention_logit"),
+          py::arg("max_forget"),
+          py::arg("read_logit1"),
+          py::arg("weight1"),
+          py::arg("eps1"),
+          py::arg("store_normed1"),
+          py::arg("quantize1"),
+          py::arg("read_logit2"),
+          py::arg("weight2"),
+          py::arg("eps2"),
+          py::arg("store_normed2"),
+          py::arg("quantize2"),
+          py::arg("new_streams"),
+          py::arg("out1"),
+          py::arg("q1"),
+          py::arg("scales1"),
+          py::arg("out2"),
+          py::arg("q2"),
+          py::arg("scales2"),
+          py::arg("enable_pdl") = true)
+      .def(
           "all_reduce_int8",
           &flan_pcie_tp2::PcieTp2Workspace::all_reduce_int8,
           py::arg("inp"),
@@ -11118,6 +13244,34 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("out"),
       py::arg("blocks") = 0,
       py::arg("threads") = 256);
+  m.def(
+      "tp2_all_reduce_wide_write_read_rms_norm",
+      &flan_pcie_tp2::tp2_all_reduce_wide_write_read_rms_norm,
+      py::arg("ws"),
+      py::arg("streams"),
+      py::arg("update"),
+      py::arg("extra_update"),
+      py::arg("write_logit"),
+      py::arg("retention_logit"),
+      py::arg("max_forget"),
+      py::arg("read_logit1"),
+      py::arg("weight1"),
+      py::arg("eps1"),
+      py::arg("store_normed1"),
+      py::arg("quantize1"),
+      py::arg("read_logit2"),
+      py::arg("weight2"),
+      py::arg("eps2"),
+      py::arg("store_normed2"),
+      py::arg("quantize2"),
+      py::arg("new_streams"),
+      py::arg("out1"),
+      py::arg("q1"),
+      py::arg("scales1"),
+      py::arg("out2"),
+      py::arg("q2"),
+      py::arg("scales2"),
+      py::arg("enable_pdl") = true);
   m.def(
       "tp2_bulk_all_reduce_int8",
       &flan_pcie_tp2::tp2_bulk_all_reduce_int8,
