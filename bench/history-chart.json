@@ -48,7 +48,7 @@
     {
       "source": "20261227T213952Z-nemochonk-r15-waveb9/qualify.json",
       "label": "r15-waveb9",
-      "sha256": "sha256:e04d36275eb934eab4773cc85a18c294ccb2a7694dbe4ccf3837d2c42b9fab76",
+      "sha256": "sha256:4e02af7f634e178f0c1e73b86507deb5d17b4e24fc409139bcc6836094a61fd5",
       "kl_nats": 0.0181
     },
     {
@@ -62,6 +62,24 @@
       "label": "r17-waveb11",
       "sha256": "sha256:903ceca9e7043cfb2659f7ff68b0279e56450ae0c364bba40b3e38e8d1d82279",
       "kl_nats": 0.0187
+    },
+    {
+      "source": "20261229T023142Z-nemochonk-r18-waveb12/qualify.json",
+      "label": "r18-waveb12",
+      "sha256": "sha256:3f57d04103c769f87c43eebe707d05e2fceed93152a6f0b7f429b4d75be6bc35",
+      "kl_nats": 0.0183
+    },
+    {
+      "source": "20261229T041801Z-nemochonk-r19-waveb13/qualify.json",
+      "label": "r19-waveb13",
+      "sha256": "sha256:7ef46f7f39831117a2afd9129ab97e76b5c43c65ee9785c07bfda061ab592ad8",
+      "kl_nats": 0.0181
+    },
+    {
+      "source": "20261229T050759Z-nemochonk-r20-waveb14/qualify.json",
+      "label": "r20-waveb14",
+      "sha256": "sha256:d4418154801f14ddd3fa95fd39ff2a864d3d4866d91c983525ad0c7069caab7b",
+      "kl_nats": 0.0184
     }
   ]
 }

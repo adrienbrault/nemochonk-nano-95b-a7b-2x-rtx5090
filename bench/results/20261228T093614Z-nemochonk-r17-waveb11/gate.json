@@ -167,7 +167,7 @@
       "need": "N17",
       "status": "PASS",
       "location": "scripts/serve.sh:158",
-      "detail": "cache root /root/.cache/vllm is in mount /srv/qwen5090/cache/day0/nemochonk-nano/vllm-79edfc866a0fcbdad016bdcfa4035697149232249572215317b02fd369e24d4d:/root/.cache, keyed by the image digest 79edfc866a0f",
+      "detail": "cache root /root/.cache/vllm is in mount /var/cache/nemochonk-nano-95b-a7b/vllm-79edfc866a0fcbdad016bdcfa4035697149232249572215317b02fd369e24d4d:/root/.cache, keyed by the image digest 79edfc866a0f",
       "fix": "Bind-mount the cache root from a host directory named after the image digest, e.g. -v \"$CACHE_ROOT/vllm-${IMAGE_DIGEST#sha256:}\":/root/.cache."
     },
     {
@@ -176,7 +176,7 @@
       "need": "N17",
       "status": "PASS",
       "location": "scripts/serve.sh:158",
-      "detail": "TRITON_CACHE_DIR=/root/.cache/triton is inside mount /srv/qwen5090/cache/day0/nemochonk-nano/vllm-79edfc866a0fcbdad016bdcfa4035697149232249572215317b02fd369e24d4d:/root/.cache",
+      "detail": "TRITON_CACHE_DIR=/root/.cache/triton is inside mount /var/cache/nemochonk-nano-95b-a7b/vllm-79edfc866a0fcbdad016bdcfa4035697149232249572215317b02fd369e24d4d:/root/.cache",
       "fix": "Pass -e TRITON_CACHE_DIR=/root/.cache/triton (a directory inside the mounted cache)."
     },
     {

@@ -42,6 +42,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 
@@ -1256,17 +1257,55 @@ __global__ void __launch_bounds__(256, 4) fill_oob_neg_inf_kernel(
 static constexpr int kFusedMaxTopK = 2048;
 static constexpr int kFusedMaxHeadroom = 2048;  // fits uint16_t free_slot[2048]
 static constexpr int kPruneBins9 = 512;
-static constexpr int kPruneDeferMargin = 64;    // defer non-final prune when cnt <= topk + 64 & tau valid
+static constexpr int kPruneDeferMargin = 512;   // default non-final prune defer margin (env-overridable)
 static constexpr int kSlabPruneThreads = 128;   // 4 warps x 8.3 KiB SMEM -> 12 CTAs/SM = 1 wave for M=1536!
 static constexpr int kFixupThreads = 128;
 static constexpr int kFixupMaxKSplits = 128;
 
-__host__ __device__ __forceinline__ int fused_defer_lim(int topk, int cap) {
-  return (cap - topk >= 256) ? kPruneDeferMargin : 0;
+// Runtime env knobs (read on host per call; zero GPU sync, CUDA-graph safe):
+//   - FLAN_ML5_INDEXER_PRUNE_DEFER_MARGIN: integer >= 0 (default 512)
+//   - FLAN_ML5_INDEXER_4H_BMQ64: "1" (default, BM_Q=64 512T 2x K-slab reuse) vs
+//                                "0" (BM_Q=32 256T baseline for A/B)
+static int get_indexer_prune_defer_margin() {
+  const char* env = std::getenv("FLAN_ML5_INDEXER_PRUNE_DEFER_MARGIN");
+  if (env != nullptr && env[0] != '\0') {
+    char* endptr = nullptr;
+    const long v = std::strtol(env, &endptr, 10);
+    if (endptr != env && *endptr == '\0' && v >= 0) {
+      return (v > kFusedMaxHeadroom) ? kFusedMaxHeadroom : static_cast<int>(v);
+    }
+  }
+  return kPruneDeferMargin;
 }
 
-__host__ __device__ __forceinline__ int fused_tail_off(int topk, int cap) {
-  return (topk + fused_defer_lim(topk, cap) + 3) & ~3;
+static bool use_indexer_4h_bmq64() {
+  const char* env = std::getenv("FLAN_ML5_INDEXER_4H_BMQ64");
+  if (env == nullptr || env[0] == '\0') return true;
+  if (env[0] == '0' && env[1] == '\0') return false;
+  if (env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N') {
+    return false;
+  }
+  if ((env[0] == 'o' || env[0] == 'O') && (env[1] == 'f' || env[1] == 'F')) {
+    return false;
+  }
+  return true;
+}
+
+__host__ __device__ __forceinline__ int fused_clamp_defer_lim(
+    int topk, int cap, int req_defer) {
+  const int spare = cap - topk;
+  if (spare < 256 || req_defer <= 0) return 0;
+  // Keep at least half of spare headroom for guard slabs AND at least 256 slots
+  // above (topk + defer_lim) so 4-tile batches in k_splits==1 fixup never exceed cap.
+  const int max_by_half = spare >> 1;
+  const int max_by_fixup = spare - 256;
+  const int max_safe = (max_by_half < max_by_fixup) ? max_by_half : max_by_fixup;
+  if (max_safe <= 0) return 0;
+  return (req_defer < max_safe) ? req_defer : max_safe;
+}
+
+__host__ __device__ __forceinline__ int fused_tail_off(int topk, int defer_lim) {
+  return (topk + defer_lim + 3) & ~3;
 }
 
 __device__ __forceinline__ uint32_t fused_lanemask_lt() {
@@ -1354,6 +1393,37 @@ __device__ __forceinline__ void issue_load_k64_full_swizzled_256(
         gmem_k_base + (static_cast<int64_t>(vec_idx) << 4));
     cp_async_cg_16_pred(&smem_v4[(r << 3) | c_swiz], src, true);
   }
+}
+
+// 512-thread cooperative 64-token (8,192 B = 512 uint4) XOR-swizzled K-tile load
+// via cp.async: EXACTLY 1 uint4 load per thread (zero loop, 2x K-slab reuse!).
+__device__ __forceinline__ void issue_load_k64_swizzled_512(
+    uint32_t* smem_k_stage,
+    const uint8_t* __restrict__ gmem_k_base,
+    int valid_rows,
+    int tid) {
+  uint4* smem_v4 = reinterpret_cast<uint4*>(smem_k_stage);
+  const int r = tid >> 3;          // 0..63
+  const int c = tid & 7;           // 0..7
+  const int c_swiz = c ^ (r & 7);
+  const bool pred = (r < valid_rows);
+  const void* src = pred ? static_cast<const void*>(
+                               gmem_k_base + (static_cast<int64_t>(tid) << 4))
+                         : static_cast<const void*>(gmem_k_base);
+  cp_async_cg_16_pred(&smem_v4[(r << 3) | c_swiz], src, pred);
+}
+
+__device__ __forceinline__ void issue_load_k64_full_swizzled_512(
+    uint32_t* smem_k_stage,
+    const uint8_t* __restrict__ gmem_k_base,
+    int tid) {
+  uint4* smem_v4 = reinterpret_cast<uint4*>(smem_k_stage);
+  const int r = tid >> 3;          // 0..63
+  const int c = tid & 7;           // 0..7
+  const int c_swiz = c ^ (r & 7);
+  const void* src = static_cast<const void*>(
+      gmem_k_base + (static_cast<int64_t>(tid) << 4));
+  cp_async_cg_16_pred(&smem_v4[(r << 3) | c_swiz], src, true);
 }
 
 // Vectorized float2 k_scales + 6-shuffle bit-exact reduce-scatter variant of
@@ -2606,7 +2676,9 @@ __global__ void __launch_bounds__(256, 2) fp8_mqa_logits_4h_fused_topk_stream_ke
       const bool full64_f2 = (valid_k == kChunkTokens) && scales_aligned8;
 
       if constexpr (kIsSlab0) {
-        if (warp_all_direct0 && full64_f2 && k_base + kChunkTokens <= slab_end) {
+        const bool cap_aligned2 = ((cap & 1) == 0);
+        if (warp_all_direct0 && full64_f2 && cap_aligned2 &&
+            k_base + kChunkTokens <= slab_end) {
           // Ultra-fast ZERO-atomic direct float2/int2 Slab 0 path!
           #pragma unroll
           for (int pair = 0; pair < 4; ++pair) {
@@ -2645,10 +2717,17 @@ __global__ void __launch_bounds__(256, 2) fp8_mqa_logits_4h_fused_topk_stream_ke
             const int k1 = k0 + 1;
             if (my_direct_slab0) {
               if (k1 < slab_end) {
-                *reinterpret_cast<float2*>(stage_vals + my_row_base + k0) =
-                    make_float2(out_v0, out_v1);
-                *reinterpret_cast<int2*>(stage_cols + my_row_base + k0) =
-                    make_int2(k0, k1);
+                if (cap_aligned2) {
+                  *reinterpret_cast<float2*>(stage_vals + my_row_base + k0) =
+                      make_float2(out_v0, out_v1);
+                  *reinterpret_cast<int2*>(stage_cols + my_row_base + k0) =
+                      make_int2(k0, k1);
+                } else {
+                  stage_vals[my_row_base + k0] = out_v0;
+                  stage_vals[my_row_base + k1] = out_v1;
+                  stage_cols[my_row_base + k0] = k0;
+                  stage_cols[my_row_base + k1] = k1;
+                }
               } else if (k0 < slab_end) {
                 stage_vals[my_row_base + k0] = out_v0;
                 stage_cols[my_row_base + k0] = k0;
@@ -2843,6 +2922,526 @@ __global__ void __launch_bounds__(256, 2) fp8_mqa_logits_4h_fused_topk_stream_ke
 }
 
 // ============================================================================
+// Stage-A Slab Filter Kernel — Wave B12 BM_Q=64 Variant (16 warps = 512 threads,
+// 1 CTA/SM = 16 warps/SM, 128 regs/thread budget -> guaranteed 0/0/0 spills,
+// exact 24.00 KiB 3-stage XOR-swizzled SMEM -> +24 KiB extra L1, 2x fewer K-slab
+// L2/HBM reads, 1 cp.async/thread, and 4-pair 64-key batched register fast-reject!)
+//   - Warps 0..7 hold Q rows 0..31; warps 8..15 hold Q rows 32..63; ALL 16 warps
+//     share the exact same 24.00 KiB 3-stage K-slab SMEM tile.
+//   - Tail Q-tiles (q_end - q_start <= 32): inactive warps 8..15 still participate
+//     in cooperative K-slab cp.async and __syncthreads(), and cleanly skip Q loads,
+//     MMA, and atomic slab inserts (warp_ks_min == S_k, warp_ke_max == 0).
+// ============================================================================
+template <bool kIsSlab0>
+__global__ void __launch_bounds__(512, 1) fp8_mqa_logits_4h_fused_topk_stream_kernel_bmq64(
+    const uint8_t* __restrict__ q_fp8,       // [M_cur, 4, 128]
+    const uint8_t* __restrict__ k_fp8,       // [S_k, 128]
+    const float* __restrict__ k_scales,      // [S_k] (8-byte aligned when scales_aligned8)
+    const float* __restrict__ weights,       // [M_cur, 4]
+    const int32_t* __restrict__ cu_seqlen_ks,// [M_cur]
+    const int32_t* __restrict__ cu_seqlen_ke,// [M_cur]
+    const float* __restrict__ row_tau_f,     // [M_cur]
+    const int32_t* __restrict__ row_tau_st,  // [M_cur] (0=init, 1=NaN, 2=float)
+    float* __restrict__ stage_vals,          // [M_cur, cap]
+    int32_t* __restrict__ stage_cols,        // [M_cur, cap]
+    int32_t* __restrict__ row_cnt,           // [M_cur]
+    int M_cur,
+    int S_k,
+    int topk,
+    int cap,
+    int slab_start,
+    int slab_end,
+    int k_chunk,
+    bool scales_aligned8) {
+  const int q_base = static_cast<int>(blockIdx.x) << 6;  // 64 q-tokens per CTA!
+  const int k_chunk_start = slab_start + static_cast<int>(blockIdx.y) * k_chunk;
+  if (k_chunk_start >= slab_end) return;
+  int k_chunk_end = k_chunk_start + k_chunk;
+  if (k_chunk_end > slab_end) k_chunk_end = slab_end;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;       // 0..15 (0..7 -> rows 0..31, 8..15 -> rows 32..63)
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t0 = lane & 3;
+  const int sub_id = lane >> 3;       // 0..3 (4 contiguous 8-lane subgroups)
+  const int sub_lane = lane & 7;      // 0..7
+  const int sub_shift = sub_id << 3;  // 0, 8, 16, 24
+  const uint32_t sub_lt_mask = (1u << sub_lane) - 1u;
+
+  const int my_j = (g >> 2) + (g & 2);
+  const int my_col_off = ((g & 1) << 3) + (t0 << 1);
+  const int warp_q_base = q_base + (warp_id << 2);
+  const int my_m = warp_q_base + my_j;
+
+  // Compute warp & CTA [ks_min, ke_max] and interior-tile fast-path bounds.
+  int warp_ks_min = S_k;
+  int warp_ke_max = 0;
+  int warp_ks_max = 0;
+  int warp_ke_min = S_k;
+  bool warp_all_active = true;
+  int my_ks = 0;
+  int my_eff_ks = 0;
+  int my_eff_ke = 0;
+  int my_tau_state = 3;  // 3 = short / OOB -> accept nothing
+  bool my_direct_slab0 = false;
+
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int m = warp_q_base + j;
+    int ks_j = 0, eff_ks_j = 0, eff_ke_j = 0, st_j = 3;
+    bool dir0_j = false;
+    if (m < M_cur) {
+      ks_j = __ldg(cu_seqlen_ks + m);
+      const int ke_raw = __ldg(cu_seqlen_ke + m);
+      eff_ks_j = (ks_j > 0) ? ks_j : 0;
+      eff_ke_j = (ke_raw < S_k) ? ke_raw : S_k;
+      const int L_j =
+          (eff_ke_j > eff_ks_j && eff_ks_j < S_k) ? (eff_ke_j - eff_ks_j) : 0;
+      if (L_j > topk) {
+        if constexpr (kIsSlab0) {
+          st_j = 0;
+          dir0_j = (slab_start == 0 && ks_j == 0 && eff_ke_j >= slab_end);
+        } else {
+          st_j = __ldg(row_tau_st + m);
+        }
+        if (eff_ks_j < warp_ks_min) warp_ks_min = eff_ks_j;
+        if (eff_ke_j > warp_ke_max) warp_ke_max = eff_ke_j;
+        if (eff_ks_j > warp_ks_max) warp_ks_max = eff_ks_j;
+        if (eff_ke_j < warp_ke_min) warp_ke_min = eff_ke_j;
+      } else {
+        warp_all_active = false;
+      }
+    } else {
+      warp_all_active = false;
+    }
+    if (j == my_j) {
+      my_ks = ks_j;
+      my_eff_ks = eff_ks_j;
+      my_eff_ke = eff_ke_j;
+      my_tau_state = st_j;
+      my_direct_slab0 = dir0_j;
+    }
+  }
+
+  // Exact 24.00 KiB SMEM (1 CTA/SM -> 24 KiB SMEM + 104 KiB L1!).
+  __shared__ alignas(16) uint32_t smem_k[kStages][kChunkWords];
+  int* s_warp_ks = reinterpret_cast<int*>(smem_k[0]);
+  int* s_warp_ke = s_warp_ks + 16;
+  if (lane == 0) {
+    s_warp_ks[warp_id] = warp_ks_min;
+    s_warp_ke[warp_id] = warp_ke_max;
+  }
+  __syncthreads();
+
+  int tile_ks_min = s_warp_ks[0];
+  int tile_ke_max = s_warp_ke[0];
+  #pragma unroll
+  for (int w = 1; w < 16; ++w) {
+    if (s_warp_ks[w] < tile_ks_min) tile_ks_min = s_warp_ks[w];
+    if (s_warp_ke[w] > tile_ke_max) tile_ke_max = s_warp_ke[w];
+  }
+
+  int k_start =
+      (k_chunk_start > tile_ks_min) ? k_chunk_start : (tile_ks_min & ~63);
+  if (k_start < k_chunk_start) k_start = k_chunk_start;
+  int k_end = (k_chunk_end < tile_ke_max) ? k_chunk_end : tile_ke_max;
+  if (k_start >= k_end) return;
+  __syncthreads();  // Done reading s_warp_* before cp.async writes smem_k[0].
+
+  const int n_iters = (k_end - k_start + kChunkTokens - 1) >> 6;
+
+  // On Slab 0, direct_slab0 rows write directly to [0 .. slab_end-1] with ZERO atomics!
+  if constexpr (kIsSlab0) {
+    if (blockIdx.y == 0 && sub_lane == 0 && my_direct_slab0) {
+      row_cnt[my_m] = slab_end;
+    }
+  }
+
+  // Load this warp's 4 query tokens (16 rows x 128 B) once into 16 registers.
+  // Identical Q register footprint per thread to BM_Q=32!
+  uint32_t q_a0[4], q_a1[4], q_a2[4], q_a3[4];
+  const int j_lo = g >> 2;
+  const int h_lo = g & 3;
+  const int m_lo = warp_q_base + j_lo;
+  const int m_hi = warp_q_base + j_lo + 2;
+
+  float w_lo = 0.0f;
+  if (m_lo < M_cur) {
+    const int64_t q_row_idx = static_cast<int64_t>(m_lo) * kHeads + h_lo;
+    const uint32_t* q_ptr =
+        reinterpret_cast<const uint32_t*>(q_fp8 + q_row_idx * kHeadDim);
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      q_a0[ks] = __ldg(q_ptr + (ks << 3) + t0);
+      q_a2[ks] = __ldg(q_ptr + (ks << 3) + 4 + t0);
+    }
+    w_lo = __ldg(weights + q_row_idx);
+  } else {
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      q_a0[ks] = 0u;
+      q_a2[ks] = 0u;
+    }
+  }
+
+  float w_hi = 0.0f;
+  if (m_hi < M_cur) {
+    const int64_t q_row_idx = static_cast<int64_t>(m_hi) * kHeads + h_lo;
+    const uint32_t* q_ptr =
+        reinterpret_cast<const uint32_t*>(q_fp8 + q_row_idx * kHeadDim);
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      q_a1[ks] = __ldg(q_ptr + (ks << 3) + t0);
+      q_a3[ks] = __ldg(q_ptr + (ks << 3) + 4 + t0);
+    }
+    w_hi = __ldg(weights + q_row_idx);
+  } else {
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      q_a1[ks] = 0u;
+      q_a3[ks] = 0u;
+    }
+  }
+
+  const float my_tau_f =
+      (!kIsSlab0 && my_tau_state == 2) ? __ldg(row_tau_f + my_m) : 0.0f;
+  const int64_t my_row_base =
+      (my_m < M_cur) ? (static_cast<int64_t>(my_m) * cap) : 0;
+  const bool warp_fast_tau =
+      (!kIsSlab0) && warp_all_active && __all_sync(0xFFFFFFFFu, my_tau_state == 2);
+  const bool warp_all_direct0 =
+      kIsSlab0 && warp_all_active && __all_sync(0xFFFFFFFFu, my_direct_slab0);
+
+  const int my_loop_ks = (my_eff_ks > k_start) ? my_eff_ks : k_start;
+  const int my_loop_ke = (my_eff_ke < k_end) ? my_eff_ke : k_end;
+  const int warp_in_ks = (warp_ks_max > k_start) ? warp_ks_max : k_start;
+  const int warp_in_ke = (warp_ke_min < k_end) ? warp_ke_min : k_end;
+
+  // 3-stage pipeline prologue: pre-issue stages 0 and 1 (512 threads x 1 uint4!).
+  #pragma unroll
+  for (int p = 0; p < kStages - 1; ++p) {
+    if (p < n_iters) {
+      const int k_pos = k_start + (p << 6);
+      const int valid_rows =
+          (S_k - k_pos < kChunkTokens) ? (S_k - k_pos) : kChunkTokens;
+      const uint8_t* k_src = k_fp8 + static_cast<int64_t>(k_pos) * kHeadDim;
+      if (valid_rows == kChunkTokens) {
+        issue_load_k64_full_swizzled_512(smem_k[p], k_src, tid);
+      } else {
+        issue_load_k64_swizzled_512(smem_k[p], k_src, valid_rows, tid);
+      }
+    }
+    cp_async_commit_group();
+  }
+
+  int cur_stage = 0;
+  int nxt_stage = kStages - 1;  // 2
+  for (int iter = 0; iter < n_iters; ++iter) {
+    const int prefetch_iter = iter + (kStages - 1);
+    if (prefetch_iter < n_iters) {
+      const int p_k_pos = k_start + (prefetch_iter << 6);
+      const int p_valid_rows =
+          (S_k - p_k_pos < kChunkTokens) ? (S_k - p_k_pos) : kChunkTokens;
+      const uint8_t* k_src = k_fp8 + static_cast<int64_t>(p_k_pos) * kHeadDim;
+      if (p_valid_rows == kChunkTokens) {
+        issue_load_k64_full_swizzled_512(smem_k[nxt_stage], k_src, tid);
+      } else {
+        issue_load_k64_swizzled_512(smem_k[nxt_stage], k_src, p_valid_rows, tid);
+      }
+    }
+    cp_async_commit_group();
+    cp_async_wait_group<kStages - 1>();
+    __syncthreads();
+
+    const int k_base = k_start + (iter << 6);
+    // Inactive warps (including tail Q-tiles with warp_q_base >= M_cur) have
+    // warp_ks_min == S_k, warp_ke_max == 0 -> skip MMA/insert cleanly!
+    if (k_base + kChunkTokens > warp_ks_min && k_base < warp_ke_max) {
+      const int valid_k =
+          (S_k - k_base < kChunkTokens) ? (S_k - k_base) : kChunkTokens;
+      const float* scale_ptr = k_scales + k_base;
+      const bool full64_f2 = (valid_k == kChunkTokens) && scales_aligned8;
+
+      if constexpr (kIsSlab0) {
+        const bool cap_aligned2 = ((cap & 1) == 0);
+        if (warp_all_direct0 && full64_f2 && cap_aligned2 &&
+            k_base + kChunkTokens <= slab_end) {
+          #pragma unroll
+          for (int pair = 0; pair < 4; ++pair) {
+            const int r_base = pair << 4;
+            float out_v0, out_v1;
+            warp_compute_16k_4h_full64_f2(
+                smem_k[cur_stage], r_base, scale_ptr,
+                q_a0, q_a1, q_a2, q_a3, w_lo, w_hi, g, t0, out_v0, out_v1);
+            const int k0 = k_base + r_base + my_col_off;
+            *reinterpret_cast<float2*>(stage_vals + my_row_base + k0) =
+                make_float2(out_v0, out_v1);
+            *reinterpret_cast<int2*>(stage_cols + my_row_base + k0) =
+                make_int2(k0, k0 + 1);
+          }
+        } else {
+          #pragma unroll
+          for (int pair = 0; pair < 4; ++pair) {
+            const int r_base = pair << 4;
+            if (r_base >= valid_k) break;
+            const int k_pair_base = k_base + r_base;
+            if (k_pair_base + 16 <= warp_ks_min || k_pair_base >= warp_ke_max) {
+              continue;
+            }
+            float out_v0, out_v1;
+            if (full64_f2) {
+              warp_compute_16k_4h_full64_f2(
+                  smem_k[cur_stage], r_base, scale_ptr,
+                  q_a0, q_a1, q_a2, q_a3, w_lo, w_hi, g, t0, out_v0, out_v1);
+            } else {
+              warp_compute_16k_4h</*kHiRows=*/true, /*kFullChunk64=*/false>(
+                  smem_k[cur_stage], r_base, scale_ptr, valid_k,
+                  q_a0, q_a1, q_a2, q_a3, w_lo, w_hi, g, t0, out_v0, out_v1);
+            }
+            const int k0 = k_pair_base + my_col_off;
+            const int k1 = k0 + 1;
+            if (my_direct_slab0) {
+              if (k1 < slab_end) {
+                if (cap_aligned2) {
+                  *reinterpret_cast<float2*>(stage_vals + my_row_base + k0) =
+                      make_float2(out_v0, out_v1);
+                  *reinterpret_cast<int2*>(stage_cols + my_row_base + k0) =
+                      make_int2(k0, k1);
+                } else {
+                  stage_vals[my_row_base + k0] = out_v0;
+                  stage_vals[my_row_base + k1] = out_v1;
+                  stage_cols[my_row_base + k0] = k0;
+                  stage_cols[my_row_base + k1] = k1;
+                }
+              } else if (k0 < slab_end) {
+                stage_vals[my_row_base + k0] = out_v0;
+                stage_cols[my_row_base + k0] = k0;
+              }
+            }
+            const bool p0 = (!my_direct_slab0) && (my_tau_state == 0) &&
+                            (k0 >= my_loop_ks && k0 < my_loop_ke);
+            const bool p1 = (!my_direct_slab0) && (my_tau_state == 0) &&
+                            (k1 >= my_loop_ks && k1 < my_loop_ke);
+            if (__any_sync(0xFFFFFFFFu, p0 | p1)) {
+              const uint32_t m0 = __ballot_sync(0xFFFFFFFFu, p0);
+              const uint32_t m1 = __ballot_sync(0xFFFFFFFFu, p1);
+              const uint32_t sm0 = (m0 >> sub_shift) & 0xFFu;
+              const uint32_t sm1 = (m1 >> sub_shift) & 0xFFu;
+              const int cnt0 = __popc(sm0);
+              const int cnt1 = __popc(sm1);
+              const int total_add = cnt0 + cnt1;
+              int base = 0;
+              if (sub_lane == 0 && total_add > 0) {
+                base = atomicAdd(row_cnt + my_m, total_add);
+              }
+              base = __shfl_sync(0xFFFFFFFFu, base, sub_shift);
+              if (p0) {
+                const int pos = base + __popc(sm0 & sub_lt_mask);
+                if (pos < cap) {
+                  stage_vals[my_row_base + pos] = out_v0;
+                  stage_cols[my_row_base + pos] = k0 - my_ks;
+                }
+              }
+              if (p1) {
+                const int pos = base + cnt0 + __popc(sm1 & sub_lt_mask);
+                if (pos < cap) {
+                  stage_vals[my_row_base + pos] = out_v1;
+                  stage_cols[my_row_base + pos] = k1 - my_ks;
+                }
+              }
+            }
+          }
+        }
+      } else {
+        // Slabs 1..N: 4-pair (64-key) batched register fast-reject!
+        // Single __any_sync vote & single subgroup atomicAdd across all 64 keys.
+        const bool fast_in_tile =
+            warp_fast_tau && full64_f2 &&
+            (k_base >= warp_in_ks) && (k_base + kChunkTokens <= warp_in_ke);
+
+        if (fast_in_tile) {
+          float v00, v01, v10, v11, v20, v21, v30, v31;
+          warp_compute_16k_4h_full64_f2(
+              smem_k[cur_stage], 0, scale_ptr,
+              q_a0, q_a1, q_a2, q_a3, w_lo, w_hi, g, t0, v00, v01);
+          warp_compute_16k_4h_full64_f2(
+              smem_k[cur_stage], 16, scale_ptr,
+              q_a0, q_a1, q_a2, q_a3, w_lo, w_hi, g, t0, v10, v11);
+          warp_compute_16k_4h_full64_f2(
+              smem_k[cur_stage], 32, scale_ptr,
+              q_a0, q_a1, q_a2, q_a3, w_lo, w_hi, g, t0, v20, v21);
+          warp_compute_16k_4h_full64_f2(
+              smem_k[cur_stage], 48, scale_ptr,
+              q_a0, q_a1, q_a2, q_a3, w_lo, w_hi, g, t0, v30, v31);
+
+          const bool p00 = (v00 > my_tau_f);
+          const bool p01 = (v01 > my_tau_f);
+          const bool p10 = (v10 > my_tau_f);
+          const bool p11 = (v11 > my_tau_f);
+          const bool p20 = (v20 > my_tau_f);
+          const bool p21 = (v21 > my_tau_f);
+          const bool p30 = (v30 > my_tau_f);
+          const bool p31 = (v31 > my_tau_f);
+          if (__any_sync(0xFFFFFFFFu,
+                         ((p00 | p01) | (p10 | p11)) | ((p20 | p21) | (p30 | p31)))) {
+            const uint32_t m00 = (__ballot_sync(0xFFFFFFFFu, p00) >> sub_shift) & 0xFFu;
+            const uint32_t m01 = (__ballot_sync(0xFFFFFFFFu, p01) >> sub_shift) & 0xFFu;
+            const uint32_t m10 = (__ballot_sync(0xFFFFFFFFu, p10) >> sub_shift) & 0xFFu;
+            const uint32_t m11 = (__ballot_sync(0xFFFFFFFFu, p11) >> sub_shift) & 0xFFu;
+            const uint32_t m20 = (__ballot_sync(0xFFFFFFFFu, p20) >> sub_shift) & 0xFFu;
+            const uint32_t m21 = (__ballot_sync(0xFFFFFFFFu, p21) >> sub_shift) & 0xFFu;
+            const uint32_t m30 = (__ballot_sync(0xFFFFFFFFu, p30) >> sub_shift) & 0xFFu;
+            const uint32_t m31 = (__ballot_sync(0xFFFFFFFFu, p31) >> sub_shift) & 0xFFu;
+            const uint32_t pack_lo = m00 | (m01 << 8) | (m10 << 16) | (m11 << 24);
+            const uint32_t pack_hi = m20 | (m21 << 8) | (m30 << 16) | (m31 << 24);
+            const int cnt_lo = __popc(pack_lo);
+            const int total_add = cnt_lo + __popc(pack_hi);
+            int base = 0;
+            if (sub_lane == 0 && total_add > 0) {
+              base = atomicAdd(row_cnt + my_m, total_add);
+            }
+            base = __shfl_sync(0xFFFFFFFFu, base, sub_shift);
+            const int ka0 = k_base + my_col_off - my_ks;
+            if (p00) {
+              const int pos = base + __popc(pack_lo & sub_lt_mask);
+              if (pos < cap) {
+                stage_vals[my_row_base + pos] = v00;
+                stage_cols[my_row_base + pos] = ka0;
+              }
+            }
+            if (p01) {
+              const int pos = base + __popc(pack_lo & ((1u << (8 + sub_lane)) - 1u));
+              if (pos < cap) {
+                stage_vals[my_row_base + pos] = v01;
+                stage_cols[my_row_base + pos] = ka0 + 1;
+              }
+            }
+            if (p10) {
+              const int pos = base + __popc(pack_lo & ((1u << (16 + sub_lane)) - 1u));
+              if (pos < cap) {
+                stage_vals[my_row_base + pos] = v10;
+                stage_cols[my_row_base + pos] = ka0 + 16;
+              }
+            }
+            if (p11) {
+              const int pos = base + __popc(pack_lo & ((1u << (24 + sub_lane)) - 1u));
+              if (pos < cap) {
+                stage_vals[my_row_base + pos] = v11;
+                stage_cols[my_row_base + pos] = ka0 + 17;
+              }
+            }
+            const int base_hi = base + cnt_lo;
+            if (p20) {
+              const int pos = base_hi + __popc(pack_hi & sub_lt_mask);
+              if (pos < cap) {
+                stage_vals[my_row_base + pos] = v20;
+                stage_cols[my_row_base + pos] = ka0 + 32;
+              }
+            }
+            if (p21) {
+              const int pos = base_hi + __popc(pack_hi & ((1u << (8 + sub_lane)) - 1u));
+              if (pos < cap) {
+                stage_vals[my_row_base + pos] = v21;
+                stage_cols[my_row_base + pos] = ka0 + 33;
+              }
+            }
+            if (p30) {
+              const int pos = base_hi + __popc(pack_hi & ((1u << (16 + sub_lane)) - 1u));
+              if (pos < cap) {
+                stage_vals[my_row_base + pos] = v30;
+                stage_cols[my_row_base + pos] = ka0 + 48;
+              }
+            }
+            if (p31) {
+              const int pos = base_hi + __popc(pack_hi & ((1u << (24 + sub_lane)) - 1u));
+              if (pos < cap) {
+                stage_vals[my_row_base + pos] = v31;
+                stage_cols[my_row_base + pos] = ka0 + 49;
+              }
+            }
+          }
+        } else {
+          #pragma unroll
+          for (int pair = 0; pair < 4; ++pair) {
+            const int r_base = pair << 4;
+            if (r_base >= valid_k) break;
+            const int k_pair_base = k_base + r_base;
+            if (k_pair_base + 16 <= warp_ks_min || k_pair_base >= warp_ke_max) {
+              continue;
+            }
+            float out_v0, out_v1;
+            if (full64_f2) {
+              warp_compute_16k_4h_full64_f2(
+                  smem_k[cur_stage], r_base, scale_ptr,
+                  q_a0, q_a1, q_a2, q_a3, w_lo, w_hi, g, t0, out_v0, out_v1);
+            } else {
+              warp_compute_16k_4h</*kHiRows=*/true, /*kFullChunk64=*/false>(
+                  smem_k[cur_stage], r_base, scale_ptr, valid_k,
+                  q_a0, q_a1, q_a2, q_a3, w_lo, w_hi, g, t0, out_v0, out_v1);
+            }
+
+            const int k0 = k_pair_base + my_col_off;
+            const int k1 = k0 + 1;
+            const bool in0 = (k0 >= my_loop_ks && k0 < my_loop_ke);
+            const bool in1 = (k1 >= my_loop_ks && k1 < my_loop_ke);
+            bool p0, p1;
+            if (my_tau_state == 2) {
+              p0 = in0 && (out_v0 > my_tau_f);
+              p1 = in1 && (out_v1 > my_tau_f);
+            } else if (my_tau_state == 0) {
+              p0 = in0;
+              p1 = in1;
+            } else if (my_tau_state == 1) {
+              p0 = in0 && (out_v0 == out_v0);
+              p1 = in1 && (out_v1 == out_v1);
+            } else {
+              p0 = false;
+              p1 = false;
+            }
+
+            if (__any_sync(0xFFFFFFFFu, p0 | p1)) {
+              const uint32_t m0 = __ballot_sync(0xFFFFFFFFu, p0);
+              const uint32_t m1 = __ballot_sync(0xFFFFFFFFu, p1);
+              const uint32_t sm0 = (m0 >> sub_shift) & 0xFFu;
+              const uint32_t sm1 = (m1 >> sub_shift) & 0xFFu;
+              const int cnt0 = __popc(sm0);
+              const int cnt1 = __popc(sm1);
+              const int total_add = cnt0 + cnt1;
+              int base = 0;
+              if (sub_lane == 0 && total_add > 0) {
+                base = atomicAdd(row_cnt + my_m, total_add);
+              }
+              base = __shfl_sync(0xFFFFFFFFu, base, sub_shift);
+              if (p0) {
+                const int pos = base + __popc(sm0 & sub_lt_mask);
+                if (pos < cap) {
+                  stage_vals[my_row_base + pos] = out_v0;
+                  stage_cols[my_row_base + pos] = k0 - my_ks;
+                }
+              }
+              if (p1) {
+                const int pos = base + cnt0 + __popc(sm1 & sub_lt_mask);
+                if (pos < cap) {
+                  stage_vals[my_row_base + pos] = out_v1;
+                  stage_cols[my_row_base + pos] = k1 - my_ks;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    __syncthreads();
+    cur_stage = (cur_stage + 1 == kStages) ? 0 : (cur_stage + 1);
+    nxt_stage = (nxt_stage + 1 == kStages) ? 0 : (nxt_stage + 1);
+  }
+
+  cp_async_wait_all();
+}
+
+// ============================================================================
 // Stage-B Slab Prune Kernel (128T/row, 4-way PRIVATE-per-warp 512-bin hist9 ->
 // 8.3 KiB SMEM, <= 40 regs, 12 CTAs/SM -> ALL 1536 rows finish in 1 WAVE!)
 // ============================================================================
@@ -2863,13 +3462,14 @@ __global__ void __launch_bounds__(kSlabPruneThreads, 12) fp8_mqa_slab_prune_kern
     int S_k,
     int topk,
     int cap,
+    int defer_lim,
     int64_t out_stride0) {
   const int m = static_cast<int>(blockIdx.x);
   if (m >= M_cur) return;
 
   if constexpr (!kIsFinal) {
     const int cnt0 = row_cnt[m];
-    const int defer_max = topk + fused_defer_lim(topk, cap);
+    const int defer_max = topk + defer_lim;
     if (cnt0 <= defer_max && (cnt0 < topk || row_tau_st[m] != 0)) {
       if (cnt0 != row_prev_cnt[m] && threadIdx.x == 0) {
         row_prev_cnt[m] = cnt0;
@@ -2996,9 +3596,9 @@ __global__ void __launch_bounds__(kSlabPruneThreads, 12) fp8_mqa_slab_prune_kern
 //     per-row prune & topk_indices store to 1-wave parallel overflow_merge!
 // ============================================================================
 __device__ __forceinline__ int choose_fixup_k_splits(
-    int n_ovf, int M_cur, int s_len, int topk, int cap) {
+    int n_ovf, int M_cur, int s_len, int topk, int cap, int defer_lim) {
   if (n_ovf <= 0) return 0;
-  const int tail_off = fused_tail_off(topk, cap);
+  const int tail_off = fused_tail_off(topk, defer_lim);
   const int tail_len = cap - tail_off;
   if (2 * tail_len < topk + 512) return 1;
   const int num_vbufs = M_cur >> 1;
@@ -3033,6 +3633,7 @@ __global__ void __launch_bounds__(kFixupThreads, 3) fp8_mqa_slab_overflow_fixup_
     int S_k,
     int topk,
     int cap,
+    int defer_lim,
     int slab_start,
     int slab_end,
     bool scales_aligned8) {
@@ -3040,7 +3641,7 @@ __global__ void __launch_bounds__(kFixupThreads, 3) fp8_mqa_slab_overflow_fixup_
   if (n_ovf <= 0) return;
 
   const int s_len = slab_end - slab_start;
-  const int k_splits = choose_fixup_k_splits(n_ovf, M_cur, s_len, topk, cap);
+  const int k_splits = choose_fixup_k_splits(n_ovf, M_cur, s_len, topk, cap, defer_lim);
   const int q_groups = (n_ovf + 3) >> 2;  // BM_Q = 4
   const int total_tasks = q_groups * k_splits;
 
@@ -3076,7 +3677,7 @@ __global__ void __launch_bounds__(kFixupThreads, 3) fp8_mqa_slab_overflow_fixup_
   __shared__ int s_r0[4];
   __shared__ int s_r1[4];
 
-  const int tail_off = fused_tail_off(topk, cap);
+  const int tail_off = fused_tail_off(topk, defer_lim);
   const int tail_len = cap - tail_off;
   const int len0 = (k_splits == 1) ? cap : tail_len;
   const int buf_cap = (k_splits == 1) ? cap : (tail_len << 1);
@@ -3462,11 +4063,12 @@ __global__ void __launch_bounds__(kSlabPruneThreads, 8) fp8_mqa_slab_overflow_me
     int M_cur,
     int topk,
     int cap,
+    int defer_lim,
     int s_len,
     int64_t out_stride0) {
   const int n_ovf = *overflow_cnt;
   if (n_ovf <= 0) return;
-  const int k_splits = choose_fixup_k_splits(n_ovf, M_cur, s_len, topk, cap);
+  const int k_splits = choose_fixup_k_splits(n_ovf, M_cur, s_len, topk, cap, defer_lim);
 
   constexpr int kThreads = kSlabPruneThreads;
   const int tid = static_cast<int>(threadIdx.x);
@@ -3474,7 +4076,7 @@ __global__ void __launch_bounds__(kSlabPruneThreads, 8) fp8_mqa_slab_overflow_me
   const int warp_id = tid >> 5;
   const uint32_t lane_lt_mask = fused_lanemask_lt();
 
-  const int tail_off = fused_tail_off(topk, cap);
+  const int tail_off = fused_tail_off(topk, defer_lim);
   const int tail_len = cap - tail_off;
 
   __shared__ FusedPruneSmem9 s;
@@ -4147,21 +4749,32 @@ void fp8_mqa_logits_4h_fused_topk_prefill_sm120(
   // Size ephemeral L2-resident staging strictly <= 47.0 MiB (0 persistent VRAM):
   //   For topk=2048 -> headroom=1920, cap=3968 -> M=1536 fits in 1 single batch
   //   at 46.50 MiB (1.0x HBM read of k_fp8 across all 1536 rows!).
+  //   Always keep cap 4-element (16-byte) aligned so row base offsets for odd
+  //   rows remain 8/16-byte aligned for vectorized float2/int2 Slab-0 stores.
+  const int max_cap = (topk + kFusedMaxHeadroom) & ~3;
   const int headroom = std::min<int>(
       kFusedMaxHeadroom, std::max<int>(1024, (topk * 15) / 16));
   int cap = ((topk + headroom + 63) / 64) * 64;
-  if (cap > topk + kFusedMaxHeadroom) {
-    cap = topk + kFusedMaxHeadroom;
+  if (cap > max_cap) {
+    cap = max_cap;
   }
   if (S_k < cap) {
-    cap = std::max<int>(topk + 64, ((S_k + 63) / 64) * 64);
-    if (cap > topk + kFusedMaxHeadroom) cap = topk + kFusedMaxHeadroom;
+    const int min_cap = (topk + 64 + 3) & ~3;
+    cap = std::max<int>(min_cap, ((S_k + 63) / 64) * 64);
+    if (cap > max_cap) cap = max_cap;
   }
+
+  const bool use_bmq64 = use_indexer_4h_bmq64();
+  const int req_defer = get_indexer_prune_defer_margin();
+  const int defer_lim_h = fused_clamp_defer_lim(topk, cap, req_defer);
+  const int q_tile_rows = use_bmq64 ? 64 : 32;
+  const int64_t wave_ctas = use_bmq64 ? 170 : 340;
+  const int64_t tail_thresh = use_bmq64 ? 55 : 110;
 
   constexpr int64_t kMaxScratchBytes = 47LL * 1024LL * 1024LL;
   int max_rows_mem = static_cast<int>(kMaxScratchBytes / (static_cast<int64_t>(cap) * 8));
-  max_rows_mem = (max_rows_mem / 32) * 32;
-  if (max_rows_mem < 32) max_rows_mem = 32;
+  max_rows_mem = (max_rows_mem / q_tile_rows) * q_tile_rows;
+  if (max_rows_mem < q_tile_rows) max_rows_mem = q_tile_rows;
   const int M_batch = std::min<int>(M, max_rows_mem);
 
   // Build Sinks + Recency-First + Right-to-Left Geometric slab schedule on host
@@ -4169,11 +4782,11 @@ void fp8_mqa_logits_4h_fused_topk_prefill_sm120(
   //   - S_k <= cap: single 0-overflow slab [0, S_k).
   //   - S_k > cap:
   //       * Slab 0 (0 overflow): [0, sink_end) U [tail_0, S_k), total keys <= cap.
-  //       * Guard slabs (0 overflow): n_guard right-to-left slabs of width <= cap - topk
+  //       * Guard slabs (0 overflow): n_guard right-to-left slabs of width <= cap - topk - defer_lim
   //         so even row 0 of a 3072..4096-tok causal prefill chunk sees >= 3,200..4,225
   //         of its own most-recent keys + 512 sinks -> rock-solid tau!
-  //       * Interior [sink_end, cur) scanned Right-to-Left geometrically (step = 0.55x
-  //         effective seen, merge tail <= 0.65x). RoPE recency decreases moving leftward
+  //       * Interior [sink_end, cur) scanned Right-to-Left geometrically (step = 0.45x
+  //         effective seen, merge tail <= 0.50x). RoPE recency decreases moving leftward
   //         -> ~0 overflows on real LLMs, i.i.d. Gaussian, and mid-context needles!
   int slab_starts[64];
   int slab_ends[64];
@@ -4197,7 +4810,6 @@ void fp8_mqa_logits_4h_fused_topk_prefill_sm120(
     num_slabs = 1;
 
     int cur = tail_0;
-    const int defer_lim_h = fused_defer_lim(topk, cap);
     const int safe_headroom = cap - topk - defer_lim_h;
     const int guard_step = std::max<int>(64, safe_headroom & ~63);
     const int n_guard = (M > 2048) ? 3 : 2;
@@ -4211,9 +4823,9 @@ void fp8_mqa_logits_4h_fused_topk_prefill_sm120(
     }
 
     // Cap interior slabs at 130,048 keys (127 * 1024 = 15.88 MiB k_fp8 -> L2-resident
-    // with 46.5 MiB staging AND 48 * 127 = 6,096 CTAs = 17.93 full waves on 170-SM SM120!)
+    // with 46.5 MiB staging AND 24 * 127 = 3,048 CTAs = 17.93 full waves on 170-SM SM120!)
     constexpr int64_t kMaxInteriorSlabLen = 130048;
-    const int q_tiles_b = (M_batch + 31) >> 5;
+    const int q_tiles_b = (M_batch + q_tile_rows - 1) / q_tile_rows;
     const int causal_lag = std::min<int>(4096, 2 * M);
     while (cur > sink_end && num_slabs < 64) {
       const int rem = cur - sink_end;
@@ -4230,15 +4842,15 @@ void fp8_mqa_logits_4h_fused_topk_prefill_sm120(
             static_cast<int64_t>(static_cast<double>(seen_eff) * 0.45);
         if (step > kMaxInteriorSlabLen) step = kMaxInteriorSlabLen;
         step = (step / 64) * 64;
-        // Wave-align large slabs on 170-SM SM120 (340 CTAs/wave at 2 CTAs/SM):
-        // snapping off tiny <33% wave tails (e.g. 65536 -> 64512, 131072 -> 130048)
+        // Wave-align large slabs on 170-SM SM120 (170 CTAs/wave at BM_Q=64 1 CTA/SM,
+        // 340 CTAs/wave at BM_Q=32 2 CTAs/SM): snapping off tiny <33% wave tails
         // saves ~30 us per slab with zero overflow risk.
         if (step >= 16384 && q_tiles_b > 0) {
           constexpr int64_t kc = 1024;
           const int64_t n_kc = step / kc;
           const int64_t ctas = static_cast<int64_t>(q_tiles_b) * n_kc;
-          const int64_t tail_ctas = ctas % 340;
-          if (tail_ctas > 0 && tail_ctas <= 110) {
+          const int64_t tail_ctas = ctas % wave_ctas;
+          if (tail_ctas > 0 && tail_ctas <= tail_thresh) {
             const int64_t drop_kc = (tail_ctas + q_tiles_b - 1) / q_tiles_b;
             if (n_kc - drop_kc >= 14) {
               step = (n_kc - drop_kc) * kc;
@@ -4288,17 +4900,18 @@ void fp8_mqa_logits_4h_fused_topk_prefill_sm120(
   const int32_t* ke_base_ptr = cu_seqlen_ke.data_ptr<int32_t>();
   int32_t* out_base_ptr = topk_indices.data_ptr<int32_t>();
 
-  auto pick_k_chunk = [](int num_q_tiles, int s_len) -> int {
-    if (static_cast<int64_t>(num_q_tiles) * ((s_len + 1023) / 1024) >= 680) return 1024;
-    if (static_cast<int64_t>(num_q_tiles) * ((s_len + 511) / 512) >= 680) return 512;
-    if (static_cast<int64_t>(num_q_tiles) * ((s_len + 255) / 256) >= 680) return 256;
-    if (static_cast<int64_t>(num_q_tiles) * ((s_len + 127) / 128) >= 340) return 128;
+  auto pick_k_chunk = [wave_ctas](int num_q_tiles, int s_len) -> int {
+    const int64_t two_waves = wave_ctas << 1;
+    if (static_cast<int64_t>(num_q_tiles) * ((s_len + 1023) / 1024) >= two_waves) return 1024;
+    if (static_cast<int64_t>(num_q_tiles) * ((s_len + 511) / 512) >= two_waves) return 512;
+    if (static_cast<int64_t>(num_q_tiles) * ((s_len + 255) / 256) >= two_waves) return 256;
+    if (static_cast<int64_t>(num_q_tiles) * ((s_len + 127) / 128) >= wave_ctas) return 128;
     return 64;
   };
 
   for (int q_off = 0; q_off < M; q_off += M_batch) {
     const int M_cur = std::min<int>(M_batch, M - q_off);
-    const int num_q_tiles = (M_cur + 31) >> 5;  // BM_Q = 32!
+    const int num_q_tiles = (M_cur + q_tile_rows - 1) / q_tile_rows;
 
     C10_CUDA_CHECK(cudaMemsetAsync(
         row_cnt_ptr, 0, static_cast<size_t>(meta_zero_len) * sizeof(int32_t),
@@ -4317,17 +4930,25 @@ void fp8_mqa_logits_4h_fused_topk_prefill_sm120(
       const int s_len = s_end - s_start;
       const bool is_final = (sl == num_slabs - 1);
 
-      // Stage A: BM_Q=32 256T FP8 MQA + Register Fast-Reject Filter
+      // Stage A: BM_Q=64 (512T, 2x K-slab reuse, 4-pair fast-reject) or BM_Q=32 (256T)
       const int k_chunk = pick_k_chunk(num_q_tiles, s_len);
       const int num_k_chunks = (s_len + k_chunk - 1) / k_chunk;
       const dim3 filter_grid(static_cast<unsigned int>(num_q_tiles),
                              static_cast<unsigned int>(num_k_chunks));
       if (sl == 0) {
-        fp8_mqa_logits_4h_fused_topk_stream_kernel<true><<<filter_grid, 256u, 0, stream>>>(
-            q_cur, k_ptr, ks_scale_ptr, w_cur, ks_cur, ke_cur,
-            row_tau_f_ptr, row_tau_st_ptr, stage_vals_ptr, stage_cols_ptr,
-            row_cnt_ptr, M_cur, S_k, topk, cap, s_start, s_end, k_chunk,
-            scales_aligned8);
+        if (use_bmq64) {
+          fp8_mqa_logits_4h_fused_topk_stream_kernel_bmq64<true><<<filter_grid, 512u, 0, stream>>>(
+              q_cur, k_ptr, ks_scale_ptr, w_cur, ks_cur, ke_cur,
+              row_tau_f_ptr, row_tau_st_ptr, stage_vals_ptr, stage_cols_ptr,
+              row_cnt_ptr, M_cur, S_k, topk, cap, s_start, s_end, k_chunk,
+              scales_aligned8);
+        } else {
+          fp8_mqa_logits_4h_fused_topk_stream_kernel<true><<<filter_grid, 256u, 0, stream>>>(
+              q_cur, k_ptr, ks_scale_ptr, w_cur, ks_cur, ke_cur,
+              row_tau_f_ptr, row_tau_st_ptr, stage_vals_ptr, stage_cols_ptr,
+              row_cnt_ptr, M_cur, S_k, topk, cap, s_start, s_end, k_chunk,
+              scales_aligned8);
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
 
         if (slab0_tail_start < S_k) {
@@ -4336,19 +4957,35 @@ void fp8_mqa_logits_4h_fused_topk_prefill_sm120(
           const int t_num_k_chunks = (t_len + t_k_chunk - 1) / t_k_chunk;
           const dim3 tail_grid(static_cast<unsigned int>(num_q_tiles),
                                static_cast<unsigned int>(t_num_k_chunks));
-          fp8_mqa_logits_4h_fused_topk_stream_kernel<true><<<tail_grid, 256u, 0, stream>>>(
-              q_cur, k_ptr, ks_scale_ptr, w_cur, ks_cur, ke_cur,
-              row_tau_f_ptr, row_tau_st_ptr, stage_vals_ptr, stage_cols_ptr,
-              row_cnt_ptr, M_cur, S_k, topk, cap, slab0_tail_start, S_k, t_k_chunk,
-              scales_aligned8);
+          if (use_bmq64) {
+            fp8_mqa_logits_4h_fused_topk_stream_kernel_bmq64<true><<<tail_grid, 512u, 0, stream>>>(
+                q_cur, k_ptr, ks_scale_ptr, w_cur, ks_cur, ke_cur,
+                row_tau_f_ptr, row_tau_st_ptr, stage_vals_ptr, stage_cols_ptr,
+                row_cnt_ptr, M_cur, S_k, topk, cap, slab0_tail_start, S_k, t_k_chunk,
+                scales_aligned8);
+          } else {
+            fp8_mqa_logits_4h_fused_topk_stream_kernel<true><<<tail_grid, 256u, 0, stream>>>(
+                q_cur, k_ptr, ks_scale_ptr, w_cur, ks_cur, ke_cur,
+                row_tau_f_ptr, row_tau_st_ptr, stage_vals_ptr, stage_cols_ptr,
+                row_cnt_ptr, M_cur, S_k, topk, cap, slab0_tail_start, S_k, t_k_chunk,
+                scales_aligned8);
+          }
           C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
       } else {
-        fp8_mqa_logits_4h_fused_topk_stream_kernel<false><<<filter_grid, 256u, 0, stream>>>(
-            q_cur, k_ptr, ks_scale_ptr, w_cur, ks_cur, ke_cur,
-            row_tau_f_ptr, row_tau_st_ptr, stage_vals_ptr, stage_cols_ptr,
-            row_cnt_ptr, M_cur, S_k, topk, cap, s_start, s_end, k_chunk,
-            scales_aligned8);
+        if (use_bmq64) {
+          fp8_mqa_logits_4h_fused_topk_stream_kernel_bmq64<false><<<filter_grid, 512u, 0, stream>>>(
+              q_cur, k_ptr, ks_scale_ptr, w_cur, ks_cur, ke_cur,
+              row_tau_f_ptr, row_tau_st_ptr, stage_vals_ptr, stage_cols_ptr,
+              row_cnt_ptr, M_cur, S_k, topk, cap, s_start, s_end, k_chunk,
+              scales_aligned8);
+        } else {
+          fp8_mqa_logits_4h_fused_topk_stream_kernel<false><<<filter_grid, 256u, 0, stream>>>(
+              q_cur, k_ptr, ks_scale_ptr, w_cur, ks_cur, ke_cur,
+              row_tau_f_ptr, row_tau_st_ptr, stage_vals_ptr, stage_cols_ptr,
+              row_cnt_ptr, M_cur, S_k, topk, cap, s_start, s_end, k_chunk,
+              scales_aligned8);
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
       }
 
@@ -4360,14 +4997,14 @@ void fp8_mqa_logits_4h_fused_topk_prefill_sm120(
             static_cast<unsigned int>(kSlabPruneThreads), 0, stream>>>(
             ks_cur, ke_cur, stage_vals_ptr, stage_cols_ptr, row_cnt_ptr,
             row_prev_cnt_ptr, row_tau_f_ptr, row_tau_st_ptr, overflow_rows_ptr,
-            ovf_cnt_sl, out_cur, M_cur, S_k, topk, cap, out_stride0);
+            ovf_cnt_sl, out_cur, M_cur, S_k, topk, cap, defer_lim_h, out_stride0);
       } else {
         fp8_mqa_slab_prune_kernel<false><<<
             static_cast<unsigned int>(M_cur),
             static_cast<unsigned int>(kSlabPruneThreads), 0, stream>>>(
             ks_cur, ke_cur, stage_vals_ptr, stage_cols_ptr, row_cnt_ptr,
             row_prev_cnt_ptr, row_tau_f_ptr, row_tau_st_ptr, overflow_rows_ptr,
-            ovf_cnt_sl, nullptr, M_cur, S_k, topk, cap, out_stride0);
+            ovf_cnt_sl, nullptr, M_cur, S_k, topk, cap, defer_lim_h, out_stride0);
       }
       C10_CUDA_KERNEL_LAUNCH_CHECK();
 
@@ -4380,7 +5017,7 @@ void fp8_mqa_logits_4h_fused_topk_prefill_sm120(
             q_cur, k_ptr, ks_scale_ptr, w_cur, ks_cur, ke_cur,
             stage_vals_ptr, stage_cols_ptr, row_cnt_ptr,
             row_tau_f_ptr, row_tau_st_ptr, overflow_rows_ptr, ovf_cnt_sl,
-            split_cnt_ptr, M_cur, S_k, topk, cap, s_start, s_end,
+            split_cnt_ptr, M_cur, S_k, topk, cap, defer_lim_h, s_start, s_end,
             scales_aligned8);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
 
@@ -4391,13 +5028,13 @@ void fp8_mqa_logits_4h_fused_topk_prefill_sm120(
               merge_ctas, static_cast<unsigned int>(kSlabPruneThreads), 0, stream>>>(
               stage_vals_ptr, stage_cols_ptr, row_cnt_ptr, row_prev_cnt_ptr,
               row_tau_f_ptr, row_tau_st_ptr, overflow_rows_ptr, ovf_cnt_sl,
-              split_cnt_ptr, out_cur, M_cur, topk, cap, s_len, out_stride0);
+              split_cnt_ptr, out_cur, M_cur, topk, cap, defer_lim_h, s_len, out_stride0);
         } else {
           fp8_mqa_slab_overflow_merge_kernel<false><<<
               merge_ctas, static_cast<unsigned int>(kSlabPruneThreads), 0, stream>>>(
               stage_vals_ptr, stage_cols_ptr, row_cnt_ptr, row_prev_cnt_ptr,
               row_tau_f_ptr, row_tau_st_ptr, overflow_rows_ptr, ovf_cnt_sl,
-              split_cnt_ptr, nullptr, M_cur, topk, cap, s_len, out_stride0);
+              split_cnt_ptr, nullptr, M_cur, topk, cap, defer_lim_h, s_len, out_stride0);
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
       }

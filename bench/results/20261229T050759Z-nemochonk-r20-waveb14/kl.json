@@ -1,0 +1,298 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r20-waveb14",
+  "candidate_image_digest": "sha256:4ac51a8e330098da11308feecb6dd82bfa5008ae34353d339d1ea38e680f64f1",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.018422743167787498,
+  "p95_kl": 0.08150198833059427,
+  "max_kl": 0.53028508046231,
+  "top1_agreement": 0.9555420219244823,
+  "top5_agreement": 0.8876979293544333,
+  "high_conf_positions": 923,
+  "high_conf_flips": 0,
+  "high_conf_flip_rate": 0.0,
+  "reference_ppl": 2.4118774057548165,
+  "candidate_ppl": 2.3987335257735594,
+  "delta_ppl_pct": -0.544964679792405,
+  "mean_abs_delta_logprob": 0.1030058197697079,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.010334988128083424,
+      "top1_agreement": 0.9774011299435028,
+      "high_conf_positions": 394,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.020144421369968798,
+      "top1_agreement": 0.9616368286445013,
+      "high_conf_positions": 208,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.030521428948573768,
+      "top1_agreement": 0.9090909090909091,
+      "high_conf_positions": 86,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.017829079788633295,
+      "top1_agreement": 0.9576059850374065,
+      "high_conf_positions": 235,
+      "high_conf_flips": 0
+    }
+  ],
+  "position_buckets": [
+    {
+      "bucket": "pos 1..5",
+      "positions": 40,
+      "mean_kl": 0.0177761060599032,
+      "max_kl": 0.29456379749523276,
+      "top1_agreement": 0.875
+    },
+    {
+      "bucket": "pos 6..15",
+      "positions": 80,
+      "mean_kl": 0.019981947956079046,
+      "max_kl": 0.185079053420789,
+      "top1_agreement": 0.925
+    },
+    {
+      "bucket": "pos 16..50",
+      "positions": 280,
+      "mean_kl": 0.02573795181668522,
+      "max_kl": 0.53028508046231,
+      "top1_agreement": 0.9571428571428572
+    },
+    {
+      "bucket": "pos 51+",
+      "positions": 1242,
+      "mean_kl": 0.016693975598995797,
+      "max_kl": 0.4569513870775818,
+      "top1_agreement": 0.9597423510466989
+    }
+  ],
+  "hesitation": {
+    "positions": 56,
+    "mean_kl": 0.026101496262127898,
+    "ref_mass": 0.03055957463422368,
+    "cand_mass": 0.022940906384646676,
+    "delta_mass": -0.0076186682495770035,
+    "mass_ratio": 0.7506945583907162
+  },
+  "worst": [
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 27,
+      "kl": 0.53028508046231,
+      "token": " Ana",
+      "context": " pet: a cat, a dog or a parrot.",
+      "reference_top": [
+        {
+          "token": " Each",
+          "prob": 0.465
+        },
+        {
+          "token": " The",
+          "prob": 0.135
+        },
+        {
+          "token": " Ben",
+          "prob": 0.083
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ana",
+          "prob": 0.262
+        },
+        {
+          "token": " The",
+          "prob": 0.184
+        },
+        {
+          "token": " Ben",
+          "prob": 0.101
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 140,
+      "kl": 0.4569513870775818,
+      "token": " Every",
+      "context": " Ben has the dog, and Chloe has the cat.",
+      "reference_top": [
+        {
+          "token": "</s>",
+          "prob": 0.472
+        },
+        {
+          "token": "[/THINK]",
+          "prob": 0.291
+        },
+        {
+          "token": " The",
+          "prob": 0.047
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "[/THINK]",
+          "prob": 0.628
+        },
+        {
+          "token": "</s>",
+          "prob": 0.106
+        },
+        {
+          "token": " The",
+          "prob": 0.06
+        }
+      ]
+    },
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 179,
+      "kl": 0.38166970962182295,
+      "token": " to",
+      "context": "] = available - quantity\n        return True\n\n    def",
+      "reference_top": [
+        {
+          "token": " needs",
+          "prob": 0.525
+        },
+        {
+          "token": " set",
+          "prob": 0.106
+        },
+        {
+          "token": " low",
+          "prob": 0.08
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " needs",
+          "prob": 0.623
+        },
+        {
+          "token": " rest",
+          "prob": 0.072
+        },
+        {
+          "token": " low",
+          "prob": 0.069
+        }
+      ]
+    },
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 180,
+      "kl": 0.31489506398705314,
+      "token": "_re",
+      "context": " = available - quantity\n        return True\n\n    def to",
+      "reference_top": [
+        {
+          "token": "_re",
+          "prob": 0.398
+        },
+        {
+          "token": "_r",
+          "prob": 0.304
+        },
+        {
+          "token": "_order",
+          "prob": 0.055
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "_re",
+          "prob": 0.744
+        },
+        {
+          "token": "_r",
+          "prob": 0.1
+        },
+        {
+          "token": "_order",
+          "prob": 0.033
+        }
+      ]
+    },
+    {
+      "item": "structured-json",
+      "category": "structured",
+      "position": 5,
+      "kl": 0.29456379749523276,
+      "token": "\":",
+      "context": "{\n  \"service",
+      "reference_top": [
+        {
+          "token": "\":",
+          "prob": 0.503
+        },
+        {
+          "token": "Name",
+          "prob": 0.087
+        },
+        {
+          "token": "Type",
+          "prob": 0.058
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "\":",
+          "prob": 0.453
+        },
+        {
+          "token": "Name",
+          "prob": 0.262
+        },
+        {
+          "token": "Workspace",
+          "prob": 0.112
+        }
+      ]
+    }
+  ],
+  "thresholds": {
+    "max_kl": 0.025
+  }
+}

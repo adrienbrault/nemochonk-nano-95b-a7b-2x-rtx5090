@@ -1,0 +1,298 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r19-waveb13",
+  "candidate_image_digest": "sha256:bd630623fc7541db458b90e6561bd0e04a23505b8bbf13692f2dfa0a422ba1b5",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.01810651516407613,
+  "p95_kl": 0.07900512647400473,
+  "max_kl": 0.5121359351704444,
+  "top1_agreement": 0.9543239951278928,
+  "top5_agreement": 0.8868453105968207,
+  "high_conf_positions": 923,
+  "high_conf_flips": 0,
+  "high_conf_flip_rate": 0.0,
+  "reference_ppl": 2.4118774057548165,
+  "candidate_ppl": 2.399252584660267,
+  "delta_ppl_pct": -0.5234437316103301,
+  "mean_abs_delta_logprob": 0.10310042753779348,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.010163900718633935,
+      "top1_agreement": 0.9736346516007532,
+      "high_conf_positions": 394,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.018659801555609718,
+      "top1_agreement": 0.9641943734015346,
+      "high_conf_positions": 208,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.030835186760618225,
+      "top1_agreement": 0.8996865203761756,
+      "high_conf_positions": 86,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.01795875220183978,
+      "top1_agreement": 0.9625935162094763,
+      "high_conf_positions": 235,
+      "high_conf_flips": 0
+    }
+  ],
+  "position_buckets": [
+    {
+      "bucket": "pos 1..5",
+      "positions": 40,
+      "mean_kl": 0.0177761060599032,
+      "max_kl": 0.29456379749523276,
+      "top1_agreement": 0.875
+    },
+    {
+      "bucket": "pos 6..15",
+      "positions": 80,
+      "mean_kl": 0.019913178916198263,
+      "max_kl": 0.185079053420789,
+      "top1_agreement": 0.925
+    },
+    {
+      "bucket": "pos 16..50",
+      "positions": 280,
+      "mean_kl": 0.025412197034006153,
+      "max_kl": 0.5121359351704444,
+      "top1_agreement": 0.9607142857142857
+    },
+    {
+      "bucket": "pos 51+",
+      "positions": 1242,
+      "mean_kl": 0.016353771476811024,
+      "max_kl": 0.4046227625850132,
+      "top1_agreement": 0.9573268921095008
+    }
+  ],
+  "hesitation": {
+    "positions": 56,
+    "mean_kl": 0.026486052200816994,
+    "ref_mass": 0.03055957463422368,
+    "cand_mass": 0.023062758088830272,
+    "delta_mass": -0.007496816545393407,
+    "mass_ratio": 0.7546819078758472
+  },
+  "worst": [
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 27,
+      "kl": 0.5121359351704444,
+      "token": " Ana",
+      "context": " pet: a cat, a dog or a parrot.",
+      "reference_top": [
+        {
+          "token": " Each",
+          "prob": 0.465
+        },
+        {
+          "token": " The",
+          "prob": 0.135
+        },
+        {
+          "token": " Ben",
+          "prob": 0.083
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ana",
+          "prob": 0.262
+        },
+        {
+          "token": " The",
+          "prob": 0.18
+        },
+        {
+          "token": " Ben",
+          "prob": 0.099
+        }
+      ]
+    },
+    {
+      "item": "prose-explain",
+      "category": "prose",
+      "position": 121,
+      "kl": 0.4046227625850132,
+      "token": " ranges",
+      "context": " the largest range; when they sit at right angles, the",
+      "reference_top": [
+        {
+          "token": " smaller",
+          "prob": 0.231
+        },
+        {
+          "token": " range",
+          "prob": 0.17
+        },
+        {
+          "token": " ne",
+          "prob": 0.084
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " range",
+          "prob": 0.415
+        },
+        {
+          "token": " t",
+          "prob": 0.121
+        },
+        {
+          "token": " smaller",
+          "prob": 0.078
+        }
+      ]
+    },
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 179,
+      "kl": 0.37506595993884084,
+      "token": " to",
+      "context": "] = available - quantity\n        return True\n\n    def",
+      "reference_top": [
+        {
+          "token": " needs",
+          "prob": 0.525
+        },
+        {
+          "token": " set",
+          "prob": 0.106
+        },
+        {
+          "token": " low",
+          "prob": 0.08
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " needs",
+          "prob": 0.676
+        },
+        {
+          "token": " re",
+          "prob": 0.069
+        },
+        {
+          "token": " low",
+          "prob": 0.053
+        }
+      ]
+    },
+    {
+      "item": "structured-json",
+      "category": "structured",
+      "position": 5,
+      "kl": 0.29456379749523276,
+      "token": "\":",
+      "context": "{\n  \"service",
+      "reference_top": [
+        {
+          "token": "\":",
+          "prob": 0.503
+        },
+        {
+          "token": "Name",
+          "prob": 0.087
+        },
+        {
+          "token": "Type",
+          "prob": 0.058
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "\":",
+          "prob": 0.453
+        },
+        {
+          "token": "Name",
+          "prob": 0.262
+        },
+        {
+          "token": "Workspace",
+          "prob": 0.112
+        }
+      ]
+    },
+    {
+      "item": "math-rates",
+      "category": "math",
+      "position": 60,
+      "kl": 0.28691082625804,
+      "token": " in",
+      "context": " long does it take to fill the tank?\n\nSolution: Work",
+      "reference_top": [
+        {
+          "token": " rates",
+          "prob": 0.273
+        },
+        {
+          "token": " with",
+          "prob": 0.232
+        },
+        {
+          "token": " out",
+          "prob": 0.219
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " with",
+          "prob": 0.384
+        },
+        {
+          "token": " in",
+          "prob": 0.243
+        },
+        {
+          "token": " rates",
+          "prob": 0.121
+        }
+      ]
+    }
+  ],
+  "thresholds": {
+    "max_kl": 0.025
+  }
+}

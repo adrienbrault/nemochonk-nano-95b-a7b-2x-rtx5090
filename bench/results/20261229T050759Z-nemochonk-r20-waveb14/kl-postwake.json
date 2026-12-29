@@ -1,0 +1,300 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r20-waveb14-postwake",
+  "candidate_image_digest": "sha256:4ac51a8e330098da11308feecb6dd82bfa5008ae34353d339d1ea38e680f64f1",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.017944366578599803,
+  "p95_kl": 0.08357027716151356,
+  "max_kl": 0.6024517373954993,
+  "top1_agreement": 0.9543239951278928,
+  "top5_agreement": 0.8831912302070521,
+  "high_conf_positions": 923,
+  "high_conf_flips": 0,
+  "high_conf_flip_rate": 0.0,
+  "reference_ppl": 2.4118774057548165,
+  "candidate_ppl": 2.3945605543697024,
+  "delta_ppl_pct": -0.7179822383921965,
+  "mean_abs_delta_logprob": 0.1022540671586669,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.010016597038639106,
+      "top1_agreement": 0.9736346516007532,
+      "high_conf_positions": 394,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.018191127331892515,
+      "top1_agreement": 0.959079283887468,
+      "high_conf_positions": 208,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.0309212748956824,
+      "top1_agreement": 0.9059561128526645,
+      "high_conf_positions": 86,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.017878352658480864,
+      "top1_agreement": 0.9625935162094763,
+      "high_conf_positions": 235,
+      "high_conf_flips": 0
+    }
+  ],
+  "position_buckets": [
+    {
+      "bucket": "pos 1..5",
+      "positions": 40,
+      "mean_kl": 0.01621401546359706,
+      "max_kl": 0.20567659107034908,
+      "top1_agreement": 0.85
+    },
+    {
+      "bucket": "pos 6..15",
+      "positions": 80,
+      "mean_kl": 0.021300032828613202,
+      "max_kl": 0.25995040345723297,
+      "top1_agreement": 0.925
+    },
+    {
+      "bucket": "pos 16..50",
+      "positions": 280,
+      "mean_kl": 0.025430852347133045,
+      "max_kl": 0.6024517373954993,
+      "top1_agreement": 0.95
+    },
+    {
+      "bucket": "pos 51+",
+      "positions": 1242,
+      "mean_kl": 0.016096173929171228,
+      "max_kl": 0.39407490442066845,
+      "top1_agreement": 0.9605475040257649
+    }
+  ],
+  "hesitation": {
+    "positions": 56,
+    "mean_kl": 0.027858412206865118,
+    "ref_mass": 0.03055957463422368,
+    "cand_mass": 0.022561625417103857,
+    "delta_mass": -0.007997949217119823,
+    "mass_ratio": 0.7382833592139428
+  },
+  "worst": [
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 27,
+      "kl": 0.6024517373954993,
+      "token": " Ana",
+      "context": " pet: a cat, a dog or a parrot.",
+      "reference_top": [
+        {
+          "token": " Each",
+          "prob": 0.465
+        },
+        {
+          "token": " The",
+          "prob": 0.135
+        },
+        {
+          "token": " Ben",
+          "prob": 0.083
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ana",
+          "prob": 0.242
+        },
+        {
+          "token": " The",
+          "prob": 0.169
+        },
+        {
+          "token": " Ben",
+          "prob": 0.132
+        }
+      ]
+    },
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 179,
+      "kl": 0.39407490442066845,
+      "token": " to",
+      "context": "] = available - quantity\n        return True\n\n    def",
+      "reference_top": [
+        {
+          "token": " needs",
+          "prob": 0.525
+        },
+        {
+          "token": " set",
+          "prob": 0.106
+        },
+        {
+          "token": " low",
+          "prob": 0.08
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " needs",
+          "prob": 0.65
+        },
+        {
+          "token": " re",
+          "prob": 0.071
+        },
+        {
+          "token": " rest",
+          "prob": 0.069
+        }
+      ]
+    },
+    {
+      "item": "prose-explain",
+      "category": "prose",
+      "position": 121,
+      "kl": 0.3243168492282069,
+      "token": " ranges",
+      "context": " the largest range; when they sit at right angles, the",
+      "reference_top": [
+        {
+          "token": " smaller",
+          "prob": 0.231
+        },
+        {
+          "token": " range",
+          "prob": 0.17
+        },
+        {
+          "token": " ne",
+          "prob": 0.084
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " range",
+          "prob": 0.438
+        },
+        {
+          "token": " smaller",
+          "prob": 0.121
+        },
+        {
+          "token": " t",
+          "prob": 0.078
+        }
+      ]
+    },
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 180,
+      "kl": 0.29709119040590365,
+      "token": "_re",
+      "context": " = available - quantity\n        return True\n\n    def to",
+      "reference_top": [
+        {
+          "token": "_re",
+          "prob": 0.398
+        },
+        {
+          "token": "_r",
+          "prob": 0.304
+        },
+        {
+          "token": "_order",
+          "prob": 0.055
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "_re",
+          "prob": 0.698
+        },
+        {
+          "token": "_r",
+          "prob": 0.091
+        },
+        {
+          "token": "_order",
+          "prob": 0.048
+        }
+      ]
+    },
+    {
+      "item": "prose-explain",
+      "category": "prose",
+      "position": 120,
+      "kl": 0.2721564456207262,
+      "token": " the",
+      "context": " with the largest range; when they sit at right angles,",
+      "reference_top": [
+        {
+          "token": " at",
+          "prob": 0.722
+        },
+        {
+          "token": " near",
+          "prob": 0.105
+        },
+        {
+          "token": " around",
+          "prob": 0.046
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " at",
+          "prob": 0.525
+        },
+        {
+          "token": " ne",
+          "prob": 0.172
+        },
+        {
+          "token": " the",
+          "prob": 0.134
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "schema": "sonde-llm/waivers/v1",
+  "waivers": [
+    {
+      "receipt_sha256": "7ef46f7f39831117a2afd9129ab97e76b5c43c65ee9785c07bfda061ab592ad8",
+      "check": "live/chat-reverse",
+      "reason": "Model reasoning loop hit max_tokens=1024 on ELEPHANT letter-reversal probe (known stochastic GDN/thinking length fork); 84/85 strict checks PASS, 0/923 high-conf KL flips (cold 0.0181, post-wake 0.0183), and cold/post-wake numerics WITHIN_FLOOR (pos0 0.000000 16/16).",
+      "waived_utc": "2026-12-29T14:31:26Z",
+      "command": "release publish"
+    }
+  ]
+}

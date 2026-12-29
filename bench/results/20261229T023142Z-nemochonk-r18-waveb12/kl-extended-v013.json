@@ -1,0 +1,349 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "reference_label": "stock-mxfp4-v013-extended",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r18-waveb12-extended-v013",
+  "reference_image_digest": "sha256:dc213a112a6650038ca28277283a8753f8a9418c524511034123aeb66dead499",
+  "candidate_image_digest": "sha256:392871eddcb37f2462ac33202802af3c55088926b2112dd1f2982eeef11a4947",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview@001e8a39c5a0559a4da5683056bcc5547f0a2a18"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+  },
+  "corpus_sha256": "sha256:7e3d4593d9bd4d59eb14c058994567f332cc691f806672af9f504248a0ceb545",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 8090,
+  "uncovered": 0,
+  "mean_kl": 0.021577708258318024,
+  "p95_kl": 0.10034526905334996,
+  "max_kl": 1.9295719554543016,
+  "top1_agreement": 0.9489493201483312,
+  "top5_agreement": 0.8705067985167511,
+  "high_conf_positions": 4894,
+  "high_conf_flips": 1,
+  "high_conf_flip_rate": 0.0002043318348998774,
+  "reference_ppl": 2.5303350579290034,
+  "candidate_ppl": 2.551780842064683,
+  "delta_ppl_pct": 0.8475472079666837,
+  "mean_abs_delta_logprob": 0.1171723966798726,
+  "delta_positions": 8090,
+  "categories": [
+    {
+      "category": "agentic",
+      "positions": 930,
+      "mean_kl": 0.018946755056557307,
+      "top1_agreement": 0.964516129032258,
+      "high_conf_positions": 580,
+      "high_conf_flips": 1
+    },
+    {
+      "category": "chat",
+      "positions": 285,
+      "mean_kl": 0.024366648238133087,
+      "top1_agreement": 0.9543859649122807,
+      "high_conf_positions": 91,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.00791082021111215,
+      "top1_agreement": 0.975517890772128,
+      "high_conf_positions": 397,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "long_context",
+      "positions": 4857,
+      "mean_kl": 0.021731960054645866,
+      "top1_agreement": 0.9495573399217624,
+      "high_conf_positions": 3154,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "multilingual",
+      "positions": 264,
+      "mean_kl": 0.0387932634669867,
+      "top1_agreement": 0.8939393939393939,
+      "high_conf_positions": 82,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "raw_anchor",
+      "positions": 319,
+      "mean_kl": 0.030751464873113296,
+      "top1_agreement": 0.9184952978056427,
+      "high_conf_positions": 85,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "stem",
+      "positions": 503,
+      "mean_kl": 0.025483378738636694,
+      "top1_agreement": 0.9304174950298211,
+      "high_conf_positions": 265,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.018395583507405347,
+      "top1_agreement": 0.9501246882793017,
+      "high_conf_positions": 240,
+      "high_conf_flips": 0
+    }
+  ],
+  "length_buckets": [
+    {
+      "bucket": "<128 tok",
+      "positions": 236,
+      "mean_kl": 0.030303480356463658,
+      "top1_agreement": 0.9194915254237288
+    },
+    {
+      "bucket": ">=128 tok",
+      "positions": 7854,
+      "mean_kl": 0.021315512916433365,
+      "top1_agreement": 0.949834479246244
+    }
+  ],
+  "position_buckets": [
+    {
+      "bucket": "pos 1..5",
+      "positions": 80,
+      "mean_kl": 0.01502549754927178,
+      "max_kl": 0.22261272048503705,
+      "top1_agreement": 0.775
+    },
+    {
+      "bucket": "pos 6..15",
+      "positions": 160,
+      "mean_kl": 0.01724766877486267,
+      "max_kl": 0.2833831623613601,
+      "top1_agreement": 0.95625
+    },
+    {
+      "bucket": "pos 16..50",
+      "positions": 560,
+      "mean_kl": 0.02419503595497971,
+      "max_kl": 0.2956886687526861,
+      "top1_agreement": 0.9285714285714286
+    },
+    {
+      "bucket": "pos 51+",
+      "positions": 7290,
+      "mean_kl": 0.021543590242398394,
+      "max_kl": 1.9295719554543016,
+      "top1_agreement": 0.9522633744855967
+    }
+  ],
+  "hesitation": {
+    "positions": 156,
+    "mean_kl": 0.03840167497897292,
+    "ref_mass": 0.06867866822328483,
+    "cand_mass": 0.06651936427449681,
+    "delta_mass": -0.0021593039487880217,
+    "mass_ratio": 0.9685593211888182
+  },
+  "worst": [
+    {
+      "item": "agentic-patch",
+      "category": "agentic",
+      "position": 130,
+      "kl": 1.9295719554543016,
+      "token": "function",
+      "context": " [{\"id\": \"call_b2\", \"type\": \"",
+      "reference_top": [
+        {
+          "token": "function",
+          "prob": 0.928
+        },
+        {
+          "token": "functions",
+          "prob": 0.072
+        },
+        {
+          "token": "grep",
+          "prob": 0.0
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "functions",
+          "prob": 0.905
+        },
+        {
+          "token": "function",
+          "prob": 0.095
+        },
+        {
+          "token": "string",
+          "prob": 0.0
+        }
+      ]
+    },
+    {
+      "item": "multilingual-ja-es",
+      "category": "multilingual",
+      "position": 131,
+      "kl": 0.8743376129745981,
+      "token": "ubos",
+      "context": " inercia sintética permiten absorber rampas bruscas de n",
+      "reference_top": [
+        {
+          "token": "ubos",
+          "prob": 0.519
+        },
+        {
+          "token": "ubes",
+          "prob": 0.19
+        },
+        {
+          "token": "ubar",
+          "prob": 0.091
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "ubes",
+          "prob": 0.189
+        },
+        {
+          "token": "+",
+          "prob": 0.09
+        },
+        {
+          "token": "ubos",
+          "prob": 0.073
+        }
+      ]
+    },
+    {
+      "item": "raw-anchor-lighthouse",
+      "category": "raw_anchor",
+      "position": 125,
+      "kl": 0.6551266782746166,
+      "token": " lights",
+      "context": " three short, over and over, until a second set of",
+      "reference_top": [
+        {
+          "token": " flash",
+          "prob": 0.505
+        },
+        {
+          "token": " signals",
+          "prob": 0.237
+        },
+        {
+          "token": " lights",
+          "prob": 0.12
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " lights",
+          "prob": 0.503
+        },
+        {
+          "token": " signals",
+          "prob": 0.123
+        },
+        {
+          "token": " flash",
+          "prob": 0.121
+        }
+      ]
+    },
+    {
+      "item": "long-context-log",
+      "category": "long_context",
+      "position": 1066,
+      "kl": 0.5896028455581231,
+      "token": " `",
+      "context": "185 ms.\n- 09:36:15 DBA launched",
+      "reference_top": [
+        {
+          "token": " `",
+          "prob": 0.391
+        },
+        {
+          "token": " migration",
+          "prob": 0.102
+        },
+        {
+          "token": " hot",
+          "prob": 0.084
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " `",
+          "prob": 0.622
+        },
+        {
+          "token": " background",
+          "prob": 0.098
+        },
+        {
+          "token": " a",
+          "prob": 0.079
+        }
+      ]
+    },
+    {
+      "item": "long-context-log",
+      "category": "long_context",
+      "position": 986,
+      "kl": 0.49937174619351066,
+      "token": " `",
+      "context": " preserving async refund reconciliation.\n- 09:31:08",
+      "reference_top": [
+        {
+          "token": " HTTP",
+          "prob": 0.572
+        },
+        {
+          "token": " Error",
+          "prob": 0.193
+        },
+        {
+          "token": " Success",
+          "prob": 0.07
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " HTTP",
+          "prob": 0.252
+        },
+        {
+          "token": " CPU",
+          "prob": 0.236
+        },
+        {
+          "token": " Error",
+          "prob": 0.224
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}

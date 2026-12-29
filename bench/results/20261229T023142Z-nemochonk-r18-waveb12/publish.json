@@ -1,0 +1,55 @@
+{
+  "schema": "sonde-llm/publish/v1",
+  "image_id": "sha256:392871eddcb37f2462ac33202802af3c55088926b2112dd1f2982eeef11a4947",
+  "tags": [
+    "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090:2026-12-29-r18-waveb12"
+  ],
+  "repo_digest": "ghcr.io/adrienbrault/nemochonk-nano-95b-a7b-2x-rtx5090@sha256:392871eddcb37f2462ac33202802af3c55088926b2112dd1f2982eeef11a4947",
+  "pushed": true,
+  "manifest": {
+    "schema": "sonde-llm/manifest/v1",
+    "image_digest": "sha256:392871eddcb37f2462ac33202802af3c55088926b2112dd1f2982eeef11a4947",
+    "checkpoint": {
+      "revision": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+    },
+    "flags": {
+      "source": "launcher",
+      "args": {
+        "async_scheduling": "true",
+        "compilation_config": "{\"cudagraph_capture_sizes\":[1,2,4,8,16,32,64]}",
+        "config_format": "mistral",
+        "disable_custom_all_reduce": "true",
+        "enable_auto_tool_choice": "true",
+        "enable_batch_sharded_sampling": "true",
+        "enable_chunked_prefill": "true",
+        "enable_prefix_caching": "true",
+        "enable_prompt_tokens_details": "true",
+        "enable_sleep_mode": "true",
+        "kernel_config": "{\"sparse_indexer_topk_backend\":\"per_row\"}",
+        "kv_cache_memory_bytes": "6800000000",
+        "limit_mm_per_prompt": "{\"image\":256}",
+        "load_format": "mistral",
+        "max_model_len": "1048576",
+        "max_num_batched_tokens": "3072",
+        "max_num_seqs": "16",
+        "no_enable_extensible_kv_cache": "true",
+        "reasoning_parser": "mistral",
+        "served_model_name": "nemochonk-nano-95b-a7b",
+        "speculative_config": "{\"method\":\"mtp\",\"num_speculative_tokens\":3}",
+        "tensor_parallel_size": "2",
+        "tokenizer_mode": "mistral",
+        "tool_call_parser": "mistral"
+      }
+    },
+    "sha256": "sha256:b7651102feddf066f561f9696b909413b2cac644ce4765cea93fc9f54db65ac9"
+  },
+  "waivers": [
+    {
+      "receipt_sha256": "90a2e5a6dbeb14efb6917c955c23fac787aec455670d7497e48297b061e9a23a",
+      "check": "live/chat-reverse",
+      "reason": "Model reasoning loop hit max_tokens=1024 on ELEPHANT letter-reversal probe (known stochastic GDN/thinking length fork); 84/85 strict checks PASS, 0/923 high-conf KL flips (cold 0.0183, post-wake 0.0178), and cold/post-wake numerics WITHIN_FLOOR (pos0 0.000000 16/16).",
+      "waived_utc": "2026-12-29T14:31:21Z",
+      "command": "release publish"
+    }
+  ]
+}

@@ -1,0 +1,341 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "reference_label": "stock-mxfp4-sampled-v2",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r19-waveb13-sampled-v2",
+  "reference_image_digest": "sha256:dc213a112a6650038ca28277283a8753f8a9418c524511034123aeb66dead499",
+  "candidate_image_digest": "sha256:bd630623fc7541db458b90e6561bd0e04a23505b8bbf13692f2dfa0a422ba1b5",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview@001e8a39c5a0559a4da5683056bcc5547f0a2a18"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+  },
+  "corpus_sha256": "sha256:dda2751a96fe7a49e7a285913de83bc372da46da234a728116756b7cf2edf070",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 5843,
+  "uncovered": 0,
+  "mean_kl": 0.045685914991686914,
+  "p95_kl": 0.20614870448807388,
+  "max_kl": 1.9540915569155137,
+  "top1_agreement": 0.9289748416909122,
+  "top5_agreement": 0.882663015574233,
+  "high_conf_positions": 3336,
+  "high_conf_flips": 1,
+  "high_conf_flip_rate": 0.00029976019184652276,
+  "reference_ppl": 1.7307646743769876,
+  "candidate_ppl": 1.7993545089562182,
+  "delta_ppl_pct": 3.9629786530003264,
+  "mean_abs_delta_logprob": 0.13915871121000295,
+  "delta_positions": 5843,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 1024,
+      "mean_kl": 0.04266368077822265,
+      "top1_agreement": 0.939453125,
+      "high_conf_positions": 661,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "code-long",
+      "positions": 1024,
+      "mean_kl": 0.05650468280023565,
+      "top1_agreement": 0.90625,
+      "high_conf_positions": 468,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "code-think",
+      "positions": 1024,
+      "mean_kl": 0.05288184348419397,
+      "top1_agreement": 0.9013671875,
+      "high_conf_positions": 434,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "math-think",
+      "positions": 1024,
+      "mean_kl": 0.028940841800975222,
+      "top1_agreement": 0.9443359375,
+      "high_conf_positions": 630,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "prose",
+      "positions": 1024,
+      "mean_kl": 0.061307693130078854,
+      "top1_agreement": 0.927734375,
+      "high_conf_positions": 596,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "structured",
+      "positions": 501,
+      "mean_kl": 0.018488242491884226,
+      "top1_agreement": 0.9780439121756487,
+      "high_conf_positions": 432,
+      "high_conf_flips": 1
+    },
+    {
+      "category": "tools",
+      "positions": 222,
+      "mean_kl": 0.04309135138034716,
+      "top1_agreement": 0.9369369369369369,
+      "high_conf_positions": 115,
+      "high_conf_flips": 0
+    }
+  ],
+  "length_buckets": [
+    {
+      "bucket": "<128 tok",
+      "positions": 63,
+      "mean_kl": 0.02417354600842077,
+      "top1_agreement": 0.9682539682539683
+    },
+    {
+      "bucket": ">=128 tok",
+      "positions": 5780,
+      "mean_kl": 0.04592039236987823,
+      "top1_agreement": 0.9285467128027681
+    }
+  ],
+  "position_buckets": [
+    {
+      "bucket": "pos 1..5",
+      "positions": 70,
+      "mean_kl": 0.018330141490767598,
+      "max_kl": 0.11955012042102528,
+      "top1_agreement": 0.9285714285714286
+    },
+    {
+      "bucket": "pos 6..15",
+      "positions": 140,
+      "mean_kl": 0.05026973032228003,
+      "max_kl": 0.5893291828308099,
+      "top1_agreement": 0.9071428571428571
+    },
+    {
+      "bucket": "pos 16..50",
+      "positions": 490,
+      "mean_kl": 0.03803737322022741,
+      "max_kl": 0.6605588253078674,
+      "top1_agreement": 0.9530612244897959
+    },
+    {
+      "bucket": "pos 51+",
+      "positions": 5143,
+      "mean_kl": 0.04666218476940339,
+      "max_kl": 1.9540915569155137,
+      "top1_agreement": 0.9272797977833949
+    }
+  ],
+  "hesitation": {
+    "positions": 349,
+    "mean_kl": 0.06601609785569579,
+    "ref_mass": 0.04864544112173397,
+    "cand_mass": 0.04583342148499779,
+    "delta_mass": -0.0028120196367361766,
+    "mass_ratio": 0.9421935628109699
+  },
+  "worst": [
+    {
+      "item": "code-1",
+      "category": "code",
+      "position": 153,
+      "kl": 1.9540915569155137,
+      "token": " floats",
+      "context": ". Usually require positive. I can require >0. tokens",
+      "reference_top": [
+        {
+          "token": " >",
+          "prob": 0.195
+        },
+        {
+          "token": " float",
+          "prob": 0.174
+        },
+        {
+          "token": " finite",
+          "prob": 0.151
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " float",
+          "prob": 0.652
+        },
+        {
+          "token": " initial",
+          "prob": 0.137
+        },
+        {
+          "token": "=float",
+          "prob": 0.053
+        }
+      ]
+    },
+    {
+      "item": "structured-1",
+      "category": "structured",
+      "position": 127,
+      "kl": 1.9146214761899447,
+      "token": " Ensure",
+      "context": ". Common extraction use 0.20. Only JSON.",
+      "reference_top": [
+        {
+          "token": " Ensure",
+          "prob": 0.938
+        },
+        {
+          "token": "[/THINK]",
+          "prob": 0.057
+        },
+        {
+          "token": " Could",
+          "prob": 0.004
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "[/THINK]",
+          "prob": 0.894
+        },
+        {
+          "token": " Ensure",
+          "prob": 0.105
+        },
+        {
+          "token": " Could",
+          "prob": 0.0
+        }
+      ]
+    },
+    {
+      "item": "code-0",
+      "category": "code",
+      "position": 124,
+      "kl": 1.8943260894740988,
+      "token": " sorted",
+      "context": ")]) -> Vec<(i64,i64)> {\n let mut",
+      "reference_top": [
+        {
+          "token": " sorted",
+          "prob": 0.842
+        },
+        {
+          "token": " intervals",
+          "prob": 0.158
+        },
+        {
+          "token": " merged",
+          "prob": 0.0
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " intervals",
+          "prob": 0.932
+        },
+        {
+          "token": " sorted",
+          "prob": 0.063
+        },
+        {
+          "token": " merged",
+          "prob": 0.002
+        }
+      ]
+    },
+    {
+      "item": "prose-1",
+      "category": "prose",
+      "position": 361,
+      "kl": 1.7523299277520996,
+      "token": " Ensure",
+      "context": " and Spanish labels okay. Keep numbers exact. No extra.",
+      "reference_top": [
+        {
+          "token": " Ensure",
+          "prob": 0.807
+        },
+        {
+          "token": " Perhaps",
+          "prob": 0.062
+        },
+        {
+          "token": "[/THINK]",
+          "prob": 0.038
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "[/THINK]",
+          "prob": 0.859
+        },
+        {
+          "token": " Ensure",
+          "prob": 0.125
+        },
+        {
+          "token": " Perhaps",
+          "prob": 0.007
+        }
+      ]
+    },
+    {
+      "item": "prose-0",
+      "category": "prose",
+      "position": 352,
+      "kl": 1.620838097737796,
+      "token": "[/THINK]",
+      "context": " sinking itself. Good.\n\nRespond exactly 3 paragraphs.",
+      "reference_top": [
+        {
+          "token": "[/THINK]",
+          "prob": 0.776
+        },
+        {
+          "token": " Conc",
+          "prob": 0.218
+        },
+        {
+          "token": " Could",
+          "prob": 0.003
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "[/THINK]",
+          "prob": 1.0
+        },
+        {
+          "token": " Conc",
+          "prob": 0.0
+        },
+        {
+          "token": " concise",
+          "prob": 0.0
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}

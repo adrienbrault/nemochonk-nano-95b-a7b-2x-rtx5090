@@ -2,7 +2,7 @@
   "schema": "sonde-llm/waivers/v1",
   "waivers": [
     {
-      "receipt_sha256": "e04d36275eb934eab4773cc85a18c294ccb2a7694dbe4ccf3837d2c42b9fab76",
+      "receipt_sha256": "4e02af7f634e178f0c1e73b86507deb5d17b4e24fc409139bcc6836094a61fd5",
       "check": "live/chat-reverse",
       "reason": "Non-deterministic Gated DeltaNet recurrent state causes greedy T=0 BPE-spelling prompt (ELEPHANT -> TNAHPELE) to oscillate near the 1024-token reasoning cap (verified 1/5 pass on replay at 634 tokens); cold KL vs stock MXFP4 holds 0.0181 (code 0.0093, max 0.3240, 0/923 high-conf flips), post-wake KL holds 0.0182 (code 0.0092, 0/923 high-conf flips), and calibrated cold/post-wake c1/c16 numerics pass WITHIN_FLOOR (pos0 prefill KL 0.000000, 16/16).",
       "waived_utc": "2026-12-27T21:48:00Z",

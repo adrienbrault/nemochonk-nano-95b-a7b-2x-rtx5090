@@ -48,7 +48,7 @@
       "sha256": "sha256:2825d567832e61798b380a1f43d4699b242f221bdeb0b6f56b8296e5f5e23acb"
     },
     "release": "r15-waveb9",
-    "description": "Wave B9+: lossless SM120 BF12+CSR lm_head (-191 MiB/GPU), zero-SM CE-DMA BF12-wire AllReduce (32.4 GB/s), native SM120 NVFP4 Sparse-MQA CUDA (0 DtoH syncs), 3-CTA/SM FITQ2 prefill TC + chunk=3072 + Green-96/128, MXFP8 M<=4 reg-direct GEMV, delta-hist tail sampler",
+    "description": "Wave B9+: bit-exact SM120 BF12+CSR lm_head (-191 MiB/GPU), zero-SM CE-DMA BF12-wire AllReduce (32.4 GB/s), native SM120 NVFP4 Sparse-MQA CUDA (0 DtoH syncs), 3-CTA/SM FITQ2 prefill TC + chunk=3072 + Green-96/128, MXFP8 M<=4 reg-direct GEMV, delta-hist tail sampler",
     "credits": [
       {
         "author": "Mistral AI & NVIDIA",

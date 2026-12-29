@@ -728,3 +728,286 @@ LABEL org.opencontainers.image.title="nemochonk-vllm" \
       org.opencontainers.image.source="$RECIPE_SOURCE" \
       org.opencontainers.image.revision="$RECIPE_REVISION" \
       org.opencontainers.image.base.digest="sha256:962500dbd74500dcedbb3fa25ade51912e33fe06794fb2dc58b2432acf5ae344"
+
+# ---------------------------------------------------------------------------
+# Stage 9 (r18-waveb12): Wave B12 — single-kernel persistent fused FITQ 2.0
+# v3 decode (61 regs, 4-stage K-ring + PDL, MIN_M=8), FITQ 2.0 B12 prefill TC
+# (B-decode-before-A-wait + 8-bit mb_mask + 3-buf retired-slab epilogue),
+# Sparse-MQA PTX 9.2 BF16x2 direct dequant (0-ULP), SM120 GDP prefill 5A
+# (conv1d+expand+L2norm) & 5B+ (kkt+inv+recompute_wu) + cached chunk_indices
+# + exact gdp_decode_prep SPLIT_K=12, PCIe TP2 BUF_MIB=16 2-slot FIFO async
+# CE-DMA + 2-microbatch prefill ping-pong + fused decode MTP AR+RMSNorm, and
+# MXFP8 LARGE_M_MAX_ELEMS=28311552.
+# ---------------------------------------------------------------------------
+FROM r17-waveb11 AS r18-waveb12
+
+ARG RECIPE_SOURCE=unset
+ARG RECIPE_REVISION=unset
+
+ENV DO_NOT_TRACK=1 \
+    VLLM_NO_USAGE_STATS=1 \
+    VLLM_DO_NOT_TRACK=1 \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    FLAN_ML5_FAST_MXFP8_GEMV=1 \
+    FLAN_ML5_FAST_MXFP8_LARGE_M_MAX_ELEMS=28311552 \
+    FLAN_ML5_MXFP8_B12_M64_MODE=0 \
+    FLAN_ML5_MXFP8_B12_M16_MODE=0 \
+    FLAN_ML5_MXFP8_B12_M32_MODE=0 \
+    FLAN_ML5_FITQ2_V3_FUSED_PERSIST=1 \
+    FLAN_ML5_FITQ2_V3_FUSED_PERSIST_MIN_M=8 \
+    FLAN_ML5_FITQ2_V3_PDL=1 \
+    FLAN_ML5_FITQ2_PREFILL_B12=1 \
+    FLAN_ML5_INDEXER_4H_BMQ64=0 \
+    FLAN_ML5_INDEXER_PRUNE_DEFER_MARGIN=64 \
+    FLAN_ML5_SMQA_FAST_DEQUANT=1 \
+    FLAN_ML5_GDP_PREFILL_B12_CONV=1 \
+    FLAN_ML5_GDP_PREFILL_B12_WY_MODE=2 \
+    FLAN_ML5_GDP_PREP_EXACT_SPLITK=1 \
+    FLAN_ML5_PCIE_BULK_BUF_MIB=16 \
+    FLAN_ML5_PCIE_PREFILL_PINGPONG=1 \
+    FLAN_ML5_PCIE_FUSED_MTP_AR_NORM=1
+
+COPY SHA256SUMS /tmp/docker-src/SHA256SUMS
+COPY csrc/mxfp8_smallm_sm120.cu \
+     csrc/fitq2_ml5_moe_v3.cu \
+     csrc/fitq2_ml5_prefill_tc.cu \
+     csrc/fp8_mqa_logits_4h_sm120.cu \
+     csrc/sparse_mqa_nvfp4_sm120.cu \
+     csrc/gdp_prefill_sm120.cu \
+     csrc/pcie_tp2_bulk_ar.cu /tmp/docker-src/csrc/
+COPY patches/patch-waveb12.py /tmp/docker-src/patches/patch-waveb12.py
+RUN cd /tmp/docker-src && grep -E ' (csrc/(mxfp8_smallm_sm120|fitq2_ml5_moe_v3|fitq2_ml5_prefill_tc|fp8_mqa_logits_4h_sm120|sparse_mqa_nvfp4_sm120|gdp_prefill_sm120|pcie_tp2_bulk_ar)\.cu|patches/patch-waveb12\.py)$' SHA256SUMS | sha256sum -c -
+
+RUN python3 - <<'PY'
+import concurrent.futures, json, os, re, shutil, subprocess, sys, sysconfig
+os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"
+dst = os.path.join(sysconfig.get_paths()["purelib"], "vllm/models/mistral/mistral_large5/nvidia")
+spill_re = re.compile(r"(\d+)\s+bytes\s+stack\s+frame,\s+(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads")
+specs = [
+    ("_flan_mxfp8_smallm_C", "/tmp/docker-src/csrc/mxfp8_smallm_sm120.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_fitq2_ml5_v3_C", "/tmp/docker-src/csrc/fitq2_ml5_moe_v3.cu", ["-O3", "--use_fast_math", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_fitq2_prefill_tc_C", "/tmp/docker-src/csrc/fitq2_ml5_prefill_tc.cu", ["-O3", "--use_fast_math", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_fp8_mqa_4h_C", "/tmp/docker-src/csrc/fp8_mqa_logits_4h_sm120.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_sparse_mqa_nvfp4_C", "/tmp/docker-src/csrc/sparse_mqa_nvfp4_sm120.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_gdp_prefill_C", "/tmp/docker-src/csrc/gdp_prefill_sm120.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_pcie_tp2_bulk_C", "/tmp/docker-src/csrc/pcie_tp2_bulk_ar.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+]
+WORKER = """
+import json, os, sys
+from torch.utils.cpp_extension import load
+name, src, flags, bdir = json.loads(sys.argv[1])
+os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"
+os.makedirs(bdir, exist_ok=True)
+load(name=name, sources=[src], extra_cflags=["-O3", "-std=c++20"], extra_cuda_cflags=flags, build_directory=bdir, verbose=True)
+"""
+def build_one(spec):
+    name, src, flags = spec
+    bdir = f"/tmp/b_{name}"
+    p = subprocess.run([sys.executable, "-c", WORKER, json.dumps([name, src, flags, bdir])], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return name, bdir, p.returncode, p.stdout
+with concurrent.futures.ThreadPoolExecutor(max_workers=len(specs)) as ex:
+    results = list(ex.map(build_one, specs))
+for name, bdir, rc, log in results:
+    if rc != 0:
+        raise RuntimeError(f"{name} build failed:\n{log}")
+    matches = spill_re.findall(log)
+    bad = [(i, int(a), int(b), int(c)) for i, (a, b, c) in enumerate(matches) if int(a) or int(b) or int(c)]
+    if not matches or bad:
+        raise RuntimeError(f"{name} ptxas spill check failed: matches={len(matches)} bad={bad}")
+    shutil.copy2(os.path.join(bdir, f"{name}.so"), os.path.join(dst, f"{name}.so"))
+PY
+RUN python3 - <<'PY'
+import importlib.util, py_compile, sysconfig
+from pathlib import Path
+vllm_root = Path(sysconfig.get_paths()["purelib"]) / "vllm"
+spec = importlib.util.spec_from_file_location("patch_waveb12", "/tmp/docker-src/patches/patch-waveb12.py")
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+touched = mod.patch_all(vllm_root)
+mod.patch_all(vllm_root)
+for p in touched:
+    py_compile.compile(str(p), doraise=True)
+PY
+RUN rm -rf /tmp/b_* /tmp/docker-src
+
+RUN python3 -c "import importlib.metadata as m, torch, vllm; from vllm.models.mistral.mistral_large5.nvidia import _flan_fitq2_ml5_v3_C, _flan_fitq2_prefill_tc_C, _flan_fp8_mqa_4h_C, _flan_gdp_prefill_C, _flan_mxfp8_smallm_C, _flan_pcie_tp2_bulk_C, _flan_sparse_mqa_nvfp4_C; print('vllm', m.version('vllm'), 'torch', torch.__version__, 'r18-waveb12 ok')"
+
+LABEL org.opencontainers.image.title="nemochonk-vllm" \
+      org.opencontainers.image.version="r18-waveb12" \
+      org.opencontainers.image.source="$RECIPE_SOURCE" \
+      org.opencontainers.image.revision="$RECIPE_REVISION" \
+      org.opencontainers.image.base.digest="sha256:962500dbd74500dcedbb3fa25ade51912e33fe06794fb2dc58b2432acf5ae344"
+
+# ---------------------------------------------------------------------------
+# Stage 10 (r19-waveb13): Wave B13 — direct paged FP8 4H indexer prefill
+# (_flan_fp8_mqa_4h_paged_C: single-barrier 3-stage cp.async + ldmatrix.x4 +
+# L<=2048 short-context bypass, +216 MiB/GPU VRAM), Sparse-MQA Packed-K
+# 29 KiB SMEM (3 CTAs/SM prefill-only), indexer-before-QKV + overlapped
+# local-shard Sparse-MQA with deferred tp2_all_gather_i32_packed, replicated
+# CPU-pinned embedding, direct FP32 FITQ 2.0 v3 -> ws.ar_f32_to_bf16_rmsnorm,
+# fused MTP MoE AR+RMSNorm, Track 4 fused MXFP8 epilogue direct peer store
+# (MIN_M=24, 32 o_proj + 4 dense w2), SM120 PTX 9.2 cvt.rn.bf16x2.e4m3x2,
+# and M16_MODE=1 / PF_GREEN=128 / DEC_GREEN=144.
+# ---------------------------------------------------------------------------
+FROM r18-waveb12 AS r19-waveb13
+
+ARG RECIPE_SOURCE=unset
+ARG RECIPE_REVISION=unset
+
+ENV DO_NOT_TRACK=1 \
+    VLLM_NO_USAGE_STATS=1 \
+    VLLM_DO_NOT_TRACK=1 \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    FLAN_ML5_MOE_OVERLAP_GREEN_SM_COUNT=144 \
+    FLAN_ML5_PREFILL_GREEN_SM_COUNT=128 \
+    FLAN_ML5_MXFP8_B12_M16_MODE=1 \
+    FLAN_ML5_INDEXER_4H_PAGED_PREFILL=1 \
+    FLAN_ML5_INDEXER_4H_PAGED_LDM=1 \
+    FLAN_ML5_INDEXER_SHORT_CTX_BYPASS=1 \
+    FLAN_ML5_SMQA_PACKED_K=1 \
+    FLAN_ML5_SMQA_LOCAL_AG_OVERLAP=1 \
+    FLAN_ML5_SMQA_INDEXER_BEFORE_QKV=1 \
+    FLAN_ML5_CPU_EMBED_REPLICATED=1 \
+    FLAN_ML5_FITQ2_V3_FP32_OUT=1 \
+    FLAN_ML5_MTP_FUSE_MOE_AR=1 \
+    FLAN_ML5_MXFP8_EPILOGUE_PEER_STORE=1 \
+    FLAN_ML5_MXFP8_EPILOGUE_PEER_MIN_M=24
+
+COPY SHA256SUMS /tmp/docker-src/SHA256SUMS
+COPY csrc/fp8_mqa_4h_paged_prefill_sm120.cu \
+     csrc/sparse_mqa_nvfp4_sm120.cu \
+     csrc/fitq2_ml5_moe_v3.cu \
+     csrc/mxfp8_smallm_sm120.cu \
+     csrc/pcie_tp2_bulk_ar.cu /tmp/docker-src/csrc/
+COPY patches/patch-waveb13.py /tmp/docker-src/patches/patch-waveb13.py
+RUN cd /tmp/docker-src && grep -E ' (csrc/(fp8_mqa_4h_paged_prefill_sm120|sparse_mqa_nvfp4_sm120|fitq2_ml5_moe_v3|mxfp8_smallm_sm120|pcie_tp2_bulk_ar)\.cu|patches/patch-waveb13\.py)$' SHA256SUMS | sha256sum -c -
+
+RUN python3 - <<'PY'
+import concurrent.futures, json, os, re, shutil, subprocess, sys, sysconfig
+os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"
+dst = os.path.join(sysconfig.get_paths()["purelib"], "vllm/models/mistral/mistral_large5/nvidia")
+spill_re = re.compile(r"(\d+)\s+bytes\s+stack\s+frame,\s+(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads")
+specs = [
+    ("_flan_fp8_mqa_4h_paged_C", "/tmp/docker-src/csrc/fp8_mqa_4h_paged_prefill_sm120.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_sparse_mqa_nvfp4_C", "/tmp/docker-src/csrc/sparse_mqa_nvfp4_sm120.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_fitq2_ml5_v3_C", "/tmp/docker-src/csrc/fitq2_ml5_moe_v3.cu", ["-O3", "--use_fast_math", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_mxfp8_smallm_C", "/tmp/docker-src/csrc/mxfp8_smallm_sm120.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+    ("_flan_pcie_tp2_bulk_C", "/tmp/docker-src/csrc/pcie_tp2_bulk_ar.cu", ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]),
+]
+WORKER = """
+import json, os, sys
+from torch.utils.cpp_extension import load
+name, src, flags, bdir = json.loads(sys.argv[1])
+os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"
+os.makedirs(bdir, exist_ok=True)
+load(name=name, sources=[src], extra_cflags=["-O3", "-std=c++20"], extra_cuda_cflags=flags, build_directory=bdir, verbose=True)
+"""
+def build_one(spec):
+    name, src, flags = spec
+    bdir = f"/tmp/b_{name}"
+    p = subprocess.run([sys.executable, "-c", WORKER, json.dumps([name, src, flags, bdir])], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return name, bdir, p.returncode, p.stdout
+with concurrent.futures.ThreadPoolExecutor(max_workers=len(specs)) as ex:
+    results = list(ex.map(build_one, specs))
+for name, bdir, rc, log in results:
+    if rc != 0:
+        raise RuntimeError(f"{name} build failed:\n{log}")
+    matches = spill_re.findall(log)
+    bad = [(i, int(a), int(b), int(c)) for i, (a, b, c) in enumerate(matches) if int(a) or int(b) or int(c)]
+    if not matches or bad:
+        raise RuntimeError(f"{name} ptxas spill check failed: matches={len(matches)} bad={bad}")
+    shutil.copy2(os.path.join(bdir, f"{name}.so"), os.path.join(dst, f"{name}.so"))
+PY
+RUN python3 - <<'PY'
+import importlib.util, py_compile, sysconfig
+from pathlib import Path
+vllm_root = Path(sysconfig.get_paths()["purelib"]) / "vllm"
+spec = importlib.util.spec_from_file_location("patch_waveb13", "/tmp/docker-src/patches/patch-waveb13.py")
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+touched = mod.patch_all(vllm_root)
+mod.patch_all(vllm_root)
+for p in touched:
+    py_compile.compile(str(p), doraise=True)
+PY
+RUN rm -rf /tmp/b_* /tmp/docker-src
+
+RUN python3 -c "import importlib.metadata as m, torch, vllm; from vllm.models.mistral.mistral_large5.nvidia import _flan_fitq2_ml5_v3_C, _flan_fp8_mqa_4h_paged_C, _flan_mxfp8_smallm_C, _flan_pcie_tp2_bulk_C, _flan_sparse_mqa_nvfp4_C; print('vllm', m.version('vllm'), 'torch', torch.__version__, 'r19-waveb13 ok')"
+
+LABEL org.opencontainers.image.title="nemochonk-vllm" \
+      org.opencontainers.image.version="r19-waveb13" \
+      org.opencontainers.image.source="$RECIPE_SOURCE" \
+      org.opencontainers.image.revision="$RECIPE_REVISION" \
+      org.opencontainers.image.base.digest="sha256:962500dbd74500dcedbb3fa25ade51912e33fe06794fb2dc58b2432acf5ae344"
+
+# ---------------------------------------------------------------------------
+# Stage 11 (r20-waveb14, served release): Wave B14 Track 4B — completes
+# 72/72 (100%) fused MXFP8 epilogue direct peer-store coverage via Aux Slot 1
+# (+4 MiB double-buffered offset inside the existing 16 MiB PCIe workspace,
+# 0 B extra VRAM) covering all 28 MoE shared_experts.w2 -> wide_norm calls
+# (MIN_M=24, PCIe latency hidden behind ar_f32_to_bf16_rmsnorm + up_proj)
+# plus Dynamo-safe mistral_large5_attn_only_tail covering all 8 attention-only
+# GDN o_proj -> wide_norm layers.
+# ---------------------------------------------------------------------------
+FROM r19-waveb13 AS r20-waveb14
+
+ARG RECIPE_SOURCE=unset
+ARG RECIPE_REVISION=unset
+
+ENV DO_NOT_TRACK=1 \
+    VLLM_NO_USAGE_STATS=1 \
+    VLLM_DO_NOT_TRACK=1 \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    FLAN_ML5_MXFP8_SHARED_W2_PEER_STORE=1 \
+    FLAN_ML5_MXFP8_SHARED_W2_PEER_MIN_M=24 \
+    FLAN_ML5_MXFP8_ATTN_ONLY_PEER_STORE=1
+
+COPY SHA256SUMS /tmp/docker-src/SHA256SUMS
+COPY csrc/pcie_tp2_bulk_ar.cu /tmp/docker-src/csrc/pcie_tp2_bulk_ar.cu
+COPY patches/patch-waveb14.py /tmp/docker-src/patches/patch-waveb14.py
+RUN cd /tmp/docker-src && grep -E ' (csrc/pcie_tp2_bulk_ar\.cu|patches/patch-waveb14\.py)$' SHA256SUMS | sha256sum -c -
+
+RUN python3 - <<'PY'
+import json, os, re, shutil, subprocess, sys, sysconfig
+os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"
+dst = os.path.join(sysconfig.get_paths()["purelib"], "vllm/models/mistral/mistral_large5/nvidia")
+spill_re = re.compile(r"(\d+)\s+bytes\s+stack\s+frame,\s+(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads")
+name = "_flan_pcie_tp2_bulk_C"
+src = "/tmp/docker-src/csrc/pcie_tp2_bulk_ar.cu"
+flags = ["-O3", "-std=c++20", "-gencode=arch=compute_120a,code=sm_120a", "-Xptxas=-v"]
+bdir = f"/tmp/b_{name}"
+WORKER = """
+import json, os, sys
+from torch.utils.cpp_extension import load
+name, src, flags, bdir = json.loads(sys.argv[1])
+os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"
+os.makedirs(bdir, exist_ok=True)
+load(name=name, sources=[src], extra_cflags=["-O3", "-std=c++20"], extra_cuda_cflags=flags, build_directory=bdir, verbose=True)
+"""
+p = subprocess.run([sys.executable, "-c", WORKER, json.dumps([name, src, flags, bdir])], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+if p.returncode != 0:
+    raise RuntimeError(f"{name} build failed:\n{p.stdout}")
+matches = spill_re.findall(p.stdout)
+bad = [(i, int(a), int(b), int(c)) for i, (a, b, c) in enumerate(matches) if int(a) or int(b) or int(c)]
+if not matches or bad:
+    raise RuntimeError(f"{name} ptxas spill check failed: matches={len(matches)} bad={bad}")
+shutil.copy2(os.path.join(bdir, f"{name}.so"), os.path.join(dst, f"{name}.so"))
+PY
+RUN python3 - <<'PY'
+import importlib.util, py_compile, sysconfig
+from pathlib import Path
+vllm_root = Path(sysconfig.get_paths()["purelib"]) / "vllm"
+spec = importlib.util.spec_from_file_location("patch_waveb14", "/tmp/docker-src/patches/patch-waveb14.py")
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+touched = mod.patch_all(vllm_root)
+mod.patch_all(vllm_root)
+for p in touched:
+    py_compile.compile(str(p), doraise=True)
+PY
+RUN rm -rf /tmp/b_* /tmp/docker-src
+
+RUN python3 -c "import importlib.metadata as m, torch, vllm; from vllm.models.mistral.mistral_large5.nvidia import _flan_fp8_mqa_4h_paged_C, _flan_pcie_tp2_bulk_C; assert hasattr(torch.ops.vllm, 'mistral_large5_attn_only_tail'); print('vllm', m.version('vllm'), 'torch', torch.__version__, 'r20-waveb14 ok')"
+
+LABEL org.opencontainers.image.title="nemochonk-vllm" \
+      org.opencontainers.image.version="r20-waveb14" \
+      org.opencontainers.image.source="$RECIPE_SOURCE" \
+      org.opencontainers.image.revision="$RECIPE_REVISION" \
+      org.opencontainers.image.base.digest="sha256:962500dbd74500dcedbb3fa25ade51912e33fe06794fb2dc58b2432acf5ae344"

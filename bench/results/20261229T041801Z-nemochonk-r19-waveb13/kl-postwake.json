@@ -1,0 +1,300 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r19-waveb13-postwake",
+  "candidate_image_digest": "sha256:bd630623fc7541db458b90e6561bd0e04a23505b8bbf13692f2dfa0a422ba1b5",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+  },
+  "corpus_sha256": "sha256:334bf9ebe0c374ad19789e1167e01401deaf2681a1d50b29df594709c645e9d2",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 1642,
+  "uncovered": 0,
+  "mean_kl": 0.018257293608508956,
+  "p95_kl": 0.07867627500260523,
+  "max_kl": 0.5134166942548397,
+  "top1_agreement": 0.9531059683313033,
+  "top5_agreement": 0.8874543239951156,
+  "high_conf_positions": 923,
+  "high_conf_flips": 0,
+  "high_conf_flip_rate": 0.0,
+  "reference_ppl": 2.4118774057548165,
+  "candidate_ppl": 2.395805016557482,
+  "delta_ppl_pct": -0.6663849978023525,
+  "mean_abs_delta_logprob": 0.103954869441818,
+  "delta_positions": 1642,
+  "categories": [
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.010295825382456169,
+      "top1_agreement": 0.975517890772128,
+      "high_conf_positions": 394,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "math",
+      "positions": 391,
+      "mean_kl": 0.018701285451780618,
+      "top1_agreement": 0.9539641943734015,
+      "high_conf_positions": 208,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "prose",
+      "positions": 319,
+      "mean_kl": 0.031792600605298774,
+      "top1_agreement": 0.9122257053291536,
+      "high_conf_positions": 86,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.01759937811060082,
+      "top1_agreement": 0.9551122194513716,
+      "high_conf_positions": 235,
+      "high_conf_flips": 0
+    }
+  ],
+  "position_buckets": [
+    {
+      "bucket": "pos 1..5",
+      "positions": 40,
+      "mean_kl": 0.016411256536276876,
+      "max_kl": 0.20567659107034908,
+      "top1_agreement": 0.85
+    },
+    {
+      "bucket": "pos 6..15",
+      "positions": 80,
+      "mean_kl": 0.01989384867917844,
+      "max_kl": 0.185079053420789,
+      "top1_agreement": 0.925
+    },
+    {
+      "bucket": "pos 16..50",
+      "positions": 280,
+      "mean_kl": 0.02603999917420447,
+      "max_kl": 0.5134166942548397,
+      "top1_agreement": 0.9535714285714286
+    },
+    {
+      "bucket": "pos 51+",
+      "positions": 1242,
+      "mean_kl": 0.016456777923195717,
+      "max_kl": 0.4046227625850132,
+      "top1_agreement": 0.9581320450885669
+    }
+  ],
+  "hesitation": {
+    "positions": 56,
+    "mean_kl": 0.028806190577361005,
+    "ref_mass": 0.03055957463422368,
+    "cand_mass": 0.022812651567476035,
+    "delta_mass": -0.007746923066747645,
+    "mass_ratio": 0.746497680040616
+  },
+  "worst": [
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 27,
+      "kl": 0.5134166942548397,
+      "token": " Ana",
+      "context": " pet: a cat, a dog or a parrot.",
+      "reference_top": [
+        {
+          "token": " Each",
+          "prob": 0.465
+        },
+        {
+          "token": " The",
+          "prob": 0.135
+        },
+        {
+          "token": " Ben",
+          "prob": 0.083
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Ana",
+          "prob": 0.202
+        },
+        {
+          "token": " The",
+          "prob": 0.181
+        },
+        {
+          "token": " Ben",
+          "prob": 0.131
+        }
+      ]
+    },
+    {
+      "item": "prose-explain",
+      "category": "prose",
+      "position": 121,
+      "kl": 0.4046227625850132,
+      "token": " ranges",
+      "context": " the largest range; when they sit at right angles, the",
+      "reference_top": [
+        {
+          "token": " smaller",
+          "prob": 0.231
+        },
+        {
+          "token": " range",
+          "prob": 0.17
+        },
+        {
+          "token": " ne",
+          "prob": 0.084
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " range",
+          "prob": 0.415
+        },
+        {
+          "token": " t",
+          "prob": 0.121
+        },
+        {
+          "token": " smaller",
+          "prob": 0.078
+        }
+      ]
+    },
+    {
+      "item": "code-python",
+      "category": "code",
+      "position": 179,
+      "kl": 0.3559595146586497,
+      "token": " to",
+      "context": "] = available - quantity\n        return True\n\n    def",
+      "reference_top": [
+        {
+          "token": " needs",
+          "prob": 0.525
+        },
+        {
+          "token": " set",
+          "prob": 0.106
+        },
+        {
+          "token": " low",
+          "prob": 0.08
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " needs",
+          "prob": 0.667
+        },
+        {
+          "token": " re",
+          "prob": 0.068
+        },
+        {
+          "token": " low",
+          "prob": 0.058
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 36,
+      "kl": 0.3072219659759127,
+      "token": " cannot",
+      "context": " parrot. Ana is allergic to fur. Ben's pet",
+      "reference_top": [
+        {
+          "token": " is",
+          "prob": 0.364
+        },
+        {
+          "token": " can",
+          "prob": 0.262
+        },
+        {
+          "token": " likes",
+          "prob": 0.042
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " is",
+          "prob": 0.579
+        },
+        {
+          "token": " can",
+          "prob": 0.092
+        },
+        {
+          "token": " has",
+          "prob": 0.085
+        }
+      ]
+    },
+    {
+      "item": "math-logic",
+      "category": "math",
+      "position": 140,
+      "kl": 0.2901408611346399,
+      "token": " Every",
+      "context": " Ben has the dog, and Chloe has the cat.",
+      "reference_top": [
+        {
+          "token": "</s>",
+          "prob": 0.472
+        },
+        {
+          "token": "[/THINK]",
+          "prob": 0.291
+        },
+        {
+          "token": " The",
+          "prob": 0.047
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "[/THINK]",
+          "prob": 0.612
+        },
+        {
+          "token": "</s>",
+          "prob": 0.168
+        },
+        {
+          "token": " The",
+          "prob": 0.044
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}

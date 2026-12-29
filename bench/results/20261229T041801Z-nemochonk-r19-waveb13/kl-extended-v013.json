@@ -1,0 +1,349 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "reference_label": "stock-mxfp4-v013-extended",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r19-waveb13-extended-v013",
+  "reference_image_digest": "sha256:dc213a112a6650038ca28277283a8753f8a9418c524511034123aeb66dead499",
+  "candidate_image_digest": "sha256:bd630623fc7541db458b90e6561bd0e04a23505b8bbf13692f2dfa0a422ba1b5",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview@001e8a39c5a0559a4da5683056bcc5547f0a2a18"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+  },
+  "corpus_sha256": "sha256:7e3d4593d9bd4d59eb14c058994567f332cc691f806672af9f504248a0ceb545",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 8090,
+  "uncovered": 0,
+  "mean_kl": 0.02154778043677159,
+  "p95_kl": 0.0963147471097966,
+  "max_kl": 1.3538064138711798,
+  "top1_agreement": 0.9458590852904821,
+  "top5_agreement": 0.8715945611867133,
+  "high_conf_positions": 4894,
+  "high_conf_flips": 2,
+  "high_conf_flip_rate": 0.0004086636697997548,
+  "reference_ppl": 2.5303350579290034,
+  "candidate_ppl": 2.551877167837483,
+  "delta_ppl_pct": 0.8513540466103858,
+  "mean_abs_delta_logprob": 0.11638835305369175,
+  "delta_positions": 8090,
+  "categories": [
+    {
+      "category": "agentic",
+      "positions": 930,
+      "mean_kl": 0.018461664129844756,
+      "top1_agreement": 0.953763440860215,
+      "high_conf_positions": 580,
+      "high_conf_flips": 2
+    },
+    {
+      "category": "chat",
+      "positions": 285,
+      "mean_kl": 0.02630483956911565,
+      "top1_agreement": 0.9473684210526315,
+      "high_conf_positions": 91,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.00801215847157714,
+      "top1_agreement": 0.9698681732580038,
+      "high_conf_positions": 397,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "long_context",
+      "positions": 4857,
+      "mean_kl": 0.0215956640085034,
+      "top1_agreement": 0.9485278978793494,
+      "high_conf_positions": 3154,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "multilingual",
+      "positions": 264,
+      "mean_kl": 0.04081224625069398,
+      "top1_agreement": 0.8939393939393939,
+      "high_conf_positions": 82,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "raw_anchor",
+      "positions": 319,
+      "mean_kl": 0.030201507633175254,
+      "top1_agreement": 0.9059561128526645,
+      "high_conf_positions": 85,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "stem",
+      "positions": 503,
+      "mean_kl": 0.02600385428847235,
+      "top1_agreement": 0.9204771371769384,
+      "high_conf_positions": 265,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.017511391335543,
+      "top1_agreement": 0.9600997506234414,
+      "high_conf_positions": 240,
+      "high_conf_flips": 0
+    }
+  ],
+  "length_buckets": [
+    {
+      "bucket": "<128 tok",
+      "positions": 236,
+      "mean_kl": 0.031036790243952297,
+      "top1_agreement": 0.9152542372881356
+    },
+    {
+      "bucket": ">=128 tok",
+      "positions": 7854,
+      "mean_kl": 0.02126265103589373,
+      "top1_agreement": 0.9467787114845938
+    }
+  ],
+  "position_buckets": [
+    {
+      "bucket": "pos 1..5",
+      "positions": 80,
+      "mean_kl": 0.015355847632672694,
+      "max_kl": 0.22261272048503705,
+      "top1_agreement": 0.775
+    },
+    {
+      "bucket": "pos 6..15",
+      "positions": 160,
+      "mean_kl": 0.017022832949615978,
+      "max_kl": 0.2833831623613601,
+      "top1_agreement": 0.94375
+    },
+    {
+      "bucket": "pos 16..50",
+      "positions": 560,
+      "mean_kl": 0.02475570830385189,
+      "max_kl": 0.33888638172479646,
+      "top1_agreement": 0.9267857142857143
+    },
+    {
+      "bucket": "pos 51+",
+      "positions": 7290,
+      "mean_kl": 0.021468618107101944,
+      "max_kl": 1.3538064138711798,
+      "top1_agreement": 0.9492455418381345
+    }
+  ],
+  "hesitation": {
+    "positions": 156,
+    "mean_kl": 0.036569716662306954,
+    "ref_mass": 0.06867866822328483,
+    "cand_mass": 0.06640479267842385,
+    "delta_mass": -0.0022738755448609843,
+    "mass_ratio": 0.9668910943720069
+  },
+  "worst": [
+    {
+      "item": "agentic-patch",
+      "category": "agentic",
+      "position": 130,
+      "kl": 1.3538064138711798,
+      "token": "function",
+      "context": " [{\"id\": \"call_b2\", \"type\": \"",
+      "reference_top": [
+        {
+          "token": "function",
+          "prob": 0.928
+        },
+        {
+          "token": "functions",
+          "prob": 0.072
+        },
+        {
+          "token": "grep",
+          "prob": 0.0
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "functions",
+          "prob": 0.821
+        },
+        {
+          "token": "function",
+          "prob": 0.178
+        },
+        {
+          "token": "filesystem",
+          "prob": 0.0
+        }
+      ]
+    },
+    {
+      "item": "multilingual-ja-es",
+      "category": "multilingual",
+      "position": 131,
+      "kl": 0.8926421028199589,
+      "token": "ubos",
+      "context": " inercia sintética permiten absorber rampas bruscas de n",
+      "reference_top": [
+        {
+          "token": "ubos",
+          "prob": 0.519
+        },
+        {
+          "token": "ubes",
+          "prob": 0.19
+        },
+        {
+          "token": "ubar",
+          "prob": 0.091
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "+",
+          "prob": 0.208
+        },
+        {
+          "token": "ubes",
+          "prob": 0.181
+        },
+        {
+          "token": "ubos",
+          "prob": 0.074
+        }
+      ]
+    },
+    {
+      "item": "long-context-code",
+      "category": "long_context",
+      "position": 2251,
+      "kl": 0.7598607990315739,
+      "token": " accounts",
+      "context": " reconcile_accounts(\n    book: &AccountBook,\n   ",
+      "reference_top": [
+        {
+          "token": " accounts",
+          "prob": 0.715
+        },
+        {
+          "token": " external",
+          "prob": 0.22
+        },
+        {
+          "token": " account",
+          "prob": 0.043
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " external",
+          "prob": 0.607
+        },
+        {
+          "token": " accounts",
+          "prob": 0.168
+        },
+        {
+          "token": " currency",
+          "prob": 0.078
+        }
+      ]
+    },
+    {
+      "item": "agentic-debug",
+      "category": "agentic",
+      "position": 305,
+      "kl": 0.715680014536982,
+      "token": "function",
+      "context": " [{\"id\": \"call_a2\", \"type\": \"",
+      "reference_top": [
+        {
+          "token": "function",
+          "prob": 0.945
+        },
+        {
+          "token": "functions",
+          "prob": 0.055
+        },
+        {
+          "token": "replace",
+          "prob": 0.0
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "functions",
+          "prob": 0.614
+        },
+        {
+          "token": "function",
+          "prob": 0.385
+        },
+        {
+          "token": "replace",
+          "prob": 0.0
+        }
+      ]
+    },
+    {
+      "item": "long-context-log",
+      "category": "long_context",
+      "position": 1917,
+      "kl": 0.6036823500636974,
+      "token": "RE",
+      "context": "41.2M-row sequential\n   scan immediately after `",
+      "reference_top": [
+        {
+          "token": "09",
+          "prob": 0.83
+        },
+        {
+          "token": "RE",
+          "prob": 0.151
+        },
+        {
+          "token": "pg",
+          "prob": 0.008
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "RE",
+          "prob": 0.679
+        },
+        {
+          "token": "09",
+          "prob": 0.312
+        },
+        {
+          "token": "pg",
+          "prob": 0.003
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}

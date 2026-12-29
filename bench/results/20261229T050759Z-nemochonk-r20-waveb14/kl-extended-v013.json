@@ -1,0 +1,349 @@
+{
+  "schema": "sonde-llm/kl-compare/v1",
+  "need": "N12",
+  "status": "PASS",
+  "reference_model": "nemochonk-nano-95b-a7b",
+  "reference_label": "stock-mxfp4-v013-extended",
+  "candidate_model": "nemochonk-nano-95b-a7b",
+  "candidate_label": "r20-waveb14-extended-v013",
+  "reference_image_digest": "sha256:dc213a112a6650038ca28277283a8753f8a9418c524511034123aeb66dead499",
+  "candidate_image_digest": "sha256:4ac51a8e330098da11308feecb6dd82bfa5008ae34353d339d1ea38e680f64f1",
+  "reference_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview@001e8a39c5a0559a4da5683056bcc5547f0a2a18"
+  },
+  "candidate_producer": {
+    "engine": "vllm",
+    "engine_version": "0.1.dev1+g16916ca8d",
+    "execution": "prompt_logprobs",
+    "checkpoint": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw@5635400964cc+breadchonk-v3@65b79484bf5e"
+  },
+  "corpus_sha256": "sha256:7e3d4593d9bd4d59eb14c058994567f332cc691f806672af9f504248a0ceb545",
+  "methods": [
+    "prompt_logprobs",
+    "prompt_logprobs"
+  ],
+  "top_logprobs": 20,
+  "matched_by": "token_id",
+  "positions": 8090,
+  "uncovered": 0,
+  "mean_kl": 0.021587785492837762,
+  "p95_kl": 0.0974361404014891,
+  "max_kl": 2.1537277806201214,
+  "top1_agreement": 0.9485784919653893,
+  "top5_agreement": 0.8725092707046358,
+  "high_conf_positions": 4894,
+  "high_conf_flips": 2,
+  "high_conf_flip_rate": 0.0004086636697997548,
+  "reference_ppl": 2.5303350579290034,
+  "candidate_ppl": 2.554000824858986,
+  "delta_ppl_pct": 0.9352819444138007,
+  "mean_abs_delta_logprob": 0.11662027172846831,
+  "delta_positions": 8090,
+  "categories": [
+    {
+      "category": "agentic",
+      "positions": 930,
+      "mean_kl": 0.018994266110825234,
+      "top1_agreement": 0.9548387096774194,
+      "high_conf_positions": 580,
+      "high_conf_flips": 2
+    },
+    {
+      "category": "chat",
+      "positions": 285,
+      "mean_kl": 0.026259747446702276,
+      "top1_agreement": 0.9473684210526315,
+      "high_conf_positions": 91,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "code",
+      "positions": 531,
+      "mean_kl": 0.008146718017284076,
+      "top1_agreement": 0.975517890772128,
+      "high_conf_positions": 397,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "long_context",
+      "positions": 4857,
+      "mean_kl": 0.021758644045526424,
+      "top1_agreement": 0.9514103355981058,
+      "high_conf_positions": 3154,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "multilingual",
+      "positions": 264,
+      "mean_kl": 0.038170191288230126,
+      "top1_agreement": 0.8977272727272727,
+      "high_conf_positions": 82,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "raw_anchor",
+      "positions": 319,
+      "mean_kl": 0.029771756222512012,
+      "top1_agreement": 0.9153605015673981,
+      "high_conf_positions": 85,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "stem",
+      "positions": 503,
+      "mean_kl": 0.025609833230666935,
+      "top1_agreement": 0.9244532803180915,
+      "high_conf_positions": 265,
+      "high_conf_flips": 0
+    },
+    {
+      "category": "structured",
+      "positions": 401,
+      "mean_kl": 0.017538605698953817,
+      "top1_agreement": 0.9551122194513716,
+      "high_conf_positions": 240,
+      "high_conf_flips": 0
+    }
+  ],
+  "length_buckets": [
+    {
+      "bucket": "<128 tok",
+      "positions": 236,
+      "mean_kl": 0.029641195991084508,
+      "top1_agreement": 0.9152542372881356
+    },
+    {
+      "bucket": ">=128 tok",
+      "positions": 7854,
+      "mean_kl": 0.02134579352981433,
+      "top1_agreement": 0.9495798319327731
+    }
+  ],
+  "position_buckets": [
+    {
+      "bucket": "pos 1..5",
+      "positions": 80,
+      "mean_kl": 0.015679338408072896,
+      "max_kl": 0.22261272048503705,
+      "top1_agreement": 0.775
+    },
+    {
+      "bucket": "pos 6..15",
+      "positions": 160,
+      "mean_kl": 0.017346704995800176,
+      "max_kl": 0.2833831623613601,
+      "top1_agreement": 0.94375
+    },
+    {
+      "bucket": "pos 16..50",
+      "positions": 560,
+      "mean_kl": 0.024427299698477883,
+      "max_kl": 0.3369312651729362,
+      "top1_agreement": 0.925
+    },
+    {
+      "bucket": "pos 51+",
+      "positions": 7290,
+      "mean_kl": 0.0215275825698129,
+      "max_kl": 2.1537277806201214,
+      "top1_agreement": 0.952400548696845
+    }
+  ],
+  "hesitation": {
+    "positions": 156,
+    "mean_kl": 0.037435955126140494,
+    "ref_mass": 0.06867866822328483,
+    "cand_mass": 0.06535463326637962,
+    "delta_mass": -0.0033240349569052113,
+    "mass_ratio": 0.9516001832461535
+  },
+  "worst": [
+    {
+      "item": "agentic-patch",
+      "category": "agentic",
+      "position": 130,
+      "kl": 2.1537277806201214,
+      "token": "function",
+      "context": " [{\"id\": \"call_b2\", \"type\": \"",
+      "reference_top": [
+        {
+          "token": "function",
+          "prob": 0.928
+        },
+        {
+          "token": "functions",
+          "prob": 0.072
+        },
+        {
+          "token": "grep",
+          "prob": 0.0
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "functions",
+          "prob": 0.925
+        },
+        {
+          "token": "function",
+          "prob": 0.075
+        },
+        {
+          "token": " functions",
+          "prob": 0.0
+        }
+      ]
+    },
+    {
+      "item": "agentic-debug",
+      "category": "agentic",
+      "position": 305,
+      "kl": 0.992393014741026,
+      "token": "function",
+      "context": " [{\"id\": \"call_a2\", \"type\": \"",
+      "reference_top": [
+        {
+          "token": "function",
+          "prob": 0.945
+        },
+        {
+          "token": "functions",
+          "prob": 0.055
+        },
+        {
+          "token": "replace",
+          "prob": 0.0
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "functions",
+          "prob": 0.715
+        },
+        {
+          "token": "function",
+          "prob": 0.285
+        },
+        {
+          "token": "replace",
+          "prob": 0.0
+        }
+      ]
+    },
+    {
+      "item": "long-context-code",
+      "category": "long_context",
+      "position": 2341,
+      "kl": 0.6335393555731642,
+      "token": " `",
+      "context": " }\n}\n\n// ===== Architecture & invariant summary =====\n// 1.",
+      "reference_top": [
+        {
+          "token": " Journal",
+          "prob": 0.246
+        },
+        {
+          "token": " Event",
+          "prob": 0.157
+        },
+        {
+          "token": " Append",
+          "prob": 0.157
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " Journal",
+          "prob": 0.333
+        },
+        {
+          "token": " Double",
+          "prob": 0.216
+        },
+        {
+          "token": " Every",
+          "prob": 0.151
+        }
+      ]
+    },
+    {
+      "item": "long-context-code",
+      "category": "long_context",
+      "position": 629,
+      "kl": 0.5039513598361549,
+      "token": "_seq",
+      "context": "().unwrap_or(0)\n    }\n\n    pub fn last",
+      "reference_top": [
+        {
+          "token": "_sequence",
+          "prob": 0.725
+        },
+        {
+          "token": "_seq",
+          "prob": 0.216
+        },
+        {
+          "token": "_applied",
+          "prob": 0.055
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": "_seq",
+          "prob": 0.702
+        },
+        {
+          "token": "_sequence",
+          "prob": 0.277
+        },
+        {
+          "token": "_applied",
+          "prob": 0.019
+        }
+      ]
+    },
+    {
+      "item": "long-context-code",
+      "category": "long_context",
+      "position": 1638,
+      "kl": 0.49331882252786335,
+      "token": " record",
+      "context": "_retained.max(1) }\n    }\n\n    pub fn",
+      "reference_top": [
+        {
+          "token": " take",
+          "prob": 0.381
+        },
+        {
+          "token": " capture",
+          "prob": 0.372
+        },
+        {
+          "token": " save",
+          "prob": 0.078
+        }
+      ],
+      "candidate_top": [
+        {
+          "token": " save",
+          "prob": 0.332
+        },
+        {
+          "token": " take",
+          "prob": 0.202
+        },
+        {
+          "token": " put",
+          "prob": 0.14
+        }
+      ]
+    }
+  ],
+  "thresholds": {},
+  "notes": [
+    "no --max-kl or --min-top1: measured, not judged"
+  ]
+}

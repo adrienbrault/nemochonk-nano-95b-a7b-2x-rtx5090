@@ -6,13 +6,16 @@ All overlay builds sit on top of `vllm/vllm-openai` nightly (`f8d35134`, `sha256
 
 ## Full qualification table
 
-All ten qualification receipts under [bench/results](../bench/results), newest first. `r2-fitq2` ran up to `c8`, `r10` through `r12` qualified at `T=0`, and `r13-waveb7` onward qualified under `sonde-llm`'s non-greedy default (`T=1.0, top_p=0.95`) with a `4K→1M` prefill ramp.
+All thirteen qualification receipts under [bench/results](../bench/results), newest first. `r2-fitq2` ran up to `c8`, `r10` through `r12` qualified at `T=0`, and `r13-waveb7` onward qualified under `sonde-llm`'s non-greedy default (`T=1.0, top_p=0.95`) with a `4K→1M` prefill ramp.
 
 | Measured (UTC) | Release | Floor c1 (tok/s) | Floor c4 (tok/s) | Floor c8 (tok/s) | Floor c16 (tok/s) | TTFT p50<br>c1 / c16 (s) | Prefill | KV pool | KL (nats) | Receipt |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 2026-12-29 05:07 | **r20-waveb14** | 464.8 (461.5) | 1,309.0 (315.3) | 1,860.2 (224.6) | 2,619.8 (169.2) | 0.28 / 1.02 | 19.9k | 1.76M | 0.0184 | [Qualify][qualify-r20] (`d4418154`) |
+| 2026-12-29 04:18 | **r19-waveb13** | 510.6 (511.4) | 1,311.9 (329.0) | 1,808.8 (216.8) | 2,431.1 (152.8) | 0.31 / 0.57 | 19.7k | 1.76M | 0.0181 | [Qualify][qualify-r19] (`7ef46f7f`) |
+| 2026-12-29 02:31 | **r18-waveb12** | 507.7 (517.7) | 1,277.9 (295.7) | 1,773.2 (216.2) | 2,355.6 (145.3) | 0.28 / 0.62 | 19.3k | 1.76M | 0.0183 | [Qualify][qualify-r18] (`3f57d041`) |
 | 2026-12-28 09:36 | **r17-waveb11** | 451.4 (426.5) | 1,174.9 (285.8) | 1,570.4 (194.5) | 2,311.3 (142.8) | 0.31 / 0.48 | 18.1k | 1.76M | 0.0187 | [Qualify][qualify-r17] (`903ceca9`) |
 | 2026-12-28 01:03 | **r16-waveb10** | 446.1 (425.2) | 1,153.0 (293.5) | 1,620.3 (204.1) | 2,175.1 (138.5) | 0.30 / 0.58 | 15.6k | 1.76M | 0.0188 | [Qualify][qualify-r16] (`0ec43fbe`) |
-| 2026-12-27 21:39 | **r15-waveb9** | 433.3 (414.3) | 1,098.0 (282.1) | 1,549.0 (196.6) | 2,057.1 (129.4) | 0.31 / 1.17 | 14.3k | 1.76M | 0.0181 | [Qualify][qualify-r15] (`e04d3627`) |
+| 2026-12-27 21:39 | **r15-waveb9** | 433.3 (414.3) | 1,098.0 (282.1) | 1,549.0 (196.6) | 2,057.1 (129.4) | 0.31 / 1.17 | 14.3k | 1.76M | 0.0181 | [Qualify][qualify-r15] (`4e02af7f`) |
 | 2026-12-27 18:07 | **r14-waveb8** | 423.1 (421.3) | 962.5 (240.7) | 1,422.5 (182.8) | 1,919.5 (115.3) | 0.33 / 0.78 | 12.7k | 1.76M | 0.0180 | [Qualify][qualify-r14] (`17379a32`) |
 | 2026-12-27 16:01 | **r13-waveb7** | 423.3 (421.2) | 998.4 (255.1) | 1,389.6 (171.3) | 1,859.6 (112.9) | 0.34 / 0.86 | 11.2k | 1.76M | 0.0184 | [Qualify][qualify-r13] (`b119e347`) |
 | *Workload changed between rows above and below (`floor_deep`, `generator`, `prefill.depths`, `temperature`, `top_p`): not comparable* | | | | | | | | | | |
@@ -27,7 +30,29 @@ Floor columns report aggregate decode with per-stream p50 in parentheses; Prefil
 
 ## Wave-by-wave changelog
 
-### r17-waveb11 (2026-12-28, served)
+### r20-waveb14 (2026-12-29, served)
+
+`sha256:4ac51a8e330098da11308feecb6dd82bfa5008ae34353d339d1ea38e680f64f1` · [Boot audit][boot-r20] · [Qualify][qualify-r20] · [Gate][gate-r20] · [Waiver][waiver-r20] · [Publish][publish-r20] · [KL cold][kl-r20] · [KL post-wake][kl-r20-wake] · [KL extended][kl-r20-ext] · [KL sampled][kl-r20-samp] · [Numerics c1/c16][num-r20-c1] · [Numerics post-wake][num-r20-wake] · [Numerics r20 vs r19][num-r20-r19]
+
+- Wave B14 Track 4B (`_flan_pcie_tp2_bulk_C`, 189 compiled entries, `0/0/0` spills): adds Aux Slot 1 (`+4 MiB` double-buffered offset inside the existing `16 MiB` `PcieTp2Workspace`, `0 B` extra VRAM, `SHARED_W2_PEER_MIN_M=24`) covering all 28 MoE `shared_experts.w2 -> wide_norm` calls (hiding PCIe latency behind `ar_f32_to_bf16_rmsnorm + up_proj`) plus Dynamo-safe `mistral_large5_attn_only_tail` covering all 8 attention-only GDN `o_proj -> wide_norm` layers, reaching **72/72 (100%)** fused MXFP8 epilogue direct peer-store coverage.
+- Lifts `floor@c16` `+7.8%` over `r19` to **2,619.8 tok/s** (p50 `169.2` `+10.8%`, `11.84 ms` step), `floor@c8` `+2.9%` to **1,860.2 tok/s** (`8.39 ms` step), `floor-deep@c1` `+5.1%` to **388.5 tok/s**, `ceiling@c1` `+7.0%` to **524.4 tok/s**, `ceiling@c16` `+2.6%` to **3,113.1 tok/s** (p50 `194.9`, `11.39 ms` step), and appended prefill to `32K` `20,224`, `128K` `23,188` (`2.87 s` TTFT), `256K` `23,277`, `512K` `22,364`, and 1M `21,159 tok/s` (`23.92 s` TTFT).
+- Holds `1,610 / 1,610 MiB`/GPU min free VRAM during 1M prefill (`0` Xids, `0` swap growth), passes `84/85` strict gate checks (`0` warn, `0` skip, `N13` `reasoning_history=all` PASS; `live/chat-reverse` 1024-tok reasoning-cap fork waived), passes all three calibrated numerics checks `WITHIN_FLOOR` (`pos0` `0.000000`, `16/16`), and holds `0.0184` cold / `0.0179` post-wake KL (`0/923` high-confidence flips; extended `0.0216`, sampled-v2 `0.0451`) after `26 GiB`/GPU `0xAB` Level 2 sleep/wake (`0.22 s` / `12.0 s`).
+
+### r19-waveb13 (2026-12-29)
+
+`sha256:bd630623fc7541db458b90e6561bd0e04a23505b8bbf13692f2dfa0a422ba1b5` · [Boot audit][boot-r19] · [Qualify][qualify-r19] · [Gate][gate-r19] · [Waiver][waiver-r19] · [Publish][publish-r19] · [KL cold][kl-r19] · [KL post-wake][kl-r19-wake] · [Numerics r19 vs r18][num-r19-r18]
+
+- Wave B13 audited (5 rebuilt SM120 extensions, 523 entries, `0/0/0` spills): adds direct paged 4H FP8 indexer prefill (`_flan_fp8_mqa_4h_paged_C`: single-barrier 3-stage `cp.async` + `ldmatrix.x4` + `L<=2048` short-context bypass, freeing `+216 MiB`/GPU VRAM), Sparse-MQA Packed-K `29 KiB` SMEM (`3 CTAs/SM` prefill-only), indexer-before-QKV + overlapped local-shard Sparse-MQA with deferred `tp2_all_gather_i32_packed`, replicated CPU-pinned embedding, direct FP32 FITQ 2.0 v3 → `ws.ar_f32_to_bf16_rmsnorm`, fused MTP MoE AR+RMSNorm, Track 4 fused MXFP8 epilogue direct peer-store (40 `o_proj` + 12 dense `w2`, `MIN_M=24`), SM120 PTX 9.2 `cvt.rn.bf16x2.e4m3x2`, and `M16_MODE=1`.
+- Sweeps `r18-waveb12`: `floor@c1` `510.6` (`4.31 ms`), `floor@c4` `1,311.9` (`6.18 ms`), `floor@c8` `1,808.8` (`8.54 ms`), `floor@c16` `2,431.1` (`+3.2%`, `11.90 ms`), `floor-long@c16` `2,324.2` (`+6.0%`, `12.23 ms`), `ceiling@c16` `3,034.3` (`11.65 ms`), and prefill `64K` `21,993` / `128K` `22,704` / `256K` `23,124` / `512K` `22,333` / `1M` `21,192 tok/s` (`23.77 s` TTFT) with `+432 MiB` total free VRAM (`1,613 MiB`/GPU), `0.0181` cold / `0.0183` post-wake KL (`0/923` flips), and `84/85` strict checks (`live/chat-reverse` waived).
+
+### r18-waveb12 (2026-12-29)
+
+`sha256:392871eddcb37f2462ac33202802af3c55088926b2112dd1f2982eeef11a4947` · [Boot audit][boot-r18] · [Qualify][qualify-r18] · [Gate][gate-r18] · [Waiver][waiver-r18] · [Publish][publish-r18] · [KL cold][kl-r18] · [KL post-wake][kl-r18-wake] · [Numerics r18 vs r17][num-r18-r17]
+
+- Wave B12 audited (7 rebuilt SM120 extensions, `0/0/0` spills): adds single-kernel persistent fused FITQ 2.0 v3 decode (`61` regs, 4-stage K-ring + PDL, `MIN_M=8`), FITQ 2.0 B12 prefill TC (B-decode-before-A-wait + 8-bit `mb_mask` + 3-buf retired-slab epilogue), Sparse-MQA PTX 9.2 BF16x2 direct dequant, fused SM120 GDP prefill `5A` (`conv1d+expand+L2norm`) & `5B+` (`kkt+inv+recompute_wu`) + cached `chunk_indices` + exact `gdp_decode_prep` `SPLIT_K=12`, PCIe TP2 `BUF_MIB=16` 2-slot FIFO async CE-DMA + 2-microbatch prefill ping-pong + fused decode MTP AR+RMSNorm, and MXFP8 `LARGE_M_MAX_ELEMS=28311552`.
+- Lifts `floor@c1` `+12.5%` over `r17` (`507.7`, `4.38 ms`), `floor@c4` `+8.8%` (`1,277.9`, `6.33 ms`), `floor@c8` `+12.9%` (`1,773.2`, `8.79 ms`), `ceiling@c16` `+6.4%` (`3,021.0`, `12.22 ms`), and prefill across every depth (`64K` `21,372`, `128K` `22,300`, `256K` `22,606`, `512K` `21,638`, `1M` `20,349`, TTFT `24.75 s`) with `0.0183` cold / `0.0178` post-wake KL (`0/923` flips) and `84/85` strict checks (`live/chat-reverse` waived).
+
+### r17-waveb11 (2026-12-28)
 
 `sha256:79edfc866a0fcbdad016bdcfa4035697149232249572215317b02fd369e24d4d` · [Boot audit][boot-r17] · [Qualify][qualify-r17] · [Gate][gate-r17] · [KL cold][kl-r17] · [KL post-wake][kl-r17-wake] · [Numerics c1/c16][num-r17-c1] · [Numerics post-wake][num-r17-wake] · [Numerics r17 vs r16][num-r17-r16]
 
@@ -101,6 +126,34 @@ Floor columns report aggregate decode with per-stream p50 in parentheses; Prefil
 - **`r2-fitq2`**: first qualified FITQ 2.0 3.15 bpw + BreadChonk v3 + MTP=3 + Vision build (`floor@c1` `240.0`, `floor@c4` `512.4`, `floor@c8` `727.2 tok/s`, `prefill@32k` `6,596`, `prefill@500k` `4,329 tok/s`, `1.87M` KV, `0.0149` base KL without BreadChonk v3).
 - **`day0` base**: pinned `vllm/vllm-openai` nightly (`f8d35134`) + `mistral/Mistral5-NemoChonk-Preview` (`16916ca8d`) with online MXFP8 trunk/vision, CPU UVA `embed_tokens`, and 288-byte NVFP4 sparse-MQA KV cache.
 
+[boot-r20]: ../bench/results/20261229T050759Z-nemochonk-r20-waveb14/boot-audit.json
+[qualify-r20]: ../bench/results/20261229T050759Z-nemochonk-r20-waveb14/qualify.json
+[gate-r20]: ../bench/results/20261229T050759Z-nemochonk-r20-waveb14/gate.json
+[waiver-r20]: ../bench/results/20261229T050759Z-nemochonk-r20-waveb14/qualify.waivers.json
+[publish-r20]: ../bench/results/20261229T050759Z-nemochonk-r20-waveb14/publish.json
+[kl-r20]: ../bench/results/20261229T050759Z-nemochonk-r20-waveb14/kl.json
+[kl-r20-wake]: ../bench/results/20261229T050759Z-nemochonk-r20-waveb14/kl-postwake.json
+[kl-r20-ext]: ../bench/results/20261229T050759Z-nemochonk-r20-waveb14/kl-extended-v013.json
+[kl-r20-samp]: ../bench/results/20261229T050759Z-nemochonk-r20-waveb14/kl-sampled-v2.json
+[num-r20-c1]: ../bench/results/20261229T050759Z-nemochonk-r20-waveb14/numerics-c1-vs-calibrated-c16.json
+[num-r20-wake]: ../bench/results/20261229T050759Z-nemochonk-r20-waveb14/numerics-postwake-vs-cold.json
+[num-r20-r19]: ../bench/results/20261229T050759Z-nemochonk-r20-waveb14/numerics-r20-vs-r19-c16.json
+[boot-r19]: ../bench/results/20261229T041801Z-nemochonk-r19-waveb13/boot-audit.json
+[qualify-r19]: ../bench/results/20261229T041801Z-nemochonk-r19-waveb13/qualify.json
+[gate-r19]: ../bench/results/20261229T041801Z-nemochonk-r19-waveb13/gate.json
+[waiver-r19]: ../bench/results/20261229T041801Z-nemochonk-r19-waveb13/qualify.waivers.json
+[publish-r19]: ../bench/results/20261229T041801Z-nemochonk-r19-waveb13/publish.json
+[kl-r19]: ../bench/results/20261229T041801Z-nemochonk-r19-waveb13/kl.json
+[kl-r19-wake]: ../bench/results/20261229T041801Z-nemochonk-r19-waveb13/kl-postwake.json
+[num-r19-r18]: ../bench/results/20261229T041801Z-nemochonk-r19-waveb13/numerics-r19-vs-r18-c16.json
+[boot-r18]: ../bench/results/20261229T023142Z-nemochonk-r18-waveb12/boot-audit.json
+[qualify-r18]: ../bench/results/20261229T023142Z-nemochonk-r18-waveb12/qualify.json
+[gate-r18]: ../bench/results/20261229T023142Z-nemochonk-r18-waveb12/gate.json
+[waiver-r18]: ../bench/results/20261229T023142Z-nemochonk-r18-waveb12/qualify.waivers.json
+[publish-r18]: ../bench/results/20261229T023142Z-nemochonk-r18-waveb12/publish.json
+[kl-r18]: ../bench/results/20261229T023142Z-nemochonk-r18-waveb12/kl.json
+[kl-r18-wake]: ../bench/results/20261229T023142Z-nemochonk-r18-waveb12/kl-postwake.json
+[num-r18-r17]: ../bench/results/20261229T023142Z-nemochonk-r18-waveb12/numerics-r18-vs-r17-c16.json
 [boot-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/boot-audit.json
 [qualify-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/qualify.json
 [gate-r15]: ../bench/results/20261227T213952Z-nemochonk-r15-waveb9/gate.json
